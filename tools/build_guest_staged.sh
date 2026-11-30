@@ -128,6 +128,9 @@ crates/psx-gate/src
 sdk/profile.toml
 sdk/psoxide.ld
 sdk/Cargo.toml
+assets/audio/freesfx/psau/footstep.psau
+assets/audio/freesfx/psau/explosion_short.psau
+assets/audio/freesfx/psau/hit_metal.psau
 sdk/crates
 engine/Cargo.toml
 engine/crates
