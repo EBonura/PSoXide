@@ -180,6 +180,17 @@ fn failed(what: &str, message: String) -> StageResult {
 
 /// Run one build now.
 fn one(ctx: &Ctx<'_>, build: &Build, key: &str) -> Outcome {
+    run_build(ctx, build, key, &BTreeMap::new())
+}
+
+/// Run one build now with `extra` added to its environment (the layout search's unordered
+/// first link), logs named after `key`. Writes no receipt.
+pub fn run_build(
+    ctx: &Ctx<'_>,
+    build: &Build,
+    key: &str,
+    extra: &BTreeMap<String, String>,
+) -> Outcome {
     let out = build.out_dir(&ctx.repo);
     if let Err(e) = std::fs::create_dir_all(&out) {
         return Outcome::error(&build.name, format!("create {}: {e}", out.display()));
@@ -192,7 +203,9 @@ fn one(ctx: &Ctx<'_>, build: &Build, key: &str) -> Outcome {
         Ok(d) => d,
         Err(e) => return Outcome::error(&build.name, e),
     };
-    let env = match ctx.build_env(build, &stage_root) {
+    let mut vars = build.env.clone();
+    vars.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let env = match ctx.command_env(&stage_root, &vars, &build.env_remove) {
         Ok(e) => e,
         Err(e) => return Outcome::error(&build.name, e),
     };
@@ -316,7 +329,7 @@ fn one(ctx: &Ctx<'_>, build: &Build, key: &str) -> Outcome {
 
 /// The order guard for one build: `None` when it has nothing to prove (no `order`, and not the
 /// install build of a searched layout); else whether its link map followed its ordering file.
-fn order_check(ctx: &Ctx<'_>, build: &Build) -> Option<Check> {
+pub fn order_check(ctx: &Ctx<'_>, build: &Build) -> Option<Check> {
     let name = format!("{} layout followed", build.name);
     let installed = ctx.game.installs.iter().any(|i| i.build == build.name);
     let searched = || -> Result<Vec<String>, String> {

@@ -46,6 +46,11 @@ usage:
       measure the reference build and write psoxide-test.baseline.toml (refuses a red journey);
       --keep-speed keeps the baseline's speed rows, refused unless a plain bless measured each on
       searched layouts (or none) and its window identity is unchanged
+  psoxide-test layout [--repo DIR] [--build NAME]
+      the I-cache layout search (stage/layout.rs) for every build with layout_files, or the one
+      named: unordered first link (unordered_env), traces of its [[speed]] and [[trace]] windows,
+      psoxide-pgo search over the committed layout's file, relink, proof that the relink follows
+      it; commits nothing (commit the layout, then bless and the tiers)
   psoxide-test lint [--repo DIR]
       load the game file and every journey; print the pad and open-loop findings
   psoxide-test tape --disc CUE --press SCHEDULE --out TAPE --steps N [--stop-at-poll P] [--pad analog|dualshock|digital]
@@ -191,7 +196,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
     }
     if matches!(
         command,
-        Some("run" | "bless" | "install" | "adapter" | "clean-stage")
+        Some("run" | "bless" | "install" | "adapter" | "clean-stage" | "layout")
     ) {
         // Nothing this process starts may outlive it (procs.rs).
         procs::install_signal_handlers();
@@ -207,6 +212,7 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         }
         Some("bless") => bless(&no_rebase(checked(&args[1..])?)?),
         Some("lint") => lint(&no_rebase(checked(&args[1..])?)?),
+        Some("layout") => layout(&args[1..]),
         Some("install") => install(&checked(&args[1..])?),
         Some("install-check") => stage::install::check_command(&args[1..]),
         Some("adapter") => adapter(&args[1..]),
@@ -332,6 +338,32 @@ fn context<'a>(o: &Options, game: &'a Game, config: &'a Config) -> Result<Ctx<'a
         )),
         jobs_held: std::sync::atomic::AtomicUsize::new(0),
     })
+}
+
+/// `psoxide-test layout [--repo DIR] [--build NAME]`: the layout search (stage/layout.rs).
+fn layout(args: &[String]) -> Result<ExitCode, String> {
+    let mut rest = Vec::new();
+    let mut only = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--build" {
+            only = Some(it.next().cloned().ok_or("--build needs a name")?);
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let o = no_rebase(checked(&rest)?)?;
+    let config = Config::load()?;
+    let game = Game::load(&o.repo)?;
+    let ctx = context(&o, &game, &config)?;
+    let result = stage::layout::run(&ctx, only.as_deref());
+    print_stage(&result);
+    if result.passed() {
+        println!("layout written: commit it, then `psoxide-test bless` and the tiers");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
 }
 
 fn not_run(name: &str, needs: &str) -> StageResult {
