@@ -211,9 +211,9 @@ like no search. A baseline records the stamp as `method`/`passes` (or, blessed b
 The layouts are read at the result's commit: a `[[build]]`'s `layout_files` (paths in the repo),
 or when it names none every tracked `*.layout` file whose first line is `# psoxide-pgo layout
 1`. A game with no layout profile passes; a build with `layout = false` has none. A layout from
-`order` or `layout` (greedy), or one searched before the stamp existed, is refused: run the
-game's layout search on the commit (`psoxide-pgo search ... --start recorded` continues from the
-committed placement), commit the layout, bless, and run the full tier on that commit.
+`order` or `layout` (greedy), or one searched before the stamp existed, is refused: run
+`psoxide-test layout` on the commit, commit the layout, bless, and run the full tier on that
+commit.
 
 The stamp says where the search placed the code; the build stage proves the ship link put it
 there. A `[[build]]` may name `order`, the ordering file its link followed, inside `out`, with
@@ -223,6 +223,35 @@ fails unless every ordered function is in order; the check reports how many plac
 start where the model put them. The install build (`[[install]] build`) of a game whose
 committed layouts include a searched one must name `order`: a driver that links by itself and
 falls back to plain order would otherwise ship a stamp the disc does not follow.
+
+## The layout search: `psoxide-test layout`
+
+One command searches every game's I-cache layout, the same way for every game:
+`psoxide-test layout [--repo DIR] [--build NAME]` (stage/layout.rs). For each build that names
+`layout_files` (one file per build):
+
+1. The unordered first link: the build's own commands with its `unordered_env`, the variables
+   that make it link without the layout (`{ HLPSX_NO_LAYOUT = "1" }`, `{ PGO_VARIANT = "off" }`).
+2. The seed: the committed layout when it places on that link, else greedy counts
+   (`psoxide-pgo layout`) from the same replays as the traces.
+3. One fetch trace per window of the build on the first-link disc: its `[[speed]]` rows, resolved
+   as the speed stage resolves them, and its `[[trace]]` rows (the same fields, plus `weight`,
+   for gameplay the layout must serve that no speed window measures; a `[[trace]]` may run on its
+   `launch_args` alone, pad pulses for instance, with `polls` and no tape).
+4. `psoxide-pgo search` (the game's pin) over them, written over the layout file; the log must
+   show the conflict search and the file a `rounds N seed 0` stamp.
+5. The relink, its `order` check, and an independent proof: the order `place` gives the first
+   link from the new layout, followed by the relink's map with every placed function where the
+   search scored it, and the relink's map not equal to the first link's. Every other build naming
+   the same layout file must still link.
+
+The fields it reads besides `layout_files`, `map`, `exe`, `order` and `disc` (each optional, each
+only on a build with `layout_files`): `unordered_env` (needed), `link_script` (the script the
+ship link places with, default `.psoxide/sdk/psoxide.ld`; a game with its own, a menus region,
+names it), `place_map` and `place_exe` (inside `out`: the link `place` sees when it is not
+`map`/`exe`, a scene core's resident link), and `weight` on a window (default 1). A wrong script
+or image shows as placed functions away from their scored address, and the command fails naming
+the fields. It commits nothing: commit the layout, then `bless` and the tiers.
 
 ## Receipts and the SDK pin
 

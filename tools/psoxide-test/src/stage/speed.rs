@@ -233,47 +233,20 @@ pub fn run(ctx: &Ctx<'_>, all_offsets: bool) -> StageResult {
             .and_then(|a| a.get(&build.disc.replace(".cue", ".bin")))
             .cloned()
             .unwrap_or_default();
-        // An anchored window: where its anchor holds on this disc, and its tape fed from there.
-        let (anchor, tape) = if w.anchor.is_empty() {
-            (0, w.tape.as_ref().map(|t| ctx.repo.join(t)))
-        } else {
-            match anchor_poll(ctx, w, build, &disc, &disc_digest, &frontend)
-                .and_then(|p| Ok((p, anchored_tape(ctx, w, p)?)))
-            {
-                Ok((p, t)) => {
-                    located_facts.insert(format!("{}/anchor", w.name), p.to_string());
-                    (p, Some(t))
-                }
-                Err(e) => {
-                    unmeasurable.push(Check::fail(format!("{} anchor", w.name), e));
-                    continue;
-                }
+        let (tape, polls) = match resolve_window(
+            ctx,
+            w,
+            build,
+            &disc,
+            &disc_digest,
+            &frontend,
+            &mut located_facts,
+        ) {
+            Ok(found) => found,
+            Err(failed) => {
+                unmeasurable.push(failed);
+                continue;
             }
-        };
-        let polls = match w.polls {
-            Some([a, b]) => [a + anchor, b + anchor],
-            None => match locate(
-                ctx,
-                w,
-                build,
-                &disc,
-                &disc_digest,
-                &frontend,
-                tape.as_deref(),
-                anchor,
-            ) {
-                Ok(p) => {
-                    located_facts.insert(
-                        format!("{}/polls", w.name),
-                        format!("{}..{}", p[0] - anchor, p[1] - anchor),
-                    );
-                    p
-                }
-                Err(e) => {
-                    unmeasurable.push(Check::fail(format!("{} window", w.name), e));
-                    continue;
-                }
-            },
         };
         let offsets: Vec<i32> = if all_offsets || ctx.tier == Tier::Full {
             w.offsets.clone()
@@ -603,6 +576,58 @@ fn measure_one(
         let _ = ctx.receipts.put("speed", &key, &outcome);
     }
     (metrics, false)
+}
+
+/// Where a window runs on `disc`: the tape it is fed (an anchored window's tape cut at its
+/// anchor) and its poll range counted from power-on. An anchored window's anchor poll and a window
+/// by conditions' located polls go into `facts`. The error is the failed check, named after the
+/// window. The layout search (layout.rs) traces the same windows the same way.
+pub(crate) fn resolve_window(
+    ctx: &Ctx<'_>,
+    w: &Window,
+    build: &crate::game::Build,
+    disc: &Path,
+    disc_digest: &str,
+    frontend: &Path,
+    facts: &mut BTreeMap<String, String>,
+) -> Result<(Option<PathBuf>, [u32; 2]), Check> {
+    // An anchored window: where its anchor holds on this disc, and its tape fed from there.
+    let (anchor, tape) = if w.anchor.is_empty() {
+        (0, w.tape.as_ref().map(|t| ctx.repo.join(t)))
+    } else {
+        match anchor_poll(ctx, w, build, disc, disc_digest, frontend)
+            .and_then(|p| Ok((p, anchored_tape(ctx, w, p)?)))
+        {
+            Ok((p, t)) => {
+                facts.insert(format!("{}/anchor", w.name), p.to_string());
+                (p, Some(t))
+            }
+            Err(e) => return Err(Check::fail(format!("{} anchor", w.name), e)),
+        }
+    };
+    let polls = match w.polls {
+        Some([a, b]) => [a + anchor, b + anchor],
+        None => match locate(
+            ctx,
+            w,
+            build,
+            disc,
+            disc_digest,
+            frontend,
+            tape.as_deref(),
+            anchor,
+        ) {
+            Ok(p) => {
+                facts.insert(
+                    format!("{}/polls", w.name),
+                    format!("{}..{}", p[0] - anchor, p[1] - anchor),
+                );
+                p
+            }
+            Err(e) => return Err(Check::fail(format!("{} window", w.name), e)),
+        },
+    };
+    Ok((tape, polls))
 }
 
 /// Steps cap of the locating replay (the same ceiling psoxide-pgo gives its replays).

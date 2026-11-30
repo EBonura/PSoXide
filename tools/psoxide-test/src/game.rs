@@ -28,6 +28,11 @@ pub struct Game {
     pub sizes: Vec<Size>,
     #[serde(default, rename = "speed")]
     pub windows: Vec<Window>,
+    /// Extra replays the layout search traces (`psoxide-test layout`, stage/layout.rs) beside the
+    /// `[[speed]]` windows of the same build: gameplay a layout must serve that no speed window
+    /// measures. Same fields as `[[speed]]`; never measured or blessed.
+    #[serde(default, rename = "trace")]
+    pub traces: Vec<Window>,
     /// Load-time bars: boot to the game's first state, and scene loads, in VBlanks.
     #[serde(default, rename = "load")]
     pub loads: Vec<Load>,
@@ -162,6 +167,25 @@ pub struct Build {
     /// written into the receipt key when empty, so a game file without it keeps its keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layout_files: Vec<String>,
+    /// Environment that makes this build's commands link without its layout: the unordered
+    /// first link `psoxide-test layout` searches a placement for (for example
+    /// `{ HLPSX_NO_LAYOUT = "1" }`). Needed by the layout stage for a build with `layout_files`.
+    /// Not written into the receipt key when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unordered_env: BTreeMap<String, String>,
+    /// The linker script the ship link places its text with, relative to the repo root, as
+    /// `psoxide-pgo place` and `search` must read it (default `.psoxide/sdk/psoxide.ld`). A game
+    /// with its own script (a menus region) names it here: placed against the wrong one, the
+    /// relink cannot follow the order. Not written into the receipt key when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_script: Option<String>,
+    /// The link map and executable inside `out` that `psoxide-pgo place` sees in this build, when
+    /// they are not `map` and `exe` (a scene core's resident link). Not written into the receipt
+    /// key when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place_exe: Option<String>,
     /// The link map inside `out` (size and symbols read it).
     #[serde(default)]
     pub map: Option<String>,
@@ -313,6 +337,9 @@ pub struct Window {
     /// beyond the measured phase spread. The install profile (the default) ignores it.
     #[serde(default)]
     pub landing_work_slack_permille: Option<u32>,
+    /// This window's weight in the layout search's objective (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
 }
 
 /// One load-time row: the VBlanks from one game state to another on the PSoXide frontend.
@@ -702,50 +729,52 @@ impl Game {
                 return Err("[size]: a tolerance other than 0 needs `reason`".into());
             }
         }
-        for w in &self.windows {
-            known(&w.build, "[[speed]]")?;
+        let rows = self
+            .windows
+            .iter()
+            .map(|w| (w, "[[speed]]"))
+            .chain(self.traces.iter().map(|w| (w, "[[trace]]")));
+        for (w, what) in rows {
+            known(&w.build, what)?;
             if let Some(m) = w
                 .models
                 .iter()
                 .find(|m| !crate::stage::FULL_MODELS.contains(&m.as_str()) || *m == "real")
             {
                 return Err(format!(
-                    "[[speed]] `{}`: models lists `{m}`; name another full-tier model (real is \
+                    "{what} `{}`: models lists `{m}`; name another full-tier model (real is \
                      always measured)",
                     w.name
                 ));
             }
             if w.hold_last && w.tape.is_none() {
-                return Err(format!("[[speed]] `{}`: hold_last needs a tape", w.name));
+                return Err(format!("{what} `{}`: hold_last needs a tape", w.name));
             }
             if !w.offsets.contains(&0) {
-                return Err(format!("[[speed]] `{}`: offsets must contain 0", w.name));
+                return Err(format!("{what} `{}`: offsets must contain 0", w.name));
             }
             if w.landing_slack_permille() > 1000 {
                 return Err(format!(
-                    "[[speed]] `{}`: landing_work_slack_permille is thousandths (at most 1000)",
+                    "{what} `{}`: landing_work_slack_permille is thousandths (at most 1000)",
                     w.name
                 ));
             }
             match (w.anchor.is_empty(), w.anchor_max_polls) {
                 (true, None) if w.anchor_tape.is_some() => {
-                    return Err(format!(
-                        "[[speed]] `{}`: anchor_tape without anchor",
-                        w.name
-                    ))
+                    return Err(format!("{what} `{}`: anchor_tape without anchor", w.name))
                 }
                 (true, None) => {}
                 (false, Some(_)) => {
                     if w.tape.is_none() {
                         return Err(format!(
-                            "[[speed]] `{}`: an anchored window replays a tape fed from its \
+                            "{what} `{}`: an anchored window replays a tape fed from its \
                              anchor: declare tape",
                             w.name
                         ));
                     }
                     if w.launch_args.iter().any(|a| a == "--press") {
                         return Err(format!(
-                            "[[speed]] `{}`: a --press schedule counts frames from power-on, \
+                            "{what} `{}`: a --press schedule counts frames from power-on, \
                              which an anchor does not move: transcribe it into the tape (presses \
                              after the anchor) and anchor_tape (presses that reach it)",
                             w.name
@@ -753,48 +782,50 @@ impl Game {
                     }
                     if self.build(&w.build).is_some_and(|b| b.map.is_none()) {
                         return Err(format!(
-                            "[[speed]] `{}`: build `{}` declares no map to resolve the anchor",
+                            "{what} `{}`: build `{}` declares no map to resolve the anchor",
                             w.name, w.build
                         ));
                     }
                 }
                 (false, None) => {
                     return Err(format!(
-                        "[[speed]] `{}`: anchor needs anchor_max_polls (where the replay looking \
+                        "{what} `{}`: anchor needs anchor_max_polls (where the replay looking \
                          for it gives up)",
                         w.name
                     ))
                 }
                 (true, Some(_)) => {
                     return Err(format!(
-                        "[[speed]] `{}`: anchor_max_polls without anchor",
+                        "{what} `{}`: anchor_max_polls without anchor",
                         w.name
                     ))
                 }
             }
             match (&w.tape, w.polls, &w.from, &w.until) {
                 (Some(_), Some([a, b]), None, None) if a < b => {}
-                (Some(_), Some(_), None, None) => {
-                    return Err(format!("[[speed]] `{}`: polls must be [from, to]", w.name))
+                // A traced replay may be driven by its launch arguments alone (pad pulses).
+                (None, Some([a, b]), None, None) if what == "[[trace]]" && a < b => {}
+                (_, Some(_), None, None) if what == "[[trace]]" || w.tape.is_some() => {
+                    return Err(format!("{what} `{}`: polls must be [from, to]", w.name))
                 }
                 (_, None, Some(_), Some(_)) => {
                     if w.max_polls.is_none() {
                         return Err(format!(
-                            "[[speed]] `{}`: a window by conditions needs max_polls (where the \
+                            "{what} `{}`: a window by conditions needs max_polls (where the \
                              locating replay gives up)",
                             w.name
                         ));
                     }
                     if self.build(&w.build).is_some_and(|b| b.map.is_none()) {
                         return Err(format!(
-                            "[[speed]] `{}`: build `{}` declares no map to resolve the conditions",
+                            "{what} `{}`: build `{}` declares no map to resolve the conditions",
                             w.name, w.build
                         ));
                     }
                 }
                 _ => {
                     return Err(format!(
-                        "[[speed]] `{}`: a window is tape + polls, or from + until conditions",
+                        "{what} `{}`: a window is tape + polls, or from + until conditions",
                         w.name
                     ))
                 }
@@ -1007,6 +1038,7 @@ impl Game {
                 }
             }
         }
+        self.validate_layout_fields()?;
         let needs_disc = |name: &str, what: &str| match self.build(name) {
             Some(b) if b.disc.is_empty() => Err(format!(
                 "{what} names build `{name}`, which declares no disc"
@@ -1015,6 +1047,9 @@ impl Game {
         };
         for w in &self.windows {
             needs_disc(&w.build, "[[speed]]")?;
+        }
+        for w in &self.traces {
+            needs_disc(&w.build, "[[trace]]")?;
         }
         for l in &self.loads {
             needs_disc(&l.build, "[[load]]")?;
@@ -1041,6 +1076,73 @@ impl Game {
     /// The build of this name.
     pub fn build(&self, name: &str) -> Option<&Build> {
         self.builds.iter().find(|b| b.name == name)
+    }
+
+    /// The windows the layout search traces for `build`: its `[[speed]]` rows, then its
+    /// `[[trace]]` rows.
+    pub fn layout_windows(&self, build: &str) -> Vec<&Window> {
+        self.windows
+            .iter()
+            .chain(&self.traces)
+            .filter(|w| w.build == build)
+            .collect()
+    }
+
+    /// The layout search's fields: only on a build that names its `layout_files`, a weight of
+    /// at least 1, one name per traced window of a build, and a `[[trace]]` only for a build
+    /// with a layout.
+    fn validate_layout_fields(&self) -> Result<(), String> {
+        for b in &self.builds {
+            let set = [
+                (!b.unordered_env.is_empty(), "unordered_env"),
+                (b.link_script.is_some(), "link_script"),
+                (b.place_map.is_some(), "place_map"),
+                (b.place_exe.is_some(), "place_exe"),
+            ];
+            if let Some((_, field)) = set.iter().find(|(on, _)| *on) {
+                if b.layout_files.is_empty() {
+                    return Err(format!(
+                        "build `{}`: {field} serves the layout search, which needs the build's \
+                         layout_files",
+                        b.name
+                    ));
+                }
+            }
+            if b.layout_files.len() > 1 && !b.unordered_env.is_empty() {
+                return Err(format!(
+                    "build `{}`: the layout search places one layout per build; it names {} \
+                     layout_files",
+                    b.name,
+                    b.layout_files.len()
+                ));
+            }
+            let mut names = std::collections::BTreeSet::new();
+            for w in self.layout_windows(&b.name) {
+                if !names.insert(w.name.as_str()) {
+                    return Err(format!(
+                        "build `{}`: two traced windows are named `{}`",
+                        b.name, w.name
+                    ));
+                }
+            }
+        }
+        for w in self.windows.iter().chain(&self.traces) {
+            if w.weight == Some(0) {
+                return Err(format!("window `{}`: weight must be at least 1", w.name));
+            }
+        }
+        for t in &self.traces {
+            if self
+                .build(&t.build)
+                .is_some_and(|b| b.layout_files.is_empty())
+            {
+                return Err(format!(
+                    "[[trace]] `{}`: build `{}` names no layout_files to search for",
+                    t.name, t.build
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
