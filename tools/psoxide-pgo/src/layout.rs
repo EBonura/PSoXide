@@ -105,13 +105,15 @@ const VARIANT_TAG: &str = "# variant: ";
 /// comment lines, to refuse installing a game whose committed layout was never searched.
 pub const SEARCHED_TAG: &str = "# psoxide-pgo searched: ";
 
-/// What a search stamp records: the search's rounds and seed.
+/// What a search stamp records: the search's rounds (the refinement passes of a conflict
+/// search; layouts searched before it count random rounds) and seed (0 for a conflict search,
+/// which draws nothing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SearchStamp {
-    /// The search's `--rounds`.
+    /// The search's `--passes` (an older layout: its `--rounds`).
     pub rounds: usize,
-    /// The search's `--seed`.
+    /// 0 for a conflict search (an older layout: its `--seed`).
     pub seed: u64,
 }
 

@@ -18,7 +18,7 @@
 #   FLOW_PGO       how to run psoxide-pgo. Default: the game's pinned copy,
 #                  cargo run -q --release --locked --manifest-path REPO/.psoxide/tools/psoxide-pgo/Cargo.toml --
 #
-# Exit 0 only when the layout carries the search stamp for the configured rounds and seed, the
+# Exit 0 only when the layout carries a conflict search stamp (seed 0), the
 # ship build linked with it, and `psoxide-pgo followed` proves the ship map puts every ordered
 # function in order with at most MAX_DRIFT placed functions away from the searched address.
 set -euo pipefail
@@ -55,7 +55,7 @@ GAME= LAYOUT= LINKER_SCRIPT= DISC_NAME=
 FIRST_BUILD= FIRST_EXE= FIRST_MAP= FIRST_DISC=
 SHIP_BUILD= SHIP_EXE= SHIP_MAP= SHIP_DISC=
 SEED_BUILD= ALSO_BUILDS= LAUNCH_ARGS= WINDOWS= WEIGHTS=
-ROUNDS=600 SEED=1 BATCH=24 THREADS=4 START=greedy MAX_DRIFT=0 MIN_ROUNDS=600 STEPS=40000000000
+THREADS=4 START=greedy MAX_DRIFT=0 STEPS=40000000000
 # shellcheck disable=SC1090
 . "$config"
 [ -n "$threads" ] && THREADS=$threads
@@ -63,11 +63,11 @@ for v in GAME LAYOUT LINKER_SCRIPT FIRST_BUILD FIRST_EXE FIRST_MAP FIRST_DISC \
          SHIP_BUILD SHIP_EXE SHIP_MAP SHIP_DISC WINDOWS; do
   [ -n "${!v}" ] || die "config $config sets no $v"
 done
-# No early stop: the search runs every round it is given, and a short search is refused here.
-# A 1-round search writes a valid stamp that the install check accepts, while its placement can
-# measure no better than no layout at all.
-[ "$ROUNDS" -ge "$MIN_ROUNDS" ] 2>/dev/null \
-  || die "ROUNDS=$ROUNDS is under MIN_ROUNDS=$MIN_ROUNDS (the psoxide-pgo README's recipe is 600)"
+# The random-round search is gone: a config that still sets its knobs is stale.
+for v in ROUNDS SEED BATCH MIN_ROUNDS; do
+  [ -z "${!v-}" ] \
+    || die "config $config sets $v, an option of the removed random search; psoxide-pgo search now builds the placement from the traces' conflicts (drop $v)"
+done
 PGO=${FLOW_PGO:-cargo run -q --release --locked --manifest-path "$repo/.psoxide/tools/psoxide-pgo/Cargo.toml" --}
 WRAP=${FLOW_EMU_WRAP:-}
 export FLOW_FRONTEND=$frontend FLOW_REPO=$repo FLOW_WORK=$work
@@ -129,7 +129,7 @@ if [ "$plan" = 1 ]; then
   echo "also builds   ${ALSO_BUILDS:-(none)}"
   echo "ship build    $SHIP_BUILD"
   echo "              exe $SHIP_EXE map $SHIP_MAP disc $SHIP_DISC"
-  echo "search        rounds $ROUNDS seed $SEED batch $BATCH threads $THREADS start $START (no early stop)"
+  echo "search        conflict, threads $THREADS start $START"
   echo "launch args   $LAUNCH_ARGS"
   echo "windows:"
   echo "$WINDOWS" | while read -r n t a b w extra; do
@@ -215,16 +215,18 @@ $WINDOWS
 EOF
   [ ${#args[@]} -gt 0 ] || die "WINDOWS lists no window"
   if ! pgo search "$work/seed.layout" "$work/first/link.map" "$work/first/image.exe" "$script_path" \
-      "$layout_path" "${args[@]}" --rounds "$ROUNDS" --seed "$SEED" --batch "$BATCH" \
+      "$layout_path" "${args[@]}" \
       --threads "$THREADS" --start "$START" 2>&1 | tee "$work/search.log"; then
     die "psoxide-pgo search failed (log $work/search.log)"
   fi
-  grep -q "^search: seed $SEED rounds $ROUNDS batch $BATCH: " "$work/search.log" \
-    || die "the search log does not show $ROUNDS rounds at seed $SEED"
+  grep -q "^search: method conflict " "$work/search.log" \
+    || die "the search log shows no conflict search (is the game's pinned psoxide-pgo older than the conflict search?)"
 fi
 stamp=$(awk '/^#/{ if (index($0, "# psoxide-pgo searched: ") == 1) { print; exit } next } { exit }' "$layout_path")
-[ "$stamp" = "# psoxide-pgo searched: rounds $ROUNDS seed $SEED" ] \
-  || die "$LAYOUT carries '${stamp:-no search stamp}', not rounds $ROUNDS seed $SEED"
+case $stamp in
+  "# psoxide-pgo searched: rounds "[0-9]*" seed 0") ;;
+  *) die "$LAYOUT carries '${stamp:-no search stamp}', not a conflict search's stamp (rounds N seed 0)" ;;
+esac
 say "stamp: $stamp"
 
 # ---- 5. ship: the game's shipping build, now linking the searched layout ---------------------
@@ -282,7 +284,7 @@ say "ship disc $work/ship/disc.cue, exe $(shasum -a 256 "$work/ship/image.exe" |
 cat <<EOF
 
 Next (this script commits and blesses nothing):
-  1. git -C $repo add $LAYOUT && git -C $repo commit -m "pgo: searched layout ($ROUNDS rounds, seed $SEED)"
+  1. git -C $repo add $LAYOUT && git -C $repo commit -m "pgo: searched layout (conflict search)"
   2. psoxide-test run --tier quick --repo $repo      speed against the current baseline
   3. psoxide-test bless --repo $repo                 the searched layout's baseline
   4. psoxide-test run --tier full --repo $repo       then land, then install (install profile)

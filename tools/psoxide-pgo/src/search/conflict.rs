@@ -1,9 +1,9 @@
 //! Conflict placement: the placement built from the traces' conflicts, one
 //! function at a time, then refined by exact replays of a few chosen moves.
 //!
-//! [`super::search`] draws random moves and keeps the best of each batch. It
-//! never asks where a function should go; it tries offsets and replays. This
-//! module answers the question directly. A direct-mapped set misses on a
+//! A placement search could draw random moves and keep the best of each batch,
+//! but that never asks where a function should go; it only tries offsets and
+//! replays. This module answers the question directly. A direct-mapped set misses on a
 //! fetch exactly when another line of that set was fetched since the line's
 //! own last fetch. So against code whose addresses are known, the stalls a
 //! function `f` adds at each of the 256 line offsets in the cache can all be

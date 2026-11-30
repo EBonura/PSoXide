@@ -6,7 +6,7 @@
 #
 # OVL_DIR is hello-core-overlay/build.sh's output (the scene-core gate's OUT/ovl). Steps: count the
 # words the volatile disc runs (the seed layout), record a fetch trace of the same run, search
-# (ROUNDS, default 40), relink the program with the searched layout through `psoxide-pgo apply`
+# (the conflict search, `psoxide-pgo search`'s only method), relink the program with the searched layout through `psoxide-pgo apply`
 # (which refuses a relink that does not follow its order file), check the relinked map with
 # `place` and `followed`, press the volatile disc again with the relinked EXE and run it to its
 # PASS line. Exits 1 on any failure. Needs HOST_BIN (psoxide-pgo, mkisopsx, psx-exe) and
@@ -18,7 +18,6 @@ W=${2:?usage: pgo_search_gate.sh OVL_DIR WORK_DIR}
 ROOT=$(pwd)
 HOST_BIN=${HOST_BIN:-$ROOT/target/release}
 GUEST_TARGET=${GUEST_TARGET:-$ROOT/build/examples}
-ROUNDS=${ROUNDS:-40}
 PGO="$HOST_BIN/psoxide-pgo"
 SCRIPT=$ROOT/sdk/psoxide.ld
 CRATE=sdk/examples/hello-core-overlay
@@ -41,9 +40,9 @@ emu --path "$OVL/volatile.cue" --fetch-trace-log "$W/run.trace" --fetch-trace-st
 # 3. The search.
 "$PGO" search "$W/seed.layout" "$OVL/hello-core-overlay.map" "$OVL/hello-core-overlay.exe" \
     "$SCRIPT" "$W/searched.layout" --trace run "$OVL/hello-core-overlay.map" \
-    "$OVL/hello-core-overlay.exe" "$W/run.trace" --rounds "$ROUNDS" --seed 1 --threads 2 \
+    "$OVL/hello-core-overlay.exe" "$W/run.trace" --threads 2 \
     >"$W/search.log" 2>&1 || fail "search ($W/search.log)"
-grep -q "^# psoxide-pgo searched: rounds $ROUNDS seed 1" "$W/searched.layout" ||
+grep -q "^# psoxide-pgo searched: rounds [0-9][0-9]* seed 0$" "$W/searched.layout" ||
     fail "the searched layout has no search stamp"
 # 4. The ship relink with it (apply refuses a relink that does not follow the order).
 FLAGS='"-Zunstable-options","-Cpanic=immediate-abort","-Cllvm-args=-disable-mips-df-succbb-search=false","-Cllvm-args=-disable-mips-df-forward-search=false"'

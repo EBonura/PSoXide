@@ -1,7 +1,7 @@
 # pgo-search-flow
 
 One script, `search-flow.sh`, that gives a game a `psoxide-pgo search` layout (the one
-`psoxide-test install` accepts: its header carries `# psoxide-pgo searched: rounds N seed N`),
+`psoxide-test install` accepts: its header carries `# psoxide-pgo searched: rounds N seed N`; a conflict search writes its passes and seed 0),
 rebuilds the shipping link with it, and proves the shipping map follows it. Host only: it lives
 outside the guest paths, so it moves no game's guest tree, and it runs the game's own pinned
 psoxide-pgo (`.psoxide/tools/psoxide-pgo`), so the layout it writes is the format that pin reads.
@@ -35,11 +35,10 @@ Give the clone's `origin` the game's own repository URL (the gate names the prog
    and code hash, so the unordered disc of the same code serves). A short replay finds the route
    tick of the window's first poll, then the traced replay runs to its last poll. Windows run one
    at a time, one emulator.
-4. **search**: `psoxide-pgo search` over every window and weight, `ROUNDS` rounds (default 600)
-   at `SEED`, written over `LAYOUT` in the repository. No early stop: the search runs every round,
-   and the flow refuses `ROUNDS` under `MIN_ROUNDS` (600), because a 1-round search writes a stamp
-   the install check accepts while its placement can measure no better than no layout. The flow
-   then checks the stamp names exactly these rounds and seed.
+4. **search**: `psoxide-pgo search` over every window and weight (the conflict search, its only
+   method), written over `LAYOUT` in the repository. The flow checks the log shows a conflict
+   search (a game pinned to a psoxide-pgo from before it would run the old random search under
+   other names) and that the stamp ends in `seed 0`.
 5. **ship**: the game's shipping build (`SHIP_BUILD`, the harness's `[[build]] ship` command),
    now linking the searched layout.
 6. **also**: every other build that links the same layout (`ALSO_BUILDS`: a gate or test disc
@@ -83,7 +82,7 @@ it. Build commands run in the repository with `FLOW_OUT` (where to put a disc), 
 | `ALSO_BUILDS` | optional, one per line: `name command`, every other build linking `LAYOUT` |
 | `LAUNCH_ARGS` | frontend arguments of every replay (the speed windows' `launch_args`) |
 | `WINDOWS` | one per line: `name tape from-poll to-poll weight [extra launch args]`; tape `-` for none |
-| `ROUNDS`, `SEED`, `BATCH`, `THREADS`, `START` | search settings (600, 1, 24, 4, greedy) |
+| `THREADS`, `START` | search settings (4, greedy); a config that sets `ROUNDS`, `SEED` or `BATCH` is refused |
 | `MAX_DRIFT` | placed functions allowed away from the searched address (0) |
 
 Take the windows from the game's `psoxide-test.toml` speed rows, so the layout is fitted to what

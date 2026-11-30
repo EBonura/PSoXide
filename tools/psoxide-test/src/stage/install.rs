@@ -397,9 +397,10 @@ impl SpeedFacts {
 /// comment lines.
 pub const SEARCHED_TAG: &str = "# psoxide-pgo searched: ";
 
-/// Fewest search rounds an installed layout may carry in its stamp: the psoxide-pgo README's
-/// recipe and the floor tools/pgo-search-flow refuses under. A search stopped after a round or
-/// two measures like no search (one landed with `rounds 1`, 11-22) but carries the same stamp.
+/// Fewest rounds a layout stamped by the removed random search may carry (its seed is not 0). A
+/// search stopped after a round or two measured like no search (one landed with `rounds 1`,
+/// 11-22) but carried the same stamp. The conflict search, the only one left, writes seed 0 and
+/// its passes as the rounds: it draws nothing, so it has no such floor.
 pub const MIN_SEARCH_ROUNDS: u64 = 600;
 
 /// The first line of every psoxide-pgo layout profile.
@@ -562,7 +563,8 @@ pub fn check(j: &Judged<'_>, installed: Installed<'_>, rebase: bool) -> Result<A
 /// - it is a complete full PASS (tier full, verdict PASS, nothing missing), of a clean tree,
 ///   on the install profile (a landing-profile result is refused);
 /// - a searched layout: every committed layout profile of the installed builds carries
-///   psoxide-pgo's search stamp ([`SEARCHED_TAG`]) with at least [`MIN_SEARCH_ROUNDS`] rounds;
+///   psoxide-pgo's search stamp ([`SEARCHED_TAG`]); one from the removed random search (seed not
+///   0) needs at least [`MIN_SEARCH_ROUNDS`] rounds, a conflict search's (seed 0) any;
 ///   a game with no layout profile passes;
 /// - never slower than the installed build: only [`Installed::Nothing`] is a first install.
 ///   The installed facts must describe the library's bin (`bin_sha256`). For every row they
@@ -643,16 +645,16 @@ pub fn check_approved(
         .iter()
         .filter_map(|l| {
             let (rounds, seed) = search_stamp(&l.text)?;
-            (rounds < MIN_SEARCH_ROUNDS)
+            (seed != 0 && rounds < MIN_SEARCH_ROUNDS)
                 .then(|| format!("{} (rounds {rounds} seed {seed})", l.path))
         })
         .collect();
     if !short.is_empty() {
         return Err(format!(
             "result {at} links with a layout searched for fewer than {MIN_SEARCH_ROUNDS} rounds \
-             at commit {}: {}. A short search places like no search; run it for at least \
-             {MIN_SEARCH_ROUNDS} rounds with no early stop (tools/pgo-search-flow), commit the \
-             layout, then bless and run the full tier on that commit",
+             at commit {}: {}. A short random search places like no search, and that search is \
+             gone: run `psoxide-pgo search` (tools/pgo-search-flow), commit the layout, then \
+             bless and run the full tier on that commit",
             util::short(&r.commit),
             short.join(", ")
         ));
@@ -2218,6 +2220,9 @@ mod tests {
             e.contains("fewer than 600") && e.contains("rounds 1 seed 1"),
             "{e}"
         );
+        // A conflict search (seed 0) writes its passes as the rounds and is accepted at any.
+        let conflict = SEARCHED.replacen("rounds 600 seed 1", "rounds 4 seed 0", 1);
+        assert!(with(&[layout("pgo/g.layout", &conflict)]).is_ok());
     }
 
     #[test]

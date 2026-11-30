@@ -12,8 +12,8 @@
 //! (format below). [`Traces::read`] binds each run to the function of the
 //! link being placed (by portable name and code hash, as layout profiles
 //! bind) and reduces it, [`Traces::simulate`] replays it through a model of
-//! the R3000's cache at any set of function addresses, and [`search`]
-//! moves functions to the cache offsets that cost the fewest stall cycles.
+//! the R3000's cache at any set of function addresses, and [`conflict`]
+//! places functions at the cache offsets that cost the fewest stall cycles.
 //!
 //! The cache (the emulator's model, after the CXD8606Q): 256 lines of 16
 //! bytes, direct-mapped on bits 4..12 of the physical address, a valid bit
@@ -702,10 +702,12 @@ pub struct Outcome {
     pub misses: u64,
 }
 
-/// A small deterministic generator (xorshift64*), so a seed names a search.
+/// A small deterministic generator (xorshift64*) for the tests' traces.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 
+#[cfg(test)]
 impl Rng {
     pub fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
@@ -797,31 +799,6 @@ impl Pool {
         }
         (slots, filled)
     }
-}
-
-/// The search's settings.
-#[derive(Clone, Debug)]
-pub struct Settings {
-    pub seed: u64,
-    /// Rounds of the search; each evaluates `batch` candidates.
-    pub rounds: usize,
-    pub batch: usize,
-    pub threads: usize,
-    /// Print the objective every 50 rounds.
-    pub progress: bool,
-}
-
-/// A search's result and what it cost.
-pub struct Found {
-    pub listed: Vec<usize>,
-    /// The objective (1.0 per window at the start) before and after.
-    pub start: f64,
-    pub end: f64,
-    /// Stall cycles per window at the start and at the end.
-    pub start_stalls: Vec<u64>,
-    pub end_stalls: Vec<u64>,
-    pub evaluations: usize,
-    pub accepted: usize,
 }
 
 /// Scores candidates against the current placement by replaying only the
@@ -953,179 +930,8 @@ fn objective(traces: &Traces, stalls: &[u64], baseline: &[u64]) -> f64 {
         .sum()
 }
 
-/// A candidate move: new targets for some hot entries.
-fn mutate(plan: &Plan, rng: &mut Rng, pick: &[f64]) -> Plan {
-    let mut next = plan.clone();
-    let choose = |rng: &mut Rng| -> usize {
-        let total: f64 = pick.iter().sum();
-        if total <= 0.0 {
-            return rng.below(plan.hot.len());
-        }
-        let mut x = (rng.next() >> 11) as f64 / (1u64 << 53) as f64 * total;
-        for (at, &weight) in pick.iter().enumerate() {
-            if x < weight {
-                return at;
-            }
-            x -= weight;
-        }
-        pick.len() - 1
-    };
-    let f = choose(rng);
-    match rng.below(4) {
-        // Anywhere in the cache, on a word.
-        0 => next.target[f] = 4 * rng.below((CACHE / 4) as usize) as u32,
-        // A few lines either way.
-        1 => {
-            let lines = rng.below(33) as i32 - 16;
-            next.target[f] = (next.target[f] as i32 + 16 * lines).rem_euclid(CACHE as i32) as u32;
-        }
-        // A word or three either way: which words share a line.
-        2 => {
-            let words = rng.below(7) as i32 - 3;
-            next.target[f] = (next.target[f] as i32 + 4 * words).rem_euclid(CACHE as i32) as u32;
-        }
-        // Trade offsets with another hot function.
-        _ => {
-            let g = choose(rng);
-            next.target.swap(f, g);
-        }
-    }
-    next
-}
-
-/// Search placements from `start`: each round mutates the current plan
-/// `batch` times (functions that stall more are picked more often), scores
-/// every candidate by replaying the traces, and keeps the best when it
-/// lowers the objective. Candidates are drawn in sequence and ties go to the
-/// first, so the result depends only on the inputs and the seed, never on
-/// the thread count.
-pub fn search(
-    link: &Link,
-    traces: &Traces,
-    pool: &Pool,
-    start: Plan,
-    settings: &Settings,
-) -> Found {
-    let place = |plan: &Plan| -> (Vec<usize>, Vec<u32>) {
-        let (listed, _) = plan.listing(link, pool);
-        let address = link.realize(&listed);
-        (listed, address)
-    };
-    let (mut listed, address) = place(&start);
-    let baseline: Vec<u64> = (0..traces.windows.len())
-        .map(|w| traces.simulate(w, &address).stalls)
-        .collect();
-    let mut stalls = baseline.clone();
-    let mut current = objective(traces, &stalls, &baseline);
-    let mut delta = Delta::new(traces, &address, stalls.clone());
-    let start_score = current;
-    let start_stalls = stalls.clone();
-    let mut plan = start;
-    let mut rng = Rng::new(settings.seed);
-    let mut evaluations = traces.windows.len();
-    let mut accepted = 0;
-    let began = std::time::Instant::now();
-    let index_of: HashMap<usize, usize> =
-        plan.hot.iter().enumerate().map(|(i, &k)| (k, i)).collect();
-    let mut pick = vec![0.0; plan.hot.len()];
-    for round in 0..settings.rounds {
-        if round % 16 == 0 {
-            // Re-weight the picks by where the stalls are now.
-            let address = link.realize(&listed);
-            pick.fill(0.0);
-            for (w, (window, &base)) in traces.windows.iter().zip(&baseline).enumerate() {
-                let (_, charged) = traces.attribute(w, &address, link.sections.len());
-                for (k, &cycles) in charged.iter().enumerate() {
-                    if let Some(&i) = index_of.get(&k) {
-                        pick[i] += window.weight * cycles as f64 / base.max(1) as f64;
-                    }
-                }
-            }
-            // Every function keeps some chance: a quiet one may be the one
-            // in the way.
-            let floor = pick.iter().sum::<f64>() / pick.len().max(1) as f64 * 0.05;
-            for weight in &mut pick {
-                *weight += floor;
-            }
-        }
-        let candidates: Vec<Plan> = (0..settings.batch)
-            .map(|_| mutate(&plan, &mut rng, &pick))
-            .collect();
-        let results = evaluate(
-            traces,
-            &delta,
-            &candidates,
-            &place,
-            &baseline,
-            settings.threads,
-        );
-        evaluations += candidates.len() * traces.windows.len();
-        let best = results
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1 .0.total_cmp(&b.1 .0).then(a.0.cmp(&b.0)));
-        if let Some((at, (cost, ..))) = best {
-            if *cost < current {
-                current = *cost;
-                plan = candidates[at].clone();
-                listed = results[at].2.clone();
-                stalls = results[at].1.clone();
-                delta.accept(&results[at].3, stalls.clone());
-                accepted += 1;
-            }
-        }
-        if settings.progress && (round + 1) % 50 == 0 {
-            println!(
-                "  round {}: objective {current:.4}, {accepted} moves kept, {:.0} s",
-                round + 1,
-                began.elapsed().as_secs_f64()
-            );
-        }
-    }
-    Found {
-        listed,
-        start: start_score,
-        end: current,
-        start_stalls,
-        end_stalls: stalls,
-        evaluations,
-        accepted,
-    }
-}
-
-/// Lays a plan out: the listed sections and every section's address.
-type Place<'a> = dyn Fn(&Plan) -> (Vec<usize>, Vec<u32>) + Sync + 'a;
-
+/// A scored candidate: its objective, stalls per window, listing and addresses.
 type Scored = (f64, Vec<u64>, Vec<usize>, Vec<u32>);
-
-fn evaluate(
-    traces: &Traces,
-    delta: &Delta<'_>,
-    candidates: &[Plan],
-    place: &Place<'_>,
-    baseline: &[u64],
-    threads: usize,
-) -> Vec<Scored> {
-    let threads = threads.clamp(1, candidates.len().max(1));
-    let per = candidates.len().div_ceil(threads);
-    let mut results: Vec<Option<Scored>> = vec![None; candidates.len()];
-    std::thread::scope(|scope| {
-        for (chunk, out) in candidates.chunks(per).zip(results.chunks_mut(per)) {
-            scope.spawn(move || {
-                for (plan, slot) in chunk.iter().zip(out.iter_mut()) {
-                    let (listed, address) = place(plan);
-                    let stalls = delta.stalls(&address);
-                    let cost = objective(traces, &stalls, baseline);
-                    *slot = Some((cost, stalls, listed, address));
-                }
-            });
-        }
-    });
-    results
-        .into_iter()
-        .map(|result| result.expect("every candidate is scored"))
-        .collect()
-}
 
 /// The plan a link already has: its traced sections in address order, each
 /// targeting where it is now.
@@ -1191,9 +997,8 @@ pub fn recorded(link: &Link, listed: &[usize]) -> layout::Recorded {
 
 pub const USAGE: &str = "\
        psoxide-pgo search <in.layout> <link.map> <image.exe> <linker-script> <out.layout>
-                          (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--seed N]
-                          [--rounds N] [--batch N] [--threads N] [--start greedy|link|recorded]
-                          [--method random|conflict] [--share F] [--passes N] [--top N]
+                          (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--threads N]
+                          [--start greedy|link|recorded] [--share F] [--passes N] [--top N]
                           [--offsets N]
        psoxide-pgo icache <link.map> <image.exe> <linker-script> (--trace NAME MAP EXE TRACE)...
                           [--order FILE]... [--at MAP EXE]... [--layout FILE]... [--functions]";
@@ -1213,12 +1018,10 @@ struct Args {
     orders: Vec<String>,
     ats: Vec<(String, String)>,
     layouts: Vec<String>,
-    settings: Settings,
+    threads: usize,
     start: String,
     functions: bool,
-    /// `random` (rounds of drawn moves) or `conflict` ([`conflict`]).
-    method: String,
-    /// `conflict`: the share of the traced weight it places.
+    /// The share of the traced weight it places.
     share: f64,
     refine: conflict::Refine,
 }
@@ -1231,16 +1034,9 @@ fn parse(args: &[String]) -> Result<Args> {
         orders: Vec::new(),
         ats: Vec::new(),
         layouts: Vec::new(),
-        settings: Settings {
-            seed: 1,
-            rounds: 2000,
-            batch: 24,
-            threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
-            progress: true,
-        },
+        threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
         start: "greedy".to_string(),
         functions: false,
-        method: "random".to_string(),
         share: 0.999,
         refine: conflict::Refine {
             passes: 4,
@@ -1288,17 +1084,14 @@ fn parse(args: &[String]) -> Result<Args> {
                 let values = take(&mut at, 2, flag)?;
                 parsed.ats.push((values[0].clone(), values[1].clone()));
             }
-            "--seed" => {
-                parsed.settings.seed = number(&take(&mut at, 1, flag)?[0], flag)? as u64;
-            }
-            "--rounds" => parsed.settings.rounds = number(&take(&mut at, 1, flag)?[0], flag)?,
-            "--batch" => parsed.settings.batch = number(&take(&mut at, 1, flag)?[0], flag)?.max(1),
-            "--threads" => {
-                parsed.settings.threads = number(&take(&mut at, 1, flag)?[0], flag)?.max(1);
-            }
+            "--rounds" | "--seed" | "--batch" => return Err(removed(flag).into()),
+            "--threads" => parsed.threads = number(&take(&mut at, 1, flag)?[0], flag)?.max(1),
             "--start" => parsed.start = take(&mut at, 1, flag)?.remove(0),
             "--functions" => parsed.functions = true,
-            "--method" => parsed.method = take(&mut at, 1, flag)?.remove(0),
+            "--method" => match take(&mut at, 1, flag)?[0].as_str() {
+                "conflict" => {}
+                other => return Err(format!("--method {other}: {}", removed(flag)).into()),
+            },
             "--share" => {
                 let value = take(&mut at, 1, flag)?.remove(0);
                 parsed.share = value
@@ -1318,12 +1111,21 @@ fn parse(args: &[String]) -> Result<Args> {
     if parsed.traces.is_empty() {
         return Err("at least one --trace NAME MAP EXE TRACE is needed".into());
     }
-    // A search of no rounds writes the start layout back with the searched stamp, which an
-    // install then takes for a searched layout.
-    if parsed.settings.rounds == 0 {
-        return Err("--rounds 0 searches nothing; give at least one round".into());
+    if parsed.refine.passes == 0 {
+        // A search of no passes writes the constructed layout with the searched stamp, which
+        // an install then takes for a refined one.
+        return Err("--passes 0 refines nothing; give at least one pass".into());
     }
     Ok(parsed)
+}
+
+/// What a stale script gets for an option of the removed random search.
+fn removed(flag: &str) -> String {
+    format!(
+        "{flag} belonged to the random-round search, which is gone: `psoxide-pgo search` builds \
+         the placement from the traces' conflicts and takes only --threads, --start, --share, \
+         --passes, --top and --offsets (drop {flag}; see `psoxide-pgo` usage)"
+    )
 }
 
 fn load_link(map: &str, exe: &str, patterns: &[String]) -> Result<Link> {
@@ -1457,7 +1259,7 @@ fn run_search(args: &Args) -> Result<()> {
         return Err(format!("usage:\n{USAGE}").into());
     };
     let text = std::fs::read_to_string(input)?;
-    let mut profile = layout::Layout::parse(&text)?;
+    let profile = layout::Layout::parse(&text)?;
     if let Some(before) = layout::SearchStamp::read(&text) {
         println!(
             "{input} was searched before (rounds {} seed {}); its stamp is replaced",
@@ -1505,58 +1307,10 @@ fn run_search(args: &Args) -> Result<()> {
         start.listing(&link, &pool).1
     );
     let began = std::time::Instant::now();
-    if args.method == "conflict" {
-        return run_conflict(args, &text, &link, &traces, &address, output, began);
-    }
-    if args.method != "random" {
-        return Err(format!("--method wants random or conflict, not {}", args.method).into());
-    }
-    let found = search(&link, &traces, &pool, start, &args.settings);
-    let settings = &args.settings;
-    let summary = format!(
-        "seed {} rounds {} batch {}: {} window replays, {} moves kept, objective {:.4} -> {:.4}",
-        settings.seed,
-        settings.rounds,
-        settings.batch,
-        found.evaluations,
-        found.accepted,
-        found.start,
-        found.end,
-    );
-    // The time goes to the terminal only: the file must be the same on every run.
-    println!(
-        "search: {summary} in {:.0} s",
-        began.elapsed().as_secs_f64()
-    );
-    for (w, window) in traces.windows.iter().enumerate() {
-        println!(
-            "  {}: {} -> {} stall cycles",
-            window.name, found.start_stalls[w], found.end_stalls[w]
-        );
-    }
-    profile.placement = Some(recorded(&link, &found.listed));
-    let names: Vec<String> = traces
-        .windows
-        .iter()
-        .map(|window| format!("{} (weight {})", window.name, window.weight))
-        .collect();
-    let stamp = layout::SearchStamp {
-        rounds: settings.rounds,
-        seed: settings.seed,
-    };
-    let out = searched_text(
-        &text,
-        stamp,
-        &summary,
-        &names.join(", "),
-        profile.placement.as_ref().expect("set above"),
-    );
-    std::fs::write(output, out)?;
-    println!("wrote {output}");
-    Ok(())
+    run_conflict(args, &text, &link, &traces, &address, output, began)
 }
 
-/// `search --method conflict`: build the placement from the traces'
+/// `search`: build the placement from the traces'
 /// conflicts and refine it ([`conflict`]). Its objective is normalised by
 /// the stalls of `--start`'s placement laid out as `search` lays out a plan,
 /// so it reads like a search's from the same start.
@@ -1599,15 +1353,7 @@ fn run_conflict(
         );
     }
     let lines = conflict::Lines::new(traces);
-    let built = conflict::construct(
-        link,
-        traces,
-        &lines,
-        &scale,
-        args.share,
-        args.settings.threads,
-        true,
-    );
+    let built = conflict::construct(link, traces, &lines, &scale, args.share, args.threads, true);
     let (listed, gap) = built.plan.listing(link, &built.pool);
     let address = link.realize(&listed);
     let missed = built
@@ -1628,7 +1374,7 @@ fn run_conflict(
         began.elapsed().as_secs_f64()
     );
     let refine = conflict::Refine {
-        threads: args.settings.threads,
+        threads: args.threads,
         ..args.refine
     };
     let refined = conflict::refine(
@@ -1966,7 +1712,9 @@ mod tests {
         let first = link.realize(&plan.listing(&link, &pool).0);
         let mut delta = Delta::new(&traces, &first, vec![full(&first)]);
         for _ in 0..200 {
-            let next = mutate(&plan, &mut rng, &[]);
+            let mut next = plan.clone();
+            let f = rng.below(next.hot.len());
+            next.target[f] = 4 * rng.below((CACHE / 4) as usize) as u32;
             let address = link.realize(&next.listing(&link, &pool).0);
             let stalls = delta.stalls(&address);
             assert_eq!(stalls, vec![full(&address)]);
@@ -1975,49 +1723,6 @@ mod tests {
                 plan = next;
             }
         }
-    }
-
-    #[test]
-    fn the_search_separates_two_functions_that_share_a_set() {
-        let link = link(&[16, 4080, 16, 4096]);
-        // f0 and f2 alternate; as linked f2 sits 4 KB after f0, so they
-        // share a set. f1 and f3 are cold fill.
-        let call = [
-            Event::Run {
-                pc: 0x8001_0000,
-                words: 4,
-            },
-            Event::Run {
-                pc: 0x8001_1000,
-                words: 4,
-            },
-        ];
-        let events: Vec<Event> = call.iter().copied().cycle().take(200).collect();
-        let traces = traces_for(&link, &events);
-        let pool = Pool::new(&link, &traces);
-        let start = plan_of(&link, &traces, &link.realize(&[]));
-        let settings = Settings {
-            seed: 7,
-            rounds: 40,
-            batch: 8,
-            threads: 2,
-            progress: false,
-        };
-        let found = search(&link, &traces, &pool, start.clone(), &settings);
-        assert_eq!(found.start_stalls, vec![200 * 5]);
-        assert_eq!(found.end_stalls, vec![2 * 5]);
-        // The same seed finds the same plan with another thread count.
-        let again = search(
-            &link,
-            &traces,
-            &pool,
-            start,
-            &Settings {
-                threads: 5,
-                ..settings
-            },
-        );
-        assert_eq!(again.listed, found.listed);
     }
 
     #[test]
@@ -2070,17 +1775,43 @@ mod tests {
         assert_eq!(parsed.placement, Some(placement(8)));
     }
 
-    #[test]
-    fn a_search_of_no_rounds_is_refused() {
-        let args: Vec<String> = ["--trace", "a", "a.map", "a.exe", "a.trace", "--rounds", "0"]
+    fn parsed(extra: &[&str]) -> Result<Args> {
+        let mut args: Vec<String> = ["--trace", "a", "a.map", "a.exe", "a.trace"]
             .iter()
             .map(ToString::to_string)
             .collect();
-        let error = parse(&args)
-            .err()
-            .expect("--rounds 0 must be refused")
-            .to_string();
-        assert!(error.contains("--rounds 0"), "{error}");
+        args.extend(extra.iter().map(ToString::to_string));
+        parse(&args)
+    }
+
+    #[test]
+    fn search_has_one_method_with_conflict_settings_by_default() {
+        let args = parsed(&[]).unwrap();
+        assert_eq!(args.share, 0.999);
+        assert_eq!(args.refine.passes, 4);
+        assert_eq!(args.refine.top, 64);
+        assert_eq!(args.refine.offsets, 6);
+        assert_eq!(args.start, "greedy");
+        // The only method left is accepted by name; nothing else is.
+        assert!(parsed(&["--method", "conflict"]).is_ok());
+        let error = parsed(&["--method", "random"]).err().unwrap().to_string();
+        assert!(
+            error.contains("--method random") && error.contains("--threads"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn options_of_the_removed_random_search_are_refused_by_name() {
+        for flag in ["--rounds", "--seed", "--batch"] {
+            let error = parsed(&[flag, "600"]).err().unwrap().to_string();
+            assert!(
+                error.starts_with(flag) && error.contains("--passes"),
+                "{flag}: {error}"
+            );
+        }
+        let error = parsed(&["--passes", "0"]).err().unwrap().to_string();
+        assert!(error.contains("--passes 0"), "{error}");
     }
 
     #[test]

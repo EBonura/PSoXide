@@ -162,9 +162,8 @@ psoxide-pgo choose  [GUEST] --profile PROFILE [--layout LAYOUT] --gate CMD [--va
 psoxide-pgo measure --frontend PATH --image PATH [--tape PATH] --polls A..B
                     [--launch-arg ARG]... [--name NAME] [--wait-range START..END]...
 psoxide-pgo search  IN.layout LINK.map IMAGE.exe LINKER-SCRIPT OUT.layout
-                    (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--seed N]
-                    [--rounds N] [--batch N] [--threads N] [--start greedy|link|recorded]
-                    [--method random|conflict] [--share F] [--passes N] [--top N] [--offsets N]
+                    (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--threads N]
+                    [--start greedy|link|recorded] [--share F] [--passes N] [--top N] [--offsets N]
 psoxide-pgo icache  LINK.map IMAGE.exe LINKER-SCRIPT (--trace NAME MAP EXE TRACE)...
                     [--order FILE]... [--at MAP EXE]... [--layout FILE]... [--functions]
 GUEST: [--crate DIR] [--work DIR] [--patcher PATH] [--scanner PATH] [--stack-guard PATH]
@@ -305,12 +304,12 @@ fully, and only the gate can reject it (`choose` ranks it below its variant).
 cannot see the order in which code runs, and a direct-mapped cache misses on
 exactly that: a line refills when another line of its set was fetched since
 it last ran. Two placements the model scores alike can differ by several
-percent of a frame, and a game was left drawing weight mixes and keeping the
-luckiest. `search` scores placements by the cache itself instead: it replays
-the order of every fetch through a model of the R3000's I-cache at any set
-of function addresses and moves functions until the refill stalls stop
-falling. Its result is recorded in the layout profile, and the build only
-reads it: no trace and no emulator are involved after the search.
+percent of a frame. `search` scores placements by the cache itself instead: it
+replays the order of every fetch through a model of the R3000's I-cache at any
+set of function addresses, builds the placement from the conflicts that
+replay finds and refines it. Its result is recorded in the layout profile, and
+the build only reads it: no trace and no emulator are involved after the
+search.
 
 What it reads:
 
@@ -335,14 +334,9 @@ c0a0 benchmarks in the order their measured frame rates put them (Spearman
 0.99 and 0.96).
 
 The search keeps every traced function at a target offset in the cache and
-fills the gap in front of it with code no window ran, largest first. Each
-round it draws a batch of moves (a new offset, a few lines or words either
-way, or two functions trading offsets; functions that stall more are drawn
-more often), scores each by replaying only the cache sets the move touches,
-and keeps the best if it lowers the objective: the sum over windows of
-`weight * stalls / stalls at the start`. Candidates are drawn in order from
-the seed and ties go to the first, so the same traces, layout and seed write
-the same file on any thread count.
+fills the gap in front of it with code no window ran, largest first. Its
+objective is the sum over windows of `weight * stalls / stalls at the start`,
+where the start is the `--start` placement laid out the same way.
 
 ```make
 # Once per code change that moves the hot code; commit the layout it writes.
@@ -350,40 +344,30 @@ pgo-search:
 	$(PGO) search pgo/mygame.layout "$(FIRST_MAP)" "$(FIRST_EXE)" "$(PSOXIDE)/sdk/psoxide.ld" \
 		pgo/mygame.layout \
 		--trace c4a3 "$(TRACED_MAP)" "$(TRACED_EXE)" traces/c4a3.trace \
-		--trace c0a0 "$(TRACED_MAP)" "$(TRACED_EXE)" traces/c0a0.trace \
-		--rounds 600 --seed 1
+		--trace c0a0 "$(TRACED_MAP)" "$(TRACED_EXE)" traces/c0a0.trace
 ```
 
-`--batch` (default 24) is the number of moves scored per round and
-`--threads` how many run at once (all cores by default; the result does not
-depend on it). The search prints its objective every 50 rounds and each
-window's stalls before and after. `--start recorded` continues from the
-placement a layout already records, which is how to iterate: search, build,
-trace the new disc, search again from it. `icache` scores the link as
-linked, an ordering file (`--order`), another link of the same code
-(`--at MAP EXE`) or a layout's placement (`--layout`) against the same
-traces, and `--functions` lists the instructions each function ran in each
-window, which says when two runs did different work.
+`--threads` is how many replays run at once (all cores by default; the result
+does not depend on it). The search prints each window's stalls before and
+after. `--start recorded` continues from the placement a layout already
+records, which is how to iterate: search, build, trace the new disc, search
+again from it. `icache` scores the link as linked, an ordering file
+(`--order`), another link of the same code (`--at MAP EXE`) or a layout's
+placement (`--layout`) against the same traces, and `--functions` lists the
+instructions each function ran in each window, which says when two runs did
+different work.
 
-What it cost on Half-Life (hl-psx, 700 to 780 million instructions per
-window, three windows): each trace 105 to 125 MB and about a minute and a
-half (an anchoring replay and the traced one); the search 600 rounds of 24 in
-17 minutes on 10 threads, `-27%` predicted stalls on c4a3; the confirming
-build and four benchmarks about 6 minutes. About half an hour end to end. The
-traces are working files: delete them once the layout is committed.
+The traces are working files (Half-Life: 105 to 125 MB each, 700 to 780
+million instructions per window): delete them once the layout is committed.
 
-#### `--method conflict`
-
-The rounds above draw moves at random and keep what the replay likes. With
-`--method conflict` the search builds the placement instead
-(`src/search/conflict.rs`), from the same traces and scored by the same
-replay. A direct-mapped set misses on a fetch exactly when another line of
-that set ran since the line last did, so against code whose addresses are
-known, one pass over a window counts the stall cycles a function would add at
-each of the 256 line offsets: its own fetches that some placed line of their
-set got in front of, and the placed fetches that hit without it and would not
-with it, each at the refill cost the fetch would pay. A test checks the pass
-against a full replay at every offset.
+How it places (`src/search/conflict.rs`). A direct-mapped set misses on a
+fetch exactly when another line of that set ran since the line last did, so
+against code whose addresses are known, one pass over a window counts the
+stall cycles a function would add at each of the 256 line offsets: its own
+fetches that some placed line of their set got in front of, and the placed
+fetches that hit without it and would not with it, each at the refill cost
+the fetch would pay. A test checks the pass against a full replay at every
+offset.
 
 1. **Construct.** Rank the traced functions by the refill cost of every line
    they fetch (a function cannot miss, or make another miss, more often than
@@ -406,38 +390,14 @@ against a full replay at every offset.
    so the rest of the layout stays put.
 
 Nothing is drawn at random: the same traces and layout give the same file on
-any thread count. It writes the same `s` and `o` lines, so `place` and
-`apply` take it unchanged; the stamp's rounds are the passes and its seed 0.
-It cannot split a function's hot and cold parts, which the ordering file
-cannot do either: it places whole input sections.
+any thread count. It cannot split a function's hot and cold parts, which the
+ordering file cannot do either: it places whole input sections.
 
-Half-Life (the two windows of the search above, from the same greedy layout
-and first link; predicted stall cycles):
-
-| placement | c4a3 | c0a0 | objective | time |
-|-----------|-----:|-----:|----------:|-----:|
-| greedy, as `search` lays it out | 211,832,074 | 290,417,615 | 2.0000 | |
-| random, 600 rounds, seed 1 | 158,616,481 | 255,415,541 | 1.6283 | 1718 s on 4 threads |
-| random, 600 rounds, seed 7 | 163,870,992 | 257,646,829 | 1.6607 | 1759 s on 4 threads |
-| conflict, construction alone | 158,550,430 | 256,379,347 | 1.6313 | 109 s on 3 threads |
-| conflict, 4 passes | 150,571,190 | 245,637,515 | 1.5566 | 1078 s on 3 threads |
-
-The random searches ran at the same time on one machine and replayed 28,802
-windows each; the conflict search replayed 1,700. Its passes spend about as
-long predicting as replaying: a move of a function over about 1.5 KB marks
-more than three quarters of the sets, which is a full replay.
-
-WipEout (six track windows, firestar-v-chase weighted 2, from its greedy
-layout; both searches on 3 threads; the objective's start is 7):
-
-| placement | objective | window replays | time |
-|-----------|----------:|---------------:|-----:|
-| random, 600 rounds, seed 1 | 5.9674 | 86,406 | 8754 s |
-| conflict, construction alone | 6.0577 | 0 | 85 s |
-| conflict, 4 passes | 5.9380 | 3,534 | 1791 s |
-
-Each of the six windows stalled less under the conflict placement than
-under the random one.
+Measured against the 600-round random search it replaced: Half-Life's
+predicted-stall objective 1.557 against 1.628 (about 1,700 window replays
+against 28,802) and a real build at 1,300,268 work per frame on c4a3 against
+1,315,724 with the same picture hashes; WipEout 5.938 against 5.967 in 30
+minutes against 146.
 
 What to commit: the layout file. `search` writes the profile's own lines
 unchanged, two comment lines saying how the placement was found, and the
@@ -454,18 +414,25 @@ profile's first line, saying the layout was searched and with what:
 
 ```text
 # psoxide-pgo layout 1
-# psoxide-pgo searched: rounds 600 seed 1
+# psoxide-pgo searched: rounds 4 seed 0
 ```
 
-It is a comment: `place`, `apply`, `layout`, `icache` and `search` read a
-stamped profile exactly as the same profile without it (a test proves the
-placement identical). A second search replaces it. `order` and `layout`
-write fresh counts without it, so a stamp always means the placement in the
-file came from `search`. The SDK's harness reads the same line (exact
-prefix `# psoxide-pgo searched: `, then `rounds N seed N`, in the leading
-comment lines): `psoxide-test install` refuses a game whose committed layout
-has no stamp. A layout searched before stamps existed has its `# placement:
-psoxide-pgo search, ...` comment but no stamp: search it again to install.
+The numbers are the refinement passes and a seed of 0 (nothing is drawn); a
+layout stamped before the random search was removed shows its rounds and
+seed, and is read the same way. It is a comment: `place`, `apply`, `layout`,
+`icache` and `search` read a stamped profile exactly as the same profile
+without it (a test proves the placement identical). A second search replaces
+it. `order` and `layout` write fresh counts without it, so a stamp always
+means the placement in the file came from `search`. The SDK's harness reads
+the same line (exact prefix `# psoxide-pgo searched: `, then `rounds N seed
+N`, in the leading comment lines): `psoxide-test install` refuses a game whose
+committed layout has no stamp. A layout searched before stamps existed has its
+`# placement: psoxide-pgo search, ...` comment but no stamp: search it again
+to install.
+
+A script that still passes `--rounds`, `--seed` or `--batch` (the removed
+random search's options) fails with a message naming the options `search`
+takes now.
 
 **Limits.** The gap filler is code no traced window ran, and there may not
 be much of it. Half-Life traces 514 KB of functions against 242 KB of cold
