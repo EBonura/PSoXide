@@ -254,3 +254,28 @@ fn ceilings_move_with_the_region_and_stay_a_click_above_the_floor() {
     drag.apply(&mut world, 0);
     assert_eq!(world, original);
 }
+
+/// Cells of another size elsewhere in the room do not stop a push; cells of
+/// another size where the push reaches do, and the document is untouched.
+#[test]
+fn a_push_minds_finer_cells_only_where_it_reaches() {
+    use crate::grid::leaf::LeafKey;
+    use crate::grid::tree::subdivide_all_to;
+    let mut world = hall(6, 6);
+    assert!(subdivide_all_to(&mut world.rooms[0], &[LeafKey::sector([5, 5])], 3) > 0);
+    let far = wall(&world, [1, 0], WallEdge::North);
+    extrude(&mut world, &[far], 1).unwrap();
+    assert_eq!(sector_floor(&world, [1, -1]), Some([0; 4]));
+    let issues = crate::grid::tree::check(&world.rooms[0]);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    let mut world = hall(6, 6);
+    assert!(subdivide_all_to(&mut world.rooms[0], &[LeafKey::sector([3, 0])], 3) > 0);
+    let before = world.clone();
+    let near = wall(&world, [2, 0], WallEdge::North);
+    assert_eq!(
+        extrude(&mut world, &[near], 1).err(),
+        Some(ExtrudeRefusal::Leaves)
+    );
+    assert!(world == before);
+}

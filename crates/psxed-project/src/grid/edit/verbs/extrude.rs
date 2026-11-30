@@ -14,8 +14,9 @@
 //! `apply(0)` gives the document back byte for byte. A refusal leaves the
 //! document as it was.
 //!
-//! Wall pieces move in whole sectors, in rooms whose cells are whole
-//! sectors; a sector another room occupies is never entered.
+//! Wall pieces move in whole sectors, through sectors that are whole (cells
+//! of another size elsewhere in the room do not matter); a sector another
+//! room occupies is never entered.
 //!
 //! **Hand-placed walls extrude too.** A wall record the user placed (in a
 //! derived room, where it sits beside the derived faces, or in a room that
@@ -66,7 +67,7 @@ pub enum ExtrudeRefusal {
     MixedFacing,
     /// The pieces are not all in one room.
     MixedRooms,
-    /// The room has cells of several sizes.
+    /// A sector the push reaches is held by finer or coarser cells.
     Leaves,
     /// The room does not exist.
     NoRoom,
@@ -96,7 +97,7 @@ impl ExtrudeRefusal {
             Self::PartialWidth => "That piece covers only part of its edge".to_string(),
             Self::MixedFacing => "Pick pieces that face the same way".to_string(),
             Self::MixedRooms => "Pick pieces of one room".to_string(),
-            Self::Leaves => "Cells of several sizes: extrude whole sectors only".to_string(),
+            Self::Leaves => "Cells finer or coarser than a sector stand where the push goes: it moves whole sectors only".to_string(),
             Self::NoRoom => "No such room".to_string(),
             Self::OtherRoom { room, cell } => format!(
                 "Room {room} is there ({}, {}): extrude stops at another room",
@@ -386,8 +387,9 @@ struct Touched {
 }
 
 impl ExtrudeDrag {
-    /// Start on `pieces`. Refused when they are not all in one room of whole
-    /// sectors, facing one way.
+    /// Start on `pieces`. Refused when they are not all in one room, facing
+    /// one way. Whether the sectors a push reaches are whole is checked by
+    /// [`Self::apply`], which knows how far it goes.
     pub fn begin(world: &GridWorld, pieces: Vec<WallPiece>) -> Result<Self, ExtrudeRefusal> {
         let first = pieces.first().ok_or(ExtrudeRefusal::NoWalls)?;
         let room = first.room;
@@ -401,9 +403,6 @@ impl ExtrudeDrag {
             return Err(ExtrudeRefusal::Diagonal);
         }
         let source = world.rooms.get(room).ok_or(ExtrudeRefusal::NoRoom)?;
-        if !source.leaves.is_sectors_only() {
-            return Err(ExtrudeRefusal::Leaves);
-        }
         if pieces.iter().any(|p| !has_floor(source, p.host)) {
             return Err(ExtrudeRefusal::NoFloor);
         }
@@ -447,6 +446,18 @@ impl ExtrudeDrag {
     }
 
     fn run(&self, world: &mut GridWorld, steps: i32) -> Result<Extruded, ExtrudeRefusal> {
+        // The push works on whole sectors, but only where it reaches: the
+        // sectors it runs through and the ring round them. Cells of another
+        // size elsewhere in the room (a door, sculpted ground) do not matter.
+        let reach = self.window(steps);
+        let leaves = &world.rooms[self.room].leaves;
+        if reach.iter().any(|c| {
+            leaves
+                .conflict(crate::grid::leaf::LeafKey::sector(*c))
+                .is_some()
+        }) {
+            return Err(ExtrudeRefusal::Leaves);
+        }
         if steps > 0 {
             self.check_clear(world, steps)?;
         }
