@@ -357,7 +357,10 @@ fn layout(args: &[String]) -> Result<ExitCode, String> {
     let game = Game::load(&o.repo)?;
     let ctx = context(&o, &game, &config)?;
     let result = stage::layout::run(&ctx, only.as_deref());
-    print_stage(&result);
+    // Every check, passed ones included: the stall counts and the proof are the result.
+    for c in &result.outcome.checks {
+        println!("  {:?} {}: {} {}", c.status, c.name, c.value, c.detail);
+    }
     if result.passed() {
         println!("layout written: commit it, then `psoxide-test bless` and the tiers");
         Ok(ExitCode::SUCCESS)
