@@ -729,9 +729,8 @@ pub fn check_approved(
     if !greedy.is_empty() {
         return Err(format!(
             "result {at} links with a layout that `psoxide-pgo search` did not write (no \
-             `{SEARCHED_TAG}method conflict passes N` line at commit {}): {}. Run the layout search on \
-             this code (`psoxide-pgo search ... --start recorded` from the committed layout, or \
-             the game's search step), commit the layout it writes, then bless and run the full \
+             `{SEARCHED_TAG}method conflict passes N` line at commit {}): {}. Run `psoxide-test \
+             layout` on this code, commit the layout it writes, then bless and run the full \
              tier on that commit",
             util::short(&r.commit),
             greedy.join(", ")
@@ -752,8 +751,8 @@ pub fn check_approved(
         return Err(format!(
             "result {at} links with a layout searched for fewer than {MIN_SEARCH_ROUNDS} rounds \
              at commit {}: {}. A short random search places like no search, and that search is \
-             gone: run `psoxide-pgo search` (tools/pgo-search-flow), commit the layout, then \
-             bless and run the full tier on that commit",
+             gone: run `psoxide-test layout`, commit the layout, then bless and run the full \
+             tier on that commit",
             util::short(&r.commit),
             short.join(", ")
         ));
