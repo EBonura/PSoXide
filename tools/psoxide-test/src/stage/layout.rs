@@ -199,7 +199,6 @@ fn one(
         .tool(&ctx.config.tools.frontend, "[tools] frontend")
         .map_err(|e| fail("frontend", e))?
         .to_path_buf();
-    let pgo = super::speed::pgo_binary(ctx).map_err(|e| fail("psoxide-pgo", e))?;
     let dir = ctx
         .dir(&["layout", name])
         .map_err(|e| fail("work dir", e))?;
@@ -223,6 +222,8 @@ fn one(
     }
     let first =
         keep(build, &plan, &ctx.repo, &dir.join("first")).map_err(|e| fail("first link", e))?;
+    // After the first link: a fresh clone hydrates its pinned SDK (and psoxide-pgo) in its build.
+    let pgo = super::speed::pgo_binary(ctx).map_err(|e| fail("psoxide-pgo", e))?;
     if !script.is_file() {
         return Err(fail(
             "link_script",
