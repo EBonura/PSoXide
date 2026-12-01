@@ -15,7 +15,7 @@
 //!    first poll, then the traced replay runs to its last poll.
 //! 4. **Search.** `psoxide-pgo search` (the game's pinned psoxide-pgo) over every window and
 //!    weight, written over the layout file. The log must show the conflict search and the file
-//!    its stamp (`rounds N seed 0`).
+//!    its stamp (`method conflict passes N`).
 //! 5. **Relink and proof.** The build again with the new layout, its `order` check, and an
 //!    independent one: the order `place` gives the first link from the new layout, checked with
 //!    `psoxide-pgo followed` against the relink's map. Every placed function must sit where the
@@ -545,7 +545,7 @@ pub fn search_argv(
 }
 
 /// The search's log must show the conflict search, and the layout it wrote the stamp a conflict
-/// search writes (`rounds N seed 0`).
+/// search writes (`method conflict passes N`, or `rounds N seed 0` from an older pinned tool).
 pub fn check_search(log: &str, layout: &str) -> Result<(), String> {
     if !log
         .lines()
@@ -557,9 +557,11 @@ pub fn check_search(log: &str, layout: &str) -> Result<(), String> {
                 .into(),
         );
     }
+    // `method conflict passes N`, or `rounds N seed 0` from a pinned psoxide-pgo before the
+    // stamp named its method.
     match super::install::search_stamp(layout) {
-        Some((_, 0)) => Ok(()),
-        Some((rounds, seed)) => Err(format!(
+        Some(super::install::LayoutStamp::Conflict { .. }) => Ok(()),
+        Some(super::install::LayoutStamp::Random { rounds, seed }) => Err(format!(
             "the layout carries `rounds {rounds} seed {seed}`, not a conflict search's stamp"
         )),
         None => Err("the layout carries no search stamp".into()),
@@ -884,6 +886,11 @@ launch_args = ["--pad-pulses", "0x4000@100+4"]
         let layout = |stamp: &str| format!("# psoxide-pgo layout 1\n{stamp}\nf 1\n");
         let log = "search: method conflict share 0.999 passes 4 top 64 offsets 6: 90 window \
                    replays, 3 moves kept, objective 2.0000 -> 1.8000 in 60 s\n";
+        assert!(check_search(
+            log,
+            &layout("# psoxide-pgo searched: method conflict passes 4")
+        )
+        .is_ok());
         assert!(check_search(log, &layout("# psoxide-pgo searched: rounds 4 seed 0")).is_ok());
         assert!(
             check_search(log, &layout("# psoxide-pgo searched: rounds 600 seed 1"))

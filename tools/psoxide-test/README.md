@@ -239,7 +239,7 @@ One command searches every game's I-cache layout, the same way for every game:
    for gameplay the layout must serve that no speed window measures; a `[[trace]]` may run on its
    `launch_args` alone, pad pulses for instance, with `polls` and no tape).
 4. `psoxide-pgo search` (the game's pin) over them, written over the layout file; the log must
-   show the conflict search and the file a `rounds N seed 0` stamp.
+   show the conflict search and the file a `method conflict passes N` stamp.
 5. The relink, its `order` check, and an independent proof: the order `place` gives the first
    link from the new layout, followed by the relink's map with every placed function where the
    search scored it, and the relink's map not equal to the first link's. Every other build naming
