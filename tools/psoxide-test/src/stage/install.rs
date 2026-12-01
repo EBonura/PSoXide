@@ -389,19 +389,30 @@ impl SpeedFacts {
 ///
 /// ```text
 /// # psoxide-pgo layout 1
-/// # psoxide-pgo searched: rounds <N> seed <N>
+/// # psoxide-pgo searched: method conflict passes <N>
 /// ```
 ///
+/// Layouts stamped before 2026-12-01 carry `rounds <N> seed <N>` instead (seed 0: a conflict
+/// search's passes; a seed above 0: the removed random search), and are read the same way.
 /// `order` and `layout` write layouts without it, so a stamped layout's placement came from the
-/// search. Read here by this exact prefix, then `rounds N seed N`, in the profile's leading
+/// search. Read here by this exact prefix, then one of the two forms, in the profile's leading
 /// comment lines.
 pub const SEARCHED_TAG: &str = "# psoxide-pgo searched: ";
 
 /// Fewest rounds a layout stamped by the removed random search may carry (its seed is not 0). A
 /// search stopped after a round or two measured like no search (one landed with `rounds 1`,
-/// 11-22) but carried the same stamp. The conflict search, the only one left, writes seed 0 and
-/// its passes as the rounds: it draws nothing, so it has no such floor.
+/// 11-22) but carried the same stamp. The conflict search, the only one left, draws nothing and
+/// has no such floor.
 pub const MIN_SEARCH_ROUNDS: u64 = 600;
+
+/// A layout profile's search stamp, read from either form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutStamp {
+    /// `method conflict passes N`, or an older `rounds N seed 0`.
+    Conflict { passes: u64 },
+    /// An older `rounds N seed S` with S above 0: the removed random search.
+    Random { rounds: u64, seed: u64 },
+}
 
 /// The first line of every psoxide-pgo layout profile.
 pub const LAYOUT_MAGIC: &str = "# psoxide-pgo layout 1";
@@ -421,17 +432,24 @@ pub fn search_stamped(text: &str) -> bool {
     search_stamp(text).is_some()
 }
 
-/// The search stamp's `(rounds, seed)`, when a layout profile's text carries it.
+/// The search stamp, when a layout profile's text carries one in either form.
 #[must_use]
-pub fn search_stamp(text: &str) -> Option<(u64, u64)> {
+pub fn search_stamp(text: &str) -> Option<LayoutStamp> {
     text.lines()
         .take_while(|line| line.starts_with('#'))
         .filter_map(|line| line.strip_prefix(SEARCHED_TAG))
         .find_map(|rest| {
             let fields: Vec<&str> = rest.split(' ').collect();
             match fields.as_slice() {
+                ["method", "conflict", "passes", passes] => Some(LayoutStamp::Conflict {
+                    passes: passes.parse().ok()?,
+                }),
                 ["rounds", rounds, "seed", seed] => {
-                    Some((rounds.parse().ok()?, seed.parse().ok()?))
+                    let rounds = rounds.parse().ok()?;
+                    Some(match seed.parse().ok()? {
+                        0 => LayoutStamp::Conflict { passes: rounds },
+                        seed => LayoutStamp::Random { rounds, seed },
+                    })
                 }
                 _ => None,
             }
@@ -563,8 +581,9 @@ pub fn check(j: &Judged<'_>, installed: Installed<'_>, rebase: bool) -> Result<A
 /// - it is a complete full PASS (tier full, verdict PASS, nothing missing), of a clean tree,
 ///   on the install profile (a landing-profile result is refused);
 /// - a searched layout: every committed layout profile of the installed builds carries
-///   psoxide-pgo's search stamp ([`SEARCHED_TAG`]); one from the removed random search (seed not
-///   0) needs at least [`MIN_SEARCH_ROUNDS`] rounds, a conflict search's (seed 0) any;
+///   psoxide-pgo's search stamp ([`SEARCHED_TAG`]); one from the removed random search (an older
+///   stamp with a seed above 0) needs at least [`MIN_SEARCH_ROUNDS`] rounds, a conflict search's
+///   any number of passes;
 ///   a game with no layout profile passes;
 /// - never slower than the installed build: only [`Installed::Nothing`] is a first install.
 ///   The installed facts must describe the library's bin (`bin_sha256`). For every row they
@@ -632,7 +651,7 @@ pub fn check_approved(
     if !greedy.is_empty() {
         return Err(format!(
             "result {at} links with a layout that `psoxide-pgo search` did not write (no \
-             `{SEARCHED_TAG}rounds N seed N` line at commit {}): {}. Run the layout search on \
+             `{SEARCHED_TAG}method conflict passes N` line at commit {}): {}. Run the layout search on \
              this code (`psoxide-pgo search ... --start recorded` from the committed layout, or \
              the game's search step), commit the layout it writes, then bless and run the full \
              tier on that commit",
@@ -644,8 +663,10 @@ pub fn check_approved(
         .layouts
         .iter()
         .filter_map(|l| {
-            let (rounds, seed) = search_stamp(&l.text)?;
-            (seed != 0 && rounds < MIN_SEARCH_ROUNDS)
+            let LayoutStamp::Random { rounds, seed } = search_stamp(&l.text)? else {
+                return None;
+            };
+            (rounds < MIN_SEARCH_ROUNDS)
                 .then(|| format!("{} (rounds {rounds} seed {seed})", l.path))
         })
         .collect();
@@ -2155,7 +2176,24 @@ mod tests {
     #[test]
     fn the_search_stamp_is_read_from_the_header_only() {
         assert!(search_stamped(SEARCHED));
-        assert_eq!(search_stamp(SEARCHED), Some((600, 1)));
+        assert_eq!(
+            search_stamp(SEARCHED),
+            Some(LayoutStamp::Random {
+                rounds: 600,
+                seed: 1
+            })
+        );
+        // The current form, and an older conflict stamp (seed 0), read alike.
+        let current = format!("{LAYOUT_MAGIC}\n{SEARCHED_TAG}method conflict passes 4\n");
+        let older = format!("{LAYOUT_MAGIC}\n{SEARCHED_TAG}rounds 4 seed 0\n");
+        assert_eq!(
+            search_stamp(&current),
+            Some(LayoutStamp::Conflict { passes: 4 })
+        );
+        assert_eq!(
+            search_stamp(&older),
+            Some(LayoutStamp::Conflict { passes: 4 })
+        );
         assert!(!search_stamped(GREEDY));
         // The pre-stamp record of a search is not the stamp.
         assert!(!search_stamped(
@@ -2170,6 +2208,10 @@ mod tests {
             "rounds x seed 1",
             "seed 1 rounds 600",
             "rounds 6 seed 1 x",
+            "method conflict",
+            "method conflict passes x",
+            "method random passes 4",
+            "method conflict passes 4 x",
         ] {
             assert!(
                 !search_stamped(&format!("{LAYOUT_MAGIC}\n{SEARCHED_TAG}{bad}\n")),
@@ -2220,9 +2262,12 @@ mod tests {
             e.contains("fewer than 600") && e.contains("rounds 1 seed 1"),
             "{e}"
         );
-        // A conflict search (seed 0) writes its passes as the rounds and is accepted at any.
-        let conflict = SEARCHED.replacen("rounds 600 seed 1", "rounds 4 seed 0", 1);
-        assert!(with(&[layout("pgo/g.layout", &conflict)]).is_ok());
+        // A conflict search is accepted at any number of passes, in the current form and in the
+        // older one (its passes as the rounds, seed 0).
+        for line in ["method conflict passes 1", "rounds 1 seed 0"] {
+            let conflict = SEARCHED.replacen("rounds 600 seed 1", line, 1);
+            assert!(with(&[layout("pgo/g.layout", &conflict)]).is_ok(), "{line}");
+        }
     }
 
     #[test]

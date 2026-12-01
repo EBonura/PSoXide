@@ -95,8 +95,12 @@ const VARIANT_TAG: &str = "# variant: ";
 ///
 /// ```text
 /// # psoxide-pgo layout 1
-/// # psoxide-pgo searched: rounds <N> seed <N>
+/// # psoxide-pgo searched: method conflict passes <N>
 /// ```
+///
+/// Layouts stamped before 2026-12-01 carry the older form `rounds <N> seed <N>`: a conflict
+/// search wrote its passes as the rounds and seed 0, the removed random search its rounds and a
+/// seed above 0. Both forms are read; `search` writes only the first.
 ///
 /// It is a comment, so every reader of the profile (`place`, `layout`, `apply`, `search`)
 /// parses a stamped profile exactly as the same profile without it. `order` and `layout` write
@@ -105,47 +109,78 @@ const VARIANT_TAG: &str = "# variant: ";
 /// comment lines, to refuse installing a game whose committed layout was never searched.
 pub const SEARCHED_TAG: &str = "# psoxide-pgo searched: ";
 
-/// What a search stamp records: the search's rounds (the refinement passes of a conflict
-/// search; layouts searched before it count random rounds) and seed (0 for a conflict search,
-/// which draws nothing).
+/// How a stamped layout's placement was searched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SearchMethod {
+    /// The conflict search, the only one `search` runs (`method conflict`, or an older stamp's
+    /// seed 0).
+    Conflict,
+    /// The removed random-round search, read from an older stamp (a seed above 0).
+    Random {
+        /// Its `--seed`.
+        seed: u64,
+    },
+}
+
+/// What a search stamp records: the method and how many refinement passes it ran (an older
+/// random-search layout: its rounds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SearchStamp {
-    /// The search's `--passes` (an older layout: its `--rounds`).
-    pub rounds: usize,
-    /// 0 for a conflict search (an older layout: its `--seed`).
-    pub seed: u64,
+    pub method: SearchMethod,
+    /// The conflict search's `--passes` (a random-search layout: its `--rounds`).
+    pub passes: usize,
 }
 
 impl SearchStamp {
-    /// The stamp line, without its newline.
+    /// The stamp `search` writes for a conflict search of `passes` refinement passes.
     #[must_use]
-    pub fn line(&self) -> String {
-        format!("{SEARCHED_TAG}rounds {} seed {}", self.rounds, self.seed)
+    pub fn conflict(passes: usize) -> SearchStamp {
+        SearchStamp {
+            method: SearchMethod::Conflict,
+            passes,
+        }
     }
 
-    /// The stamp of a layout profile's text: read from its leading comment lines; `None` when it
-    /// has none (a greedy layout, or one written before stamps existed).
+    /// The stamp line, without its newline. A conflict search's is the current form; a random
+    /// search's (only ever read from an older layout) keeps the form it was written in.
+    #[must_use]
+    pub fn line(&self) -> String {
+        match self.method {
+            SearchMethod::Conflict => {
+                format!("{SEARCHED_TAG}method conflict passes {}", self.passes)
+            }
+            SearchMethod::Random { seed } => {
+                format!("{SEARCHED_TAG}rounds {} seed {seed}", self.passes)
+            }
+        }
+    }
+
+    /// The stamp of a layout profile's text: read from its leading comment lines, in either
+    /// form; `None` when it has none (a greedy layout, or one written before stamps existed) or
+    /// it is malformed.
     #[must_use]
     pub fn read(text: &str) -> Option<SearchStamp> {
         let rest = text
             .lines()
             .take_while(|line| line.starts_with('#'))
             .find_map(|line| line.strip_prefix(SEARCHED_TAG))?;
-        let mut fields = rest.split(' ');
-        let (Some("rounds"), Some(rounds), Some("seed"), Some(seed), None) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            return None;
-        };
-        Some(SearchStamp {
-            rounds: rounds.parse().ok()?,
-            seed: seed.parse().ok()?,
-        })
+        let fields: Vec<&str> = rest.split(' ').collect();
+        match fields.as_slice() {
+            ["method", "conflict", "passes", passes] => {
+                Some(SearchStamp::conflict(passes.parse().ok()?))
+            }
+            ["rounds", rounds, "seed", seed] => {
+                let passes = rounds.parse().ok()?;
+                let method = match seed.parse().ok()? {
+                    0 => SearchMethod::Conflict,
+                    seed => SearchMethod::Random { seed },
+                };
+                Some(SearchStamp { method, passes })
+            }
+            _ => None,
+        }
     }
 
     /// `text` (a layout profile) with this stamp as its second line, any older stamp dropped.
@@ -2263,10 +2298,7 @@ mod tests {
     fn a_search_stamp_reads_back_and_places_exactly_as_the_unstamped_layout() {
         let (sections, image, counts) = game();
         let mut layout = collect(&sections, &image, &counts).layout;
-        let stamp = SearchStamp {
-            rounds: 600,
-            seed: 7,
-        };
+        let stamp = SearchStamp::conflict(4);
 
         // Greedy: no recorded placement, `place` lays it out from the counts.
         let plain = layout.to_text();
@@ -2277,7 +2309,7 @@ mod tests {
         assert_eq!(lines.next(), Some(MAGIC), "the magic line stays first");
         assert_eq!(
             lines.next(),
-            Some("# psoxide-pgo searched: rounds 600 seed 7")
+            Some("# psoxide-pgo searched: method conflict passes 4")
         );
         assert_eq!(
             stamped.replacen(&format!("{}\n", stamp.line()), "", 1),
@@ -2328,13 +2360,9 @@ mod tests {
         assert_eq!(recorded(&a), recorded(&b));
 
         // A second search replaces the stamp; a stamp below the header, or malformed, is none.
-        let again = SearchStamp {
-            rounds: 2000,
-            seed: 1,
-        }
-        .apply(&stamped);
+        let again = SearchStamp::conflict(6).apply(&stamped);
         assert_eq!(again.matches(SEARCHED_TAG).count(), 1);
-        assert_eq!(SearchStamp::read(&again).unwrap().rounds, 2000);
+        assert_eq!(SearchStamp::read(&again).unwrap().passes, 6);
         assert_eq!(
             SearchStamp::read(&format!("{MAGIC}\nf 0 1 a\n{}\n", stamp.line())),
             None
@@ -2344,6 +2372,11 @@ mod tests {
             "rounds x seed 1",
             "seed 1 rounds 6",
             "rounds 6 seed 1 more",
+            "method conflict",
+            "method conflict passes x",
+            "method random passes 4",
+            "passes 4 method conflict",
+            "method conflict passes 4 more",
         ] {
             assert_eq!(
                 SearchStamp::read(&format!("{MAGIC}\n{SEARCHED_TAG}{bad}\n")),
@@ -2351,6 +2384,23 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn an_older_rounds_and_seed_stamp_still_reads() {
+        let read = |rest: &str| SearchStamp::read(&format!("{MAGIC}\n{SEARCHED_TAG}{rest}\n"));
+        // A conflict search wrote its passes as the rounds and seed 0.
+        assert_eq!(read("rounds 4 seed 0"), Some(SearchStamp::conflict(4)));
+        // The removed random search wrote a seed above 0; its line is kept as written.
+        let random = read("rounds 600 seed 1").unwrap();
+        assert_eq!(random.method, SearchMethod::Random { seed: 1 });
+        assert_eq!(random.passes, 600);
+        assert_eq!(random.line(), format!("{SEARCHED_TAG}rounds 600 seed 1"));
+        // Read either way, a conflict stamp is written in the current form.
+        assert_eq!(
+            read("rounds 4 seed 0").unwrap().line(),
+            format!("{SEARCHED_TAG}method conflict passes 4")
+        );
     }
 
     use psx_scene_abi::CORE_WINDOW;

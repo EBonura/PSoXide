@@ -7,9 +7,12 @@ guest's DWARF into an LLVM sample profile (AutoFDO text) and rebuilds the
 guest with `-Zprofile-sample-use`.
 
 hl-psx measured +9.3% rendered FPS on the route that trained the profile and
-+5.9% on one that shared no map with it. VoXide measured 2-3% *more* work per
-frame, so PGO is not a free win: every game picks its variant with `choose`,
-and `off` is always one of the candidates.
++5.9% on one that shared no map with it. On VoXide (`hot=500`, 2026-11-27) the
+profile ran 1.24% fewer instructions than the plain build on both tapes, but
+where the code lands in the I-cache moves work per frame by about 1% either
+way, and a profile can also turn hot copies into calls (see
+"Troubleshooting"), so PGO is not a free win: every game picks its variant
+with `choose`, and `off` is always one of the candidates.
 
 `order` is a second lever: it lays functions out for the R3000's 4 KB
 direct-mapped I-cache from exact per-word counts, and any variant takes it
@@ -414,18 +417,20 @@ profile's first line, saying the layout was searched and with what:
 
 ```text
 # psoxide-pgo layout 1
-# psoxide-pgo searched: rounds 4 seed 0
+# psoxide-pgo searched: method conflict passes 4
 ```
 
-The numbers are the refinement passes and a seed of 0 (nothing is drawn); a
-layout stamped before the random search was removed shows its rounds and
-seed, and is read the same way. It is a comment: `place`, `apply`, `layout`,
+The method is the conflict search (the only one) and the number its
+refinement passes. Layouts stamped before 2026-12-01 carry the older form
+`rounds N seed N`: seed 0 is a conflict search with its passes as the rounds,
+a seed above 0 the removed random search's rounds and seed. Both forms are
+read the same way; `search` writes only the first. It is a comment: `place`, `apply`, `layout`,
 `icache` and `search` read a stamped profile exactly as the same profile
 without it (a test proves the placement identical). A second search replaces
 it. `order` and `layout` write fresh counts without it, so a stamp always
 means the placement in the file came from `search`. The SDK's harness reads
-the same line (exact prefix `# psoxide-pgo searched: `, then `rounds N seed
-N`, in the leading comment lines): `psoxide-test install` refuses a game whose
+the same line (exact prefix `# psoxide-pgo searched: `, then either form, in
+the leading comment lines): `psoxide-test install` refuses a game whose
 committed layout has no stamp. A layout searched before stamps existed has its
 `# placement: psoxide-pgo search, ...` comment but no stamp: search it again
 to install.
@@ -1129,6 +1134,24 @@ The SDK's own `make repro-check` runs the gate on `editor-playtest` and `hello-e
   `accurate+nopgso+hot=1500` trained on gameplay polls: +1.9% fps, 1.2% fewer
   work instructions and 15% fewer I-cache stalls. Count `jal` to memcpy in the
   disassembly of the two builds before blaming the profile.
+
+  Measured across games (2026-11-27 to 12-01, each variant with its own
+  `search` layout except VoXide's): `nopgso` removes most of those calls
+  wherever PGSO made them, and the instructions drop with them, but the work
+  cycles do not follow, and the code it brings back costs RAM. It is a
+  candidate for `choose`, not a default.
+
+  | game | shipped variant | `+nopgso`: mem* calls, instructions | work cycles (train / unseen) | free RAM |
+  |------|-----------------|-------------------------------------|------------------------------|----------|
+  | VoXide | `hot=500` | ~20,000 memmove calls per window removed | -0.20% / -0.09% (no search) | -13.4 KB |
+  | WipEout | `profi` | memcpy -4%, memmove unchanged; +0.21% | +0.16% / +0.20% | -2.4 KB |
+  | cs-psx | `accurate`, hot 1000 | memcpy -63%; -0.9% to -1.8% | +0.05% / +0.02%, +0.10% | -11.4 KB |
+  | hl-psx | `accurate`, hot 600 | at hot 400 and 300 it does not link (3.0 to 5.2 KB over); at hot 60, memcpy -77%, -1.5% against hot 60 without it | -0.02% / -0.03% (hot 60 against hot 60) | -10.1 KB |
+
+  `profi+hotcount=80`, the other fix measured, did -0.34% / -0.18% on
+  VoXide, +0.25% / +0.38% on WipEout, did not compile on cs-psx (LLVM's
+  out-of-range PC16 fixup, a branch past the 16-bit offset) and overflowed
+  hl-psx's RAM by 20 KB at hot 600.
 - **A profile collected again builds bigger than the one it replaces.** One
   profile-guided game at SDK 3b7ef1256 (`hot=500+profi`): the profile committed for an older SDK left 88,460 B
   free and one collected again on the tree left 68,796 B, with the same work on

@@ -878,8 +878,7 @@ fn layout_records(
         .map(|l| {
             Ok(baseline::LayoutRecord {
                 sha256: util::git_blob_sha256(repo, commit, &l.path)?,
-                searched: stage::install::search_stamp(&l.text)
-                    .map(|(rounds, seed)| baseline::SearchStamp { rounds, seed }),
+                searched: stage::install::search_stamp(&l.text).map(baseline::SearchStamp::from),
                 path: l.path,
             })
         })
