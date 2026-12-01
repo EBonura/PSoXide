@@ -18,7 +18,8 @@
 #   FLOW_PGO       how to run psoxide-pgo. Default: the game's pinned copy,
 #                  cargo run -q --release --locked --manifest-path REPO/.psoxide/tools/psoxide-pgo/Cargo.toml --
 #
-# Exit 0 only when the layout carries a conflict search stamp (seed 0), the
+# Exit 0 only when the layout carries a conflict search stamp ("method conflict passes N", or the
+# older "rounds N seed 0" a pin before 2026-12-01 writes), the
 # ship build linked with it, and `psoxide-pgo followed` proves the ship map puts every ordered
 # function in order with at most MAX_DRIFT placed functions away from the searched address.
 set -euo pipefail
@@ -224,8 +225,9 @@ EOF
 fi
 stamp=$(awk '/^#/{ if (index($0, "# psoxide-pgo searched: ") == 1) { print; exit } next } { exit }' "$layout_path")
 case $stamp in
-  "# psoxide-pgo searched: rounds "[0-9]*" seed 0") ;;
-  *) die "$LAYOUT carries '${stamp:-no search stamp}', not a conflict search's stamp (rounds N seed 0)" ;;
+  "# psoxide-pgo searched: method conflict passes "[0-9]*) ;;
+  "# psoxide-pgo searched: rounds "[0-9]*" seed 0") ;;  # written by a pin before 2026-12-01
+  *) die "$LAYOUT carries '${stamp:-no search stamp}', not a conflict search's stamp (method conflict passes N)" ;;
 esac
 say "stamp: $stamp"
 

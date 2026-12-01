@@ -88,17 +88,58 @@ pub struct LayoutRecord {
     pub path: String,
     /// The SHA-256 of its bytes at the blessed commit.
     pub sha256: String,
-    /// psoxide-pgo's search stamp (`# psoxide-pgo searched: rounds N seed N`); `None`: greedy.
+    /// psoxide-pgo's search stamp (`# psoxide-pgo searched: method conflict passes N`, or the
+    /// older `rounds N seed N`); `None`: greedy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub searched: Option<SearchStamp>,
 }
 
-/// The search stamp of a layout profile.
+/// The search stamp of a layout profile, as a baseline records it: `method` and `passes` since
+/// 2026-12-01; baselines blessed before then hold `rounds` and `seed` and still load.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SearchStamp {
+    Method(MethodStamp),
+    Rounds(RoundsStamp),
+}
+
+/// `method = "conflict"`, `passes = N`.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct SearchStamp {
+pub struct MethodStamp {
+    pub method: SearchMethod,
+    pub passes: u64,
+}
+
+/// The search methods a stamp names.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMethod {
+    Conflict,
+}
+
+/// The older record: `rounds = N`, `seed = N` (seed 0 was a conflict search's passes).
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RoundsStamp {
     pub rounds: u64,
     pub seed: u64,
+}
+
+impl From<crate::stage::install::LayoutStamp> for SearchStamp {
+    fn from(stamp: crate::stage::install::LayoutStamp) -> SearchStamp {
+        match stamp {
+            crate::stage::install::LayoutStamp::Conflict { passes } => {
+                SearchStamp::Method(MethodStamp {
+                    method: SearchMethod::Conflict,
+                    passes,
+                })
+            }
+            crate::stage::install::LayoutStamp::Random { rounds, seed } => {
+                SearchStamp::Rounds(RoundsStamp { rounds, seed })
+            }
+        }
+    }
 }
 
 /// One journey's schedule hint and open-loop count.
@@ -326,10 +367,10 @@ mod tests {
         LayoutRecord {
             path: path.into(),
             sha256: "s".repeat(64),
-            searched: Some(SearchStamp {
+            searched: Some(SearchStamp::Rounds(RoundsStamp {
                 rounds: 600,
                 seed: 1,
-            }),
+            })),
         }
     }
 
@@ -389,6 +430,46 @@ mod tests {
         assert!(kept_speed(&old, &now(&["w", "x"], "t1"), true).is_err());
     }
 
+    #[test]
+    fn both_search_stamp_records_round_trip_and_the_older_one_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = SearchStamp::Rounds(RoundsStamp { rounds: 4, seed: 0 });
+        let current = SearchStamp::Method(MethodStamp {
+            method: SearchMethod::Conflict,
+            passes: 4,
+        });
+        let mut a = searched("pgo/a.layout");
+        a.searched = Some(older);
+        let mut b = searched("pgo/b.layout");
+        b.searched = Some(current);
+        let base = blessed(&["w"], Some(vec![a, b]));
+        base.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(BASELINE_FILE)).unwrap();
+        assert!(text.contains("method = \"conflict\""), "{text}");
+        assert!(text.contains("rounds = 4"), "{text}");
+        let back = Baseline::load(dir.path()).unwrap().unwrap();
+        let layouts = back.speed["w"].layouts.clone().unwrap();
+        assert_eq!(layouts[0].searched, Some(older));
+        assert_eq!(layouts[1].searched, Some(current));
+        // A layout read in either form is recorded in the current one when it is a conflict
+        // search, and as written when it is the removed random search.
+        use crate::stage::install::LayoutStamp;
+        assert_eq!(
+            SearchStamp::from(LayoutStamp::Conflict { passes: 4 }),
+            current
+        );
+        assert_eq!(
+            SearchStamp::from(LayoutStamp::Random {
+                rounds: 600,
+                seed: 1
+            }),
+            SearchStamp::Rounds(RoundsStamp {
+                rounds: 600,
+                seed: 1
+            })
+        );
+    }
+
     fn now(rows: &[&str], tape: &str) -> BTreeMap<String, WindowIdentity> {
         rows.iter()
             .map(|r| (r.to_string(), identity(tape)))
@@ -442,10 +523,10 @@ mod tests {
         assert_eq!(back.speed, old.speed);
         assert_eq!(
             back.speed["w"].layouts.as_ref().unwrap()[0].searched,
-            Some(SearchStamp {
+            Some(SearchStamp::Rounds(RoundsStamp {
                 rounds: 600,
                 seed: 1
-            })
+            }))
         );
     }
 

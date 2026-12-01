@@ -1,7 +1,8 @@
 # pgo-search-flow
 
 One script, `search-flow.sh`, that gives a game a `psoxide-pgo search` layout (the one
-`psoxide-test install` accepts: its header carries `# psoxide-pgo searched: rounds N seed N`; a conflict search writes its passes and seed 0),
+`psoxide-test install` accepts: its header carries `# psoxide-pgo searched: method conflict passes N`;
+a pin before 2026-12-01 writes the older `rounds N seed 0`, accepted too),
 rebuilds the shipping link with it, and proves the shipping map follows it. Host only: it lives
 outside the guest paths, so it moves no game's guest tree, and it runs the game's own pinned
 psoxide-pgo (`.psoxide/tools/psoxide-pgo`), so the layout it writes is the format that pin reads.
@@ -38,7 +39,8 @@ Give the clone's `origin` the game's own repository URL (the gate names the prog
 4. **search**: `psoxide-pgo search` over every window and weight (the conflict search, its only
    method), written over `LAYOUT` in the repository. The flow checks the log shows a conflict
    search (a game pinned to a psoxide-pgo from before it would run the old random search under
-   other names) and that the stamp ends in `seed 0`.
+   other names) and that the stamp names it (`method conflict passes N`, or `rounds N seed 0`
+   from a pin before 2026-12-01).
 5. **ship**: the game's shipping build (`SHIP_BUILD`, the harness's `[[build]] ship` command),
    now linking the searched layout.
 6. **also**: every other build that links the same layout (`ALSO_BUILDS`: a gate or test disc

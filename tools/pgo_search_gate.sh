@@ -42,7 +42,7 @@ emu --path "$OVL/volatile.cue" --fetch-trace-log "$W/run.trace" --fetch-trace-st
     "$SCRIPT" "$W/searched.layout" --trace run "$OVL/hello-core-overlay.map" \
     "$OVL/hello-core-overlay.exe" "$W/run.trace" --threads 2 \
     >"$W/search.log" 2>&1 || fail "search ($W/search.log)"
-grep -q "^# psoxide-pgo searched: rounds [0-9][0-9]* seed 0$" "$W/searched.layout" ||
+grep -q "^# psoxide-pgo searched: method conflict passes [0-9][0-9]*$" "$W/searched.layout" ||
     fail "the searched layout has no search stamp"
 # 4. The ship relink with it (apply refuses a relink that does not follow the order).
 FLAGS='"-Zunstable-options","-Cpanic=immediate-abort","-Cllvm-args=-disable-mips-df-succbb-search=false","-Cllvm-args=-disable-mips-df-forward-search=false"'

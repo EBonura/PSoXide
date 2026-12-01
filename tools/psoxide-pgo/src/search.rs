@@ -1261,10 +1261,9 @@ fn run_search(args: &Args) -> Result<()> {
     let text = std::fs::read_to_string(input)?;
     let profile = layout::Layout::parse(&text)?;
     if let Some(before) = layout::SearchStamp::read(&text) {
-        println!(
-            "{input} was searched before (rounds {} seed {}); its stamp is replaced",
-            before.rounds, before.seed
-        );
+        let was = before.line();
+        let was = was.strip_prefix(layout::SEARCHED_TAG).unwrap_or(&was);
+        println!("{input} was searched before ({was}); its stamp is replaced");
     }
     let patterns = layout::fixed_patterns(&std::fs::read_to_string(script)?);
     let link = load_link(map, exe, &patterns)?;
@@ -1414,12 +1413,7 @@ fn run_conflict(
         .iter()
         .map(|window| format!("{} (weight {})", window.name, window.weight))
         .collect();
-    // The stamp's rounds are the refinement's passes; a conflict placement
-    // draws nothing, so its seed is 0.
-    let stamp = layout::SearchStamp {
-        rounds: refine.passes,
-        seed: 0,
-    };
+    let stamp = layout::SearchStamp::conflict(refine.passes);
     let out = searched_text(text, stamp, &summary, &names.join(", "), &placement);
     std::fs::write(output, out)?;
     println!("wrote {output}");
@@ -1738,19 +1732,19 @@ mod tests {
                 key: "b".into(),
             }],
         };
-        let stamp = |seed| layout::SearchStamp { rounds: 600, seed };
+        let stamp = layout::SearchStamp::conflict;
         let once = searched_text(
             input,
-            stamp(1),
+            stamp(4),
             "seed 1 ...",
             "c4a3 (weight 1)",
             &placement(4),
         );
         assert_eq!(
             once.lines().nth(1),
-            Some("# psoxide-pgo searched: rounds 600 seed 1")
+            Some("# psoxide-pgo searched: method conflict passes 4")
         );
-        assert_eq!(layout::SearchStamp::read(&once), Some(stamp(1)));
+        assert_eq!(layout::SearchStamp::read(&once), Some(stamp(4)));
         assert!(once.contains("\n# placement: psoxide-pgo search, seed 1 ...\n"));
         let parsed = layout::Layout::parse(&once).unwrap();
         let mut unstamped = layout::Layout::parse(input).unwrap();

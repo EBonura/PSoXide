@@ -198,12 +198,15 @@ line (format defined in tools/psoxide-pgo, README "The search stamp"):
 
 ```
 # psoxide-pgo layout 1
-# psoxide-pgo searched: rounds <N> seed <N>
+# psoxide-pgo searched: method conflict passes <N>
 ```
 
-A stamp with a seed other than 0 comes from the removed random search and needs at least 600
-rounds (`MIN_SEARCH_ROUNDS`): a search stopped after a round or two carried the same stamp and
-placed like no search. A conflict search writes seed 0 and its passes as the rounds, and passes.
+Layouts stamped before 2026-12-01 carry the older form `rounds <N> seed <N>` and are accepted
+too: seed 0 is a conflict search (its passes as the rounds), which passes at any count. A seed
+other than 0 comes from the removed random search and needs at least 600 rounds
+(`MIN_SEARCH_ROUNDS`): a search stopped after a round or two carried the same stamp and placed
+like no search. A baseline records the stamp as `method`/`passes` (or, blessed before then,
+`rounds`/`seed`; both load).
 
 The layouts are read at the result's commit: a `[[build]]`'s `layout_files` (paths in the repo),
 or when it names none every tracked `*.layout` file whose first line is `# psoxide-pgo layout
