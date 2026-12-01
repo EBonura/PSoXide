@@ -210,7 +210,13 @@ fn one(
     // 1. The unordered first link.
     println!("layout {name}: first link ({:?})", build.unordered_env);
     let built = ctx.timed(&format!("layout:{name}:first"), || {
-        super::build::run_build(ctx, build, "layout-first", &build.unordered_env)
+        super::build::run_build(
+            ctx,
+            build,
+            "layout-first",
+            &build.unordered_env,
+            &unordered_skips(build),
+        )
     });
     if !built.passed() {
         return Err(fail("first link", first_failure(&built)));
@@ -367,7 +373,7 @@ fn one(
 
     // 5. The relink with the new layout, and the proof that it follows the search.
     let relinked = ctx.timed(&format!("layout:{name}:relink"), || {
-        super::build::run_build(ctx, build, "layout-relink", &BTreeMap::new())
+        super::build::run_build(ctx, build, "layout-relink", &BTreeMap::new(), &[])
     });
     if !relinked.passed() {
         return Err(fail("relink", first_failure(&relinked)));
@@ -400,7 +406,7 @@ fn one(
         .iter()
         .filter(|b| b.name != build.name && b.layout_files.contains(&plan.layout))
     {
-        let done = super::build::run_build(ctx, other, "layout-also", &BTreeMap::new());
+        let done = super::build::run_build(ctx, other, "layout-also", &BTreeMap::new(), &[]);
         if !done.passed() {
             return Err(Check::fail(
                 format!("{} links {}", other.name, plan.layout),
@@ -413,6 +419,15 @@ fn one(
         ));
     }
     Ok(checks)
+}
+
+/// The collected files an unordered link does not write: the ordering file and its sidecar.
+fn unordered_skips(build: &Build) -> Vec<String> {
+    build
+        .order
+        .iter()
+        .flat_map(|o| [o.clone(), format!("{o}.placed")])
+        .collect()
 }
 
 /// The independent proof: the order `place` gives the first link from the searched layout,
@@ -821,6 +836,16 @@ launch_args = ["--pad-pulses", "0x4000@100+4"]
             let e = plan(&g, g.build("ship").expect("ship")).expect_err(want);
             assert!(e.contains(want), "{want}: {e}");
         }
+    }
+
+    #[test]
+    fn the_unordered_link_skips_the_ordering_file() {
+        let g = game(GAME);
+        assert_eq!(
+            unordered_skips(g.build("ship").expect("ship")),
+            ["game.order", "game.order.placed"]
+        );
+        assert!(unordered_skips(g.build("gate").expect("gate")).is_empty());
     }
 
     #[test]

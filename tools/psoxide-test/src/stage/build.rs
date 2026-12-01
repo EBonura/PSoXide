@@ -180,16 +180,18 @@ fn failed(what: &str, message: String) -> StageResult {
 
 /// Run one build now.
 fn one(ctx: &Ctx<'_>, build: &Build, key: &str) -> Outcome {
-    run_build(ctx, build, key, &BTreeMap::new())
+    run_build(ctx, build, key, &BTreeMap::new(), &[])
 }
 
 /// Run one build now with `extra` added to its environment (the layout search's unordered
-/// first link), logs named after `key`. Writes no receipt.
+/// first link), logs named after `key`, collecting every `collect` entry except the ones named
+/// in `skip` (an unordered link writes no ordering file). Writes no receipt.
 pub fn run_build(
     ctx: &Ctx<'_>,
     build: &Build,
     key: &str,
     extra: &BTreeMap<String, String>,
+    skip: &[String],
 ) -> Outcome {
     let out = build.out_dir(&ctx.repo);
     if let Err(e) = std::fs::create_dir_all(&out) {
@@ -247,7 +249,7 @@ pub fn run_build(
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    for (dest, source) in &build.collect {
+    for (dest, source) in build.collect.iter().filter(|(d, _)| !skip.contains(d)) {
         let found = collect(&ctx.repo, source, start).or_else(|stale| {
             // A build with nothing to relink leaves the old link in place: the same bytes the
             // last successful build of this name collected are still that link's file.
