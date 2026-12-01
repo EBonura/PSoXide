@@ -147,8 +147,13 @@ a row the new result lacks is refused. The facts live beside the installed disc 
                 "offsets": [-12, 0, 12], "launch_args": [...], "gate_revision": "<sha>"}}}}
 ```
 
-`window` is `polls A..B`, or `located from <cond> until <cond> max_polls N` for a window found by
-conditions; the tape is hashed at the result's commit. A result does not carry the frontend's or
+`window` is `polls A..B`, or `located from <cond> until <cond>` for a window found by
+conditions (an anchored window is `anchored at <cond>; ...`); the tape is hashed at the result's
+commit. A state-anchored window (conditions or an anchor) is named by what locates and bounds it:
+its `launch_args` (the presses and pad flags that reach the state) and polling budgets
+(`max_polls`, `anchor_max_polls`) stay out of its identity, except the tape hold, so a new front
+end does not move it. Identities recorded before that rule named both; they are compared in the
+same form, so the same conditions still match. A power-on window keeps its launch arguments. A result does not carry the frontend's or
 psoxide-pgo's sha256, so the emulator is named by the gate revision. The facts are compared only
 when they describe the library's bin (`bin_sha256`) and the row's identity is unchanged. When they
 cannot be compared (a disc in the library without facts, schema-1 facts, facts of another bin, a

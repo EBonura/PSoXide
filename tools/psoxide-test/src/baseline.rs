@@ -278,7 +278,7 @@ pub fn kept_speed(
         .iter()
         .filter_map(|(row, w)| {
             let (was, is) = (w.identity.as_ref()?, now.get(row)?);
-            (was != is).then(|| format!("`{row}` ({})", was.differences(is).join(", ")))
+            (!was.same_window(is)).then(|| format!("`{row}` ({})", was.differences(is).join(", ")))
         })
         .collect();
     if !moved.is_empty() {

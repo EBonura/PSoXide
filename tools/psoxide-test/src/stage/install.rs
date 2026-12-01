@@ -106,9 +106,80 @@ pub struct WindowIdentity {
     pub gate_revision: String,
 }
 
+/// What a state-anchored window's identity keeps of its frontend arguments: only the tape
+/// hold, which changes the gameplay inside the window; the presses and pad flags that reach the
+/// state do not.
+fn state_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .filter(|a| *a == "--input-tape-hold-last")
+        .cloned()
+        .collect()
+}
+
+/// `text` without every ` <word> <number>` and ` within <number> polls` group that names a
+/// polling budget (` max_polls N`, ` within N polls`).
+fn without_budgets(text: &str) -> String {
+    let words: Vec<&str> = text.split(' ').collect();
+    let number = |i: usize| words.get(i).is_some_and(|w| w.parse::<u64>().is_ok());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if words[i] == "max_polls" && number(i + 1) {
+            i += 2;
+        } else if words[i] == "within"
+            && number(i + 1)
+            && words
+                .get(i + 2)
+                .is_some_and(|w| w.trim_end_matches(';') == "polls")
+        {
+            // Keep the `;` that ended the group on the word before it.
+            if words[i + 2].ends_with(';') {
+                if let Some(last) = out.last_mut() {
+                    *last = format!("{last};");
+                }
+            }
+            i += 3;
+        } else {
+            out.push(words[i].to_string());
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
 impl WindowIdentity {
-    /// The fields that differ from `other`, described.
+    /// Whether this is a state-anchored window's identity (located by conditions, or counted
+    /// from an anchor), in the form recorded today or before 2026-12-01.
+    fn state_anchored(&self) -> bool {
+        self.window.starts_with("located from ") || self.window.starts_with("anchored at ")
+    }
+
+    /// The identity as compared: a state-anchored window's without polling budgets and without
+    /// the launch arguments that reach its state, so one recorded before that rule (which named
+    /// them) still matches the same window.
+    #[must_use]
+    pub fn compared(&self) -> WindowIdentity {
+        if !self.state_anchored() {
+            return self.clone();
+        }
+        WindowIdentity {
+            window: without_budgets(&self.window),
+            launch_args: state_args(&self.launch_args),
+            ..self.clone()
+        }
+    }
+
+    /// Whether two speed rows measured the same window (see [`WindowIdentity::compared`]).
+    #[must_use]
+    pub fn same_window(&self, other: &WindowIdentity) -> bool {
+        self.compared() == other.compared()
+    }
+
+    /// The fields that differ from `other`, described (as compared).
     pub(crate) fn differences(&self, other: &WindowIdentity) -> Vec<String> {
+        let (this, other) = (self.compared(), other.compared());
+        let this = &this;
+        let other = &other;
         let mut out = Vec::new();
         let mut field = |name: &str, a: String, b: String| {
             if a != b {
@@ -117,12 +188,12 @@ impl WindowIdentity {
         };
         field(
             "tape",
-            format!("{:?}", self.tape),
+            format!("{:?}", this.tape),
             format!("{:?}", other.tape),
         );
         field(
             "tape sha256",
-            self.tape_sha256
+            this.tape_sha256
                 .as_deref()
                 .map_or("none", util::short)
                 .into(),
@@ -132,20 +203,20 @@ impl WindowIdentity {
                 .map_or("none", util::short)
                 .into(),
         );
-        field("window", self.window.clone(), other.window.clone());
+        field("window", this.window.clone(), other.window.clone());
         field(
             "offsets",
-            format!("{:?}", self.offsets),
+            format!("{:?}", this.offsets),
             format!("{:?}", other.offsets),
         );
         field(
             "launch args",
-            format!("{:?}", self.launch_args),
+            format!("{:?}", this.launch_args),
             format!("{:?}", other.launch_args),
         );
         field(
             "gate revision",
-            util::short(&self.gate_revision).into(),
+            util::short(&this.gate_revision).into(),
             util::short(&other.gate_revision).into(),
         );
         out
@@ -177,13 +248,16 @@ pub fn window_identities(
                 serde_json::to_string(t).unwrap_or_default()
             })
         };
+        // A state-anchored window (located by conditions, or counted from an anchor) is named by
+        // what locates and bounds it, not by the polling budget or the launch arguments that reach
+        // the state: a front end that changes the presses before it leaves the window as it was.
+        let state_anchored = w.polls.is_none() || !w.anchor.is_empty();
         let window = match w.polls {
             Some([a, b]) => format!("polls {a}..{b}"),
             None => format!(
-                "located from {} until {} max_polls {}",
+                "located from {} until {}",
                 condition(&w.from),
-                condition(&w.until),
-                w.max_polls.unwrap_or(0)
+                condition(&w.until)
             ),
         };
         // An anchored window is named by its anchor, never by the poll the anchor was found at
@@ -197,9 +271,8 @@ pub fn window_identities(
                 .map(|t| serde_json::to_string(t).unwrap_or_default())
                 .collect();
             format!(
-                "anchored at {} within {} polls; {window} from the anchor",
-                anchor.join(" and "),
-                w.anchor_max_polls.unwrap_or(0)
+                "anchored at {}; {window} from the anchor",
+                anchor.join(" and ")
             )
         };
         // An anchor reached by presses names the tape of those presses too (absent: as before).
@@ -216,12 +289,17 @@ pub fn window_identities(
                 format!("{window}; reached by anchor_tape {t} {sha}")
             }
         };
+        let launch_args = if state_anchored {
+            state_args(&w.frontend_args())
+        } else {
+            w.frontend_args()
+        };
         let identity = WindowIdentity {
             tape: w.tape.clone(),
             tape_sha256,
             window,
             offsets: w.offsets.clone(),
-            launch_args: w.frontend_args(),
+            launch_args,
             gate_revision: gate_revision.to_string(),
         };
         for (row, _) in w.rows() {
@@ -753,7 +831,11 @@ pub fn check_approved(
     let mut slower = Vec::new();
     for (row, old_w) in &old.windows {
         let now_id = j.identities.get(row);
-        if old_w.identity.is_none() || old_w.identity.as_ref() != now_id {
+        let same = match (&old_w.identity, now_id) {
+            (Some(a), Some(b)) => a.same_window(b),
+            _ => false,
+        };
+        if !same {
             moved.push(match (&old_w.identity, now_id) {
                 (Some(a), Some(b)) => format!("`{row}` ({})", a.differences(b).join(", ")),
                 (_, None) => format!("`{row}` (no longer declared)"),
@@ -2353,9 +2435,7 @@ mod tests {
         assert!(
             id.window.starts_with("anchored at {")
                 && id.window.contains("GAME_FRAMES")
-                && id
-                    .window
-                    .ends_with("within 2000 polls; polls 10..20 from the anchor"),
+                && id.window.ends_with("}; polls 10..20 from the anchor"),
             "{}",
             id.window
         );
@@ -2371,6 +2451,98 @@ mod tests {
         let before = &window_identities(&plain_repo, &plain, &plain_game, "gate").unwrap()["w"];
         assert_eq!(before.window, "polls 10..20");
         assert_eq!(before.differences(id).len(), 1);
+    }
+
+    /// A window located on game state after a front end, reached by a press schedule.
+    const STATE_WINDOW: &str = "map = \"g.map\"\n[[speed]]\nname = \"w\"\nbuild = \"b\"\n\
+         from = { kind = \"ram\", sym = \"TICK\", op = \"ge\", value = 400 }\n\
+         until = { kind = \"ram\", sym = \"TICK\", op = \"ge\", value = 1200 }\n\
+         max_polls = 9000\noffsets = [-12, 0, 12]\n\
+         launch_args = [\"--dualshock-pad\", \"--press\", \"100:start\"]\n";
+
+    fn state_identity(game_text: &str) -> WindowIdentity {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, commit) = game_repo(dir.path(), game_text, &[]);
+        let game = game_at(&repo, &commit).unwrap();
+        window_identities(&repo, &commit, &game, "gate").unwrap()["w"].clone()
+    }
+
+    #[test]
+    fn a_state_anchored_window_is_named_by_its_conditions_not_the_route_to_them() {
+        let id = state_identity(STATE_WINDOW);
+        assert!(id.launch_args.is_empty(), "{:?}", id.launch_args);
+        assert!(!id.window.contains("max_polls"), "{}", id.window);
+        // Another front end (presses, pad flags) and polling budget: the same window.
+        let reroute = STATE_WINDOW
+            .replace("100:start", "100:start,160:cross,220:cross")
+            .replace("max_polls = 9000", "max_polls = 12000");
+        assert_eq!(state_identity(&reroute), id);
+        // Other conditions or offsets: another window.
+        let other = STATE_WINDOW.replace("value = 1200", "value = 1300");
+        assert!(!state_identity(&other).same_window(&id));
+        let offsets = STATE_WINDOW.replace("offsets = [-12, 0, 12]", "offsets = [0, 12]");
+        assert!(!state_identity(&offsets).same_window(&id));
+    }
+
+    #[test]
+    fn a_power_on_window_keeps_its_launch_arguments_in_its_identity() {
+        let plain = format!("{MAPPED_WINDOW}launch_args = [\"--press\", \"100:start\"]\n");
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, commit) = game_repo(dir.path(), &plain, &[("t.tape", "tape one")]);
+        let game = game_at(&repo, &commit).unwrap();
+        let a = window_identities(&repo, &commit, &game, "gate").unwrap()["w"].clone();
+        assert_eq!(a.launch_args, ["--press", "100:start"]);
+        let b = WindowIdentity {
+            launch_args: vec!["--press".into(), "160:start".into()],
+            ..a.clone()
+        };
+        assert!(!a.same_window(&b));
+        assert_eq!(a.differences(&b).len(), 1);
+    }
+
+    #[test]
+    fn an_identity_recorded_before_the_state_rule_matches_the_same_window() {
+        let now = state_identity(STATE_WINDOW);
+        // As window_identities recorded it until 2026-12-01: budget and launch arguments named.
+        let recorded = WindowIdentity {
+            window: format!("{} max_polls 9000", now.window),
+            launch_args: vec![
+                "--dualshock-pad".into(),
+                "--press".into(),
+                "100:start".into(),
+            ],
+            ..now.clone()
+        };
+        assert!(recorded.same_window(&now));
+        assert!(recorded.differences(&now).is_empty());
+        let moved = WindowIdentity {
+            window: recorded.window.replace("1200", "1300"),
+            ..recorded.clone()
+        };
+        assert!(!moved.same_window(&now));
+        // An anchored window recorded with its anchor's polling budget.
+        let anchored = WindowIdentity {
+            window: "anchored at {\"op\":\"eq\"} within 600 polls; polls 839..3449 from the anchor"
+                .into(),
+            launch_args: vec!["--embedded-playtest".into()],
+            ..now.clone()
+        };
+        let today = WindowIdentity {
+            window: "anchored at {\"op\":\"eq\"}; polls 839..3449 from the anchor".into(),
+            launch_args: Vec::new(),
+            ..now.clone()
+        };
+        assert!(anchored.same_window(&today));
+        // A power-on window is compared exactly, as before.
+        let plain = WindowIdentity {
+            window: "polls 10..20".into(),
+            launch_args: vec!["--press".into(), "1:start".into()],
+            ..now.clone()
+        };
+        assert!(!plain.same_window(&WindowIdentity {
+            launch_args: Vec::new(),
+            ..plain.clone()
+        }));
     }
 
     #[test]
