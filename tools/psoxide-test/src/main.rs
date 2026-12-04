@@ -442,12 +442,6 @@ fn run(o: &Options) -> Result<ExitCode, String> {
         let in_tier = ctx_tier_has(o.tier, s);
         in_tier && (o.stages.is_empty() || o.stages.iter().any(|x| x == s))
     };
-    // A journey file that breaks a rule fails the journeys stage whatever the build does: say so
-    // before building.
-    if wanted("journeys") {
-        stage::journeys::precheck(&ctx, false, Reach::Sources)
-            .map_err(|p| format!("journey files refused: {}", p.join("; ")))?;
-    }
     let mut stages = Vec::new();
     // The SDK pin rule first: it is not a receipt (SDK main moves), and a run that cannot
     // show it is not a landing.

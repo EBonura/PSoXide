@@ -377,9 +377,10 @@ fn prepare(ctx: &Ctx<'_>, spec: &Journeys, bless: bool, reach: Reach) -> Result<
     })
 }
 
-/// The journey checks no gate process is needed for (`prepare`), on their own: a run calls it
-/// before it builds and a bless also after, so a journey file that breaks a rule refuses in
-/// seconds instead of after the build, the host checks and every other journey. Returns the
+/// The journey checks no gate process is needed for (`prepare`), on their own: a bless calls it
+/// before it builds and again after, so a journey file that breaks a rule refuses in seconds
+/// instead of after the build, the host checks and every other journey. A run does not: there
+/// the same checks fail the journeys stage and the other stages still report. Returns the
 /// stage facts (open-loop counts per journey), or each failed check as `name: detail`.
 pub fn precheck(
     ctx: &Ctx<'_>,
