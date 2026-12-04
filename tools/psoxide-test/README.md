@@ -47,7 +47,8 @@ state, not on time: open-loop steps are a ratchet in the baseline that only goes
 A journey file that breaks a rule (no `pad`, a disc no build writes, a golden frame, tape or card
 fixture that is not there) refuses `run` and `bless` before anything is built, for the journey files
 no build writes; a path git ignores is a build output, and `bless` reads those once it has built,
-before the host checks and the journeys.
+before the host checks and the journeys. A bless that would raise a journey's open-loop count is
+refused there too: the count is read from the journey file, not from a run.
 
 ## RAM checks count only once the program has started
 

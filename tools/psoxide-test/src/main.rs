@@ -725,42 +725,7 @@ fn bless(o: &Options) -> Result<ExitCode, String> {
     if !journeys.passed() {
         return Err("a journey failed on `real`: a red is never blessed".into());
     }
-    for (k, v) in &journeys.outcome.facts {
-        if let Some(id) = k.strip_prefix("ticks/") {
-            base.journeys.entry(id.to_string()).or_default().ticks = v.parse().unwrap_or(0);
-        } else if let Some(id) = k.strip_prefix("open_loop/") {
-            let e: &mut JourneyBase = base.journeys.entry(id.to_string()).or_default();
-            e.open_loop = v.parse().unwrap_or(0);
-        } else if let Some(id) = k.strip_prefix("clock_waits/") {
-            let e: &mut JourneyBase = base.journeys.entry(id.to_string()).or_default();
-            e.clock_waits = Some(v.parse().unwrap_or(0));
-        }
-    }
-    // The ratchet only turns one way: bless never raises a journey's open-loop count, and a
-    // journey new to an existing baseline must be closed-loop.
-    if let Some(old) = &ctx.baseline {
-        let mut raised = Vec::new();
-        for (id, now) in &base.journeys {
-            let allowed = old.journeys.get(id).map_or(0, |j| j.open_loop);
-            if now.open_loop > allowed {
-                raised.push(format!("{id} {allowed} -> {}", now.open_loop));
-            }
-            // Clock waits counted for the first time are recorded as they are; after that they
-            // only go down.
-            let clock_allowed = old.journeys.get(id).and_then(|j| j.clock_waits);
-            if let (Some(allowed), Some(now)) = (clock_allowed, now.clock_waits) {
-                if now > allowed {
-                    raised.push(format!("{id} clock waits {allowed} -> {now}"));
-                }
-            }
-        }
-        if !raised.is_empty() {
-            return Err(format!(
-                "bless lowers open-loop counts, never raises them: {}",
-                raised.join(", ")
-            ));
-        }
-    }
+    read_journey_facts(&journeys.outcome.facts, &mut base.journeys);
     let total: u32 = base.journeys.values().map(|j| j.open_loop).sum();
     let clock: u32 = base.journeys.values().filter_map(|j| j.clock_waits).sum();
     println!(
@@ -913,11 +878,61 @@ fn bless(o: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The journey checks a bless makes without playing a journey (`journeys::precheck`).
+/// The journey checks a bless makes without playing a journey (`journeys::precheck`), and the
+/// ratchet, which only turns one way: bless never raises a journey's open-loop count, and a
+/// journey new to an existing baseline must be closed-loop. Counts are read from the journey
+/// files, so a raise is known before any journey plays.
 fn bless_precheck(ctx: &Ctx<'_>, reach: Reach) -> Result<(), String> {
-    stage::journeys::precheck(ctx, true, reach)
-        .map(|_| ())
-        .map_err(|p| format!("journey files refused, nothing blessed: {}", p.join("; ")))
+    let facts = stage::journeys::precheck(ctx, true, reach)
+        .map_err(|p| format!("journey files refused, nothing blessed: {}", p.join("; ")))?;
+    let Some(old) = &ctx.baseline else {
+        return Ok(());
+    };
+    let mut now = BTreeMap::new();
+    read_journey_facts(&facts, &mut now);
+    let raised = raised_open_loop(old, &now);
+    if raised.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "bless lowers open-loop counts, never raises them: {}",
+            raised.join(", ")
+        ))
+    }
+}
+
+/// The journeys stage's per-journey facts (`ticks/`, `open_loop/`, `clock_waits/`) into
+/// baseline rows.
+fn read_journey_facts(facts: &BTreeMap<String, String>, rows: &mut BTreeMap<String, JourneyBase>) {
+    for (k, v) in facts {
+        if let Some(id) = k.strip_prefix("ticks/") {
+            rows.entry(id.to_string()).or_default().ticks = v.parse().unwrap_or(0);
+        } else if let Some(id) = k.strip_prefix("open_loop/") {
+            rows.entry(id.to_string()).or_default().open_loop = v.parse().unwrap_or(0);
+        } else if let Some(id) = k.strip_prefix("clock_waits/") {
+            rows.entry(id.to_string()).or_default().clock_waits = Some(v.parse().unwrap_or(0));
+        }
+    }
+}
+
+/// Each journey in `now` whose open-loop count is above what `old` allows (0 for a journey new
+/// to it), as `id old -> new`. Clock waits counted for the first time are recorded as they are;
+/// after that they only go down.
+fn raised_open_loop(old: &Baseline, now: &BTreeMap<String, JourneyBase>) -> Vec<String> {
+    let mut raised = Vec::new();
+    for (id, now) in now {
+        let allowed = old.journeys.get(id).map_or(0, |j| j.open_loop);
+        if now.open_loop > allowed {
+            raised.push(format!("{id} {allowed} -> {}", now.open_loop));
+        }
+        let clock_allowed = old.journeys.get(id).and_then(|j| j.clock_waits);
+        if let (Some(allowed), Some(now)) = (clock_allowed, now.clock_waits) {
+            if now > allowed {
+                raised.push(format!("{id} clock waits {allowed} -> {now}"));
+            }
+        }
+    }
+    raised
 }
 
 /// The layout profiles `build` links at `commit`, recorded for the baseline: path, SHA-256 and
@@ -1258,6 +1273,33 @@ mod tests {
         assert!(!tree_dirty(dir.path()));
         std::fs::write(dir.path().join("f"), "b").unwrap();
         assert!(tree_dirty(dir.path()));
+    }
+
+    #[test]
+    fn bless_refuses_a_raised_open_loop_count_from_the_journey_files() {
+        let journey = |open_loop, clock_waits| JourneyBase {
+            ticks: 0,
+            open_loop,
+            clock_waits,
+        };
+        let old = Baseline {
+            journeys: BTreeMap::from([("walk".to_string(), journey(1, Some(2)))]),
+            ..Baseline::default()
+        };
+        let mut now = BTreeMap::new();
+        let facts = BTreeMap::from([
+            ("open_loop/walk".to_string(), "1".to_string()),
+            ("clock_waits/walk".to_string(), "2".to_string()),
+            ("open_loop/new".to_string(), "0".to_string()),
+        ]);
+        read_journey_facts(&facts, &mut now);
+        assert!(raised_open_loop(&old, &now).is_empty());
+        now.insert("walk".into(), journey(2, Some(3)));
+        now.insert("new".into(), journey(1, None));
+        assert_eq!(
+            raised_open_loop(&old, &now),
+            ["new 0 -> 1", "walk 1 -> 2", "walk clock waits 2 -> 3"]
+        );
     }
 
     #[test]
