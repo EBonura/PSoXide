@@ -44,10 +44,16 @@ done
 WARN=""
 for l in $LINTS; do WARN="$WARN -W $l"; done
 
-# codes CARGO_ARGS...  prints the code of every ratchet lint clippy reports, one per line
+# codes CARGO_ARGS...  prints the code of every ratchet lint clippy reports, one per line.
+# A clippy that fails (a crate that does not build) reports fewer lints, not none: say so and
+# mark the run failed, since this runs in a command substitution and cannot exit the script.
 codes() {
-	cargo clippy --locked "$@" --message-format=json -- $WARN 2>/dev/null |
-		jq -r 'select(.reason == "compiler-message") | .message.code.code // empty' || true
+	if ! cargo clippy --locked "$@" --message-format=json -- $WARN >"$CONF/clippy.json" 2>"$CONF/clippy.err"; then
+		echo "style-ratchet: cargo clippy $* failed, so its counts are not measured:" >&2
+		tail -n 20 "$CONF/clippy.err" >&2
+		: >"$CONF/failed"
+	fi
+	jq -r 'select(.reason == "compiler-message") | .message.code.code // empty' "$CONF/clippy.json" || true
 }
 
 # count CONTEXT CODES  prints "CONTEXT LINT COUNT" for every ratchet lint
@@ -87,6 +93,10 @@ $(codes --manifest-path tools/psoxide-duel/Cargo.toml --workspace --lib --bins -
 	measure sdk-guest --manifest-path sdk/Cargo.toml --workspace --lib --target mipsel-sony-psx \
 		-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem
 } >"$NOW"
+if [ -e "$CONF/failed" ]; then
+	echo "style-ratchet: clippy failed (above); fix the build before the counts mean anything" >&2
+	exit 1
+fi
 
 case $MODE in
 --update)
