@@ -3,6 +3,7 @@
 
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Run `work` on every job, at most `width` at once. Results come back in job order.
@@ -11,29 +12,45 @@ pub fn run_all<J: Sync, R: Send>(
     width: usize,
     work: impl Fn(&J) -> R + Sync,
 ) -> Vec<R> {
+    run_until(jobs, width, work, |_| false)
+        .into_iter()
+        .map(|r| r.expect("every job ran"))
+        .collect()
+}
+
+/// [`run_all`] that starts no further job once a finished one's result meets `stop`: the jobs
+/// already running finish, a job never started is `None`. Results come back in job order.
+pub fn run_until<J: Sync, R: Send>(
+    jobs: &[J],
+    width: usize,
+    work: impl Fn(&J) -> R + Sync,
+    stop: impl Fn(&R) -> bool + Sync,
+) -> Vec<Option<R>> {
     let next = Mutex::new(0usize);
+    let stopped = AtomicBool::new(false);
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..jobs.len()).map(|_| None).collect());
     std::thread::scope(|scope| {
         for _ in 0..width.max(1).min(jobs.len().max(1)) {
             scope.spawn(|| loop {
                 let index = {
                     let mut n = next.lock().expect("job counter lock");
+                    if stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let i = *n;
                     *n += 1;
                     i
                 };
                 let Some(job) = jobs.get(index) else { break };
                 let result = work(job);
+                if stop(&result) {
+                    stopped.store(true, Ordering::SeqCst);
+                }
                 results.lock().expect("results lock")[index] = Some(result);
             });
         }
     });
-    results
-        .into_inner()
-        .expect("results lock")
-        .into_iter()
-        .map(|r| r.expect("every job ran"))
-        .collect()
+    results.into_inner().expect("results lock")
 }
 
 /// Hold one of `count` machine-wide slots named `kind` in `dir` while `work` runs: an exclusive
@@ -144,6 +161,26 @@ mod tests {
         });
         assert_eq!(out, (0..12).map(|j| j * 2).collect::<Vec<_>>());
         assert!(peak.load(Ordering::SeqCst) <= 3);
+    }
+
+    #[test]
+    fn no_job_starts_after_one_meets_stop_and_the_running_ones_finish() {
+        let jobs: Vec<u64> = (0..12).collect();
+        // Job 2 is the first to stop the run; jobs 0 and 1 are still running then, and finish.
+        let out = run_until(
+            &jobs,
+            3,
+            |j| {
+                let ms = if *j == 2 { 5 } else { 100 };
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                *j
+            },
+            |r| *r == 2,
+        );
+        assert_eq!(out[..3], [Some(0), Some(1), Some(2)]);
+        assert!(out[3..].iter().all(Option::is_none), "{out:?}");
+        let all = run_until(&jobs, 3, |j| *j, |_| false);
+        assert!(all.iter().all(Option::is_some));
     }
 
     #[test]

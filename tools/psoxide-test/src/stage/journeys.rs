@@ -613,7 +613,20 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
     };
     // Phase 1 every `real` row, phase 2 the other models (which may carry from phase 1).
     let (first, second): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| j.model == "real");
-    let mut outcomes = sched::run_all(&first, width, play);
+    // A bless never blesses a red, so once one is in it starts no further journey: the ones
+    // already running finish and are reported, the rest are listed as not run. `run` plays all.
+    let red = |(check, _): &(Check, Option<GateLine>)| bless && check.status == Status::Fail;
+    let mut outcomes: Vec<(Check, Option<GateLine>)> = sched::run_until(&first, width, play, red)
+        .into_iter()
+        .zip(&first)
+        .map(|(outcome, job)| {
+            outcome.unwrap_or_else(|| {
+                let name = format!("{}@{}", job.info.id, job.label());
+                let why = "not run: the bless stopped at the first red, which is never blessed";
+                (Check::skip(name, why), None)
+            })
+        })
+        .collect();
     // A row of another model stands on its journey's `real` row when the real run met none of
     // the events that model treats differently (equiv.rs); `--all-models` plays them all.
     let reals: std::collections::BTreeMap<(String, Option<String>), GateLine> = first
