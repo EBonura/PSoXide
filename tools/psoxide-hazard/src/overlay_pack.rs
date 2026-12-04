@@ -1065,10 +1065,11 @@ fn hi_lo_address(
             .ok_or_else(|| "HI/LO site bounds".to_string())
     };
     let lui = |r: &Relocation| at(r).is_ok_and(|word| word >> 26 == 15);
+    // `relocation` must be an element of `all`, not an equal copy: a table can hold two equal
+    // HI16 entries, and only the position says which LO16 pairs with which.
     let index = all
         .iter()
         .position(|r| std::ptr::eq(r, relocation))
-        .or_else(|| all.iter().position(|r| r == relocation))
         .ok_or("HI/LO relocation not in its table")?;
     let current = at(relocation)?;
     let (high, low) = if relocation.kind == 5 {
