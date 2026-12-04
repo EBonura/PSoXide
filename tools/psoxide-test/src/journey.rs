@@ -30,6 +30,22 @@ pub struct Info {
     pub discs: Vec<String>,
     /// The journey's own `name` (the gate names its golden folder after it).
     pub name: Option<String>,
+    /// Checkpoints whose golden frame every model compares (`golden` not false, no
+    /// `golden_on`): each needs `<checkpoint>.png` in the journey's golden folder.
+    pub goldens: Vec<String>,
+    /// Files the journey reads as written, relative to [`root`]: step tapes and the card fixture.
+    pub inputs: Vec<String>,
+}
+
+/// The directory the gate resolves a journey's tapes and card fixture against: the journey's
+/// own directory, or the repository above it when that directory is `tests` (the gate's
+/// `Journey::repo_root`).
+pub fn root(journey: &Path) -> PathBuf {
+    let dir = journey.parent().unwrap_or(Path::new("."));
+    match dir.file_name() {
+        Some(name) if name == "tests" => dir.parent().unwrap_or(dir).to_path_buf(),
+        _ => dir.to_path_buf(),
+    }
 }
 
 /// Read a journey file far enough to lint it.
@@ -55,6 +71,30 @@ pub fn inspect(path: &Path, clocks: &[String]) -> Result<Info, String> {
         open_loop += count_open_loop(list);
         clock_waits += count_clock_waits(list, clocks);
     }
+    // Checkpoints and tapes sit in the top-level steps only (the gate refuses them in a loop
+    // body or a block).
+    let steps = value
+        .get("step")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let goldens = steps
+        .iter()
+        .filter(|s| s.get("golden").and_then(Value::as_bool) != Some(false))
+        .filter(|s| s.get("golden_on").is_none())
+        .filter_map(|s| s.get("checkpoint").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    let card = value
+        .get("card_fixture")
+        .and_then(|c| c.get("path"))
+        .and_then(Value::as_str);
+    let inputs = steps
+        .iter()
+        .filter_map(|s| s.get("tape").and_then(Value::as_str))
+        .chain(card)
+        .map(str::to_string)
+        .collect();
     Ok(Info {
         id,
         path: path.to_path_buf(),
@@ -66,6 +106,8 @@ pub fn inspect(path: &Path, clocks: &[String]) -> Result<Info, String> {
             .get("name")
             .and_then(Value::as_str)
             .map(str::to_string),
+        goldens,
+        inputs,
     })
 }
 
@@ -797,6 +839,42 @@ press = ["down"]
     }
 
     #[test]
+    fn the_files_a_journey_reads_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tests = dir.path().join("tests");
+        std::fs::create_dir(&tests).unwrap();
+        let p = write(
+            &tests,
+            "j.toml",
+            r#"
+name = "j"
+pad = "dualshock"
+card_fixture = { path = "cards/a.mcd", sha256 = "00" }
+[[step]]
+tape = "tests/j.pxtape"
+[[step]]
+checkpoint = "compared"
+[[step]]
+checkpoint = "state"
+golden = false
+[[step]]
+checkpoint = "some-models"
+golden_on = ["real"]
+"#,
+        );
+        let info = inspect(&p, &[]).unwrap();
+        assert_eq!(info.goldens, ["compared"]);
+        assert_eq!(info.inputs, ["tests/j.pxtape", "cards/a.mcd"]);
+        assert_eq!(
+            root(&p),
+            dir.path(),
+            "a journey in tests/ reads from the repo"
+        );
+        let bound = dir.path().join("build/journeys/j.toml");
+        assert_eq!(root(&bound), dir.path().join("build/journeys"));
+    }
+
+    #[test]
     fn no_check_holds_before_the_program_has_started() {
         // A `.bss` counter under a scene-core program's stored `.boot` reads leftover bytes until
         // `_start` clears it: `ge 1` holds on them (the Ocarina, Hollow Knight shape).
@@ -945,6 +1023,8 @@ press = ["down"]
             clock_waits: 0,
             discs: Vec::new(),
             name: None,
+            goldens: Vec::new(),
+            inputs: Vec::new(),
         };
         let none = BTreeMap::new();
         assert!(check_pad(&info, &none).unwrap_err().contains("dualshock"));

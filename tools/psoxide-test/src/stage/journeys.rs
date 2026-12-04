@@ -3,8 +3,10 @@
 //! gate process per journey and model, longest first, inside the emulator budget, with the
 //! gate's own content receipts and the game's conformance rules.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::game::Journeys;
 use crate::journey::{self, Info};
 use crate::report::{Check, Outcome, Source, StageResult, Status};
 use crate::stage::{equiv, jreceipt, Ctx, Profile, Tier, FULL_MODELS};
@@ -188,50 +190,49 @@ impl Job {
     }
 }
 
-/// The journeys stage. `bless` runs every journey on `real` and does not enforce the ratchet.
-pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
-    let result = |source, outcome| StageResult {
-        name: "journeys".into(),
-        source,
-        key: String::new(),
-        outcome,
-    };
-    let Some(spec) = &ctx.game.journeys else {
-        return result(
-            Source::Run,
-            Outcome {
-                checks: vec![Check::skip("journeys", "the game file has no [journeys]")],
-                ..Outcome::default()
-            },
-        );
-    };
-    let gate = match ctx.config.gate() {
-        Ok(g) => g.to_path_buf(),
-        Err(e) => return result(Source::Run, Outcome::error("gate", e)),
-    };
-    let paths = match files(&ctx.repo, &spec.files) {
-        Ok(p) if !p.is_empty() => p,
-        Ok(_) => {
-            return result(
-                Source::Run,
-                Outcome::error(
-                    "journeys",
-                    format!("no file matches {}", spec.files.join(", ")),
-                ),
-            )
-        }
-        Err(e) => return result(Source::Run, Outcome::error("journeys", e)),
-    };
-    let expanded = match super::requires::expand(ctx, &paths, &spec.instances) {
-        Ok(e) => e,
-        Err(e) => return result(Source::Run, Outcome::error("journey instances", e)),
-    };
-    let instance_keys: std::collections::BTreeMap<PathBuf, String> = expanded
+/// Which journey files a check reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Before the build: only the files no build writes. A path git ignores is a build output (a
+    /// journey or golden a build binds, or one an older build left), and a template is expanded
+    /// per member of a built image: both wait for `Built`.
+    Sources,
+    /// After the build: every journey, templates expanded.
+    Built,
+}
+
+/// The journeys stage up to its first gate process: every journey file judged against the
+/// rules, and the rows to play.
+struct Prepared {
+    paths: Vec<PathBuf>,
+    instance_keys: BTreeMap<PathBuf, String>,
+    checks: Vec<Check>,
+    facts: BTreeMap<String, String>,
+    jobs: Vec<Job>,
+}
+
+/// Read and judge every journey `reach` covers without running one: the pad rule, the disc,
+/// the ratchet (not for `bless`), and the golden frames, tapes and card fixture each journey
+/// that plays names. A journey that breaks a rule gets a failed check and no rows.
+fn prepare(ctx: &Ctx<'_>, spec: &Journeys, bless: bool, reach: Reach) -> Result<Prepared, Check> {
+    let mut paths = files(&ctx.repo, &spec.files).map_err(|e| Check::fail("journeys", e))?;
+    if reach == Reach::Sources {
+        let outputs = outputs(&ctx.repo, &paths);
+        paths.retain(|p| !outputs.contains(p) && !is_template(p, &spec.instances));
+    } else if paths.is_empty() {
+        return Err(Check::fail(
+            "journeys",
+            format!("no file matches {}", spec.files.join(", ")),
+        ));
+    }
+    let expanded = super::requires::expand(ctx, &paths, &spec.instances)
+        .map_err(|e| Check::fail("journey instances", e))?;
+    let instance_keys: BTreeMap<PathBuf, String> = expanded
         .iter()
         .filter_map(|(p, k)| k.clone().map(|k| (p.clone(), k)))
         .collect();
     let mut checks = Vec::new();
-    let mut facts = std::collections::BTreeMap::new();
+    let mut facts = BTreeMap::new();
     let mut runnable = Vec::new();
     let mut open_total = 0;
     let mut clock_total = 0;
@@ -317,6 +318,7 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
         if ctx.tier == Tier::Quick && !bless && !prechecked {
             continue;
         }
+        let mut rows = Vec::new();
         for m in &models {
             if let Some(only) = spec.only_on.get(&info.id) {
                 if !only.models.iter().any(|x| x == m) {
@@ -334,7 +336,7 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
             // One row with the journey's own pad, and one per extra pad the game file lists.
             let extra = spec.pads.get(&info.id).cloned().unwrap_or_default();
             for pad in std::iter::once(None).chain(extra.into_iter().map(Some)) {
-                jobs.push(Job {
+                rows.push(Job {
                     info: info.clone(),
                     model: (*m).to_string(),
                     pad,
@@ -342,6 +344,22 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
                 });
             }
         }
+        // A file the journey reads that is not there fails every row it plays, after the boot.
+        if !rows.is_empty() {
+            let missing = missing_files(ctx, spec, &info, reach);
+            if !missing.is_empty() {
+                checks.push(Check::fail(
+                    format!("{} files", info.id),
+                    format!(
+                        "no such file: {} (a golden frame is <checkpoint>.png in the journey's \
+                         golden folder; golden = false compares none)",
+                        missing.join(", ")
+                    ),
+                ));
+                continue;
+            }
+        }
+        jobs.extend(rows);
     }
     // Longest first: the critical path is the longest journey, not the sum.
     jobs.sort_by(|a, b| {
@@ -350,6 +368,142 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
             .then(a.info.id.cmp(&b.info.id))
             .then(a.model.cmp(&b.model))
     });
+    Ok(Prepared {
+        paths,
+        instance_keys,
+        checks,
+        facts,
+        jobs,
+    })
+}
+
+/// The journey checks no gate process is needed for (`prepare`), on their own: a run calls it
+/// before it builds and a bless also after, so a journey file that breaks a rule refuses in
+/// seconds instead of after the build, the host checks and every other journey. Returns the
+/// stage facts (open-loop counts per journey), or each failed check as `name: detail`.
+pub fn precheck(
+    ctx: &Ctx<'_>,
+    bless: bool,
+    reach: Reach,
+) -> Result<BTreeMap<String, String>, Vec<String>> {
+    let Some(spec) = &ctx.game.journeys else {
+        return Ok(BTreeMap::new());
+    };
+    let prepared = prepare(ctx, spec, bless, reach).map_err(|c| vec![problem(&c)])?;
+    let problems: Vec<String> = prepared
+        .checks
+        .iter()
+        .filter(|c| c.status == Status::Fail)
+        .map(problem)
+        .collect();
+    if problems.is_empty() {
+        Ok(prepared.facts)
+    } else {
+        Err(problems)
+    }
+}
+
+fn problem(check: &Check) -> String {
+    format!("{}: {}", check.name, check.detail)
+}
+
+/// The golden frames, tapes and card fixture `info` names that do not exist. Before the build
+/// (`Reach::Sources`) a missing path git ignores is a build output, not missing yet.
+fn missing_files(ctx: &Ctx<'_>, spec: &Journeys, info: &Info, reach: Reach) -> Vec<String> {
+    let root = journey::root(&info.path);
+    let mut wanted: Vec<PathBuf> = info.inputs.iter().map(|f| root.join(f)).collect();
+    if info.name.is_some() {
+        let golden = golden_dir(ctx, spec, info);
+        wanted.extend(info.goldens.iter().map(|c| golden.join(format!("{c}.png"))));
+    }
+    wanted.retain(|p| !p.is_file());
+    if reach == Reach::Sources {
+        let outputs = outputs(&ctx.repo, &wanted);
+        wanted.retain(|p| !outputs.contains(p));
+    }
+    wanted.iter().map(|p| p.display().to_string()).collect()
+}
+
+/// The paths among `paths` a build may write: the ones in `repo` git ignores. When git cannot
+/// tell (not a repository), every path in `repo` counts as one.
+fn outputs(repo: &Path, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let inside: Vec<&PathBuf> = paths.iter().filter(|p| p.starts_with(repo)).collect();
+    if inside.is_empty() {
+        return BTreeSet::new();
+    }
+    let ignored = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["check-ignore", "--"])
+        .args(&inside)
+        .output();
+    match ignored {
+        // 0: some are ignored, 1: none is.
+        Ok(out) if matches!(out.status.code(), Some(0 | 1)) => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(PathBuf::from)
+            .collect(),
+        _ => inside.into_iter().cloned().collect(),
+    }
+}
+
+fn is_template(path: &Path, templates: &[String]) -> bool {
+    path.file_stem()
+        .is_some_and(|s| templates.iter().any(|t| t.as_str() == s))
+}
+
+/// Where the gate reads `info`'s golden frames: the game file's `golden_dir`, else `golden/<name>`
+/// beside the journey (the gate's default).
+fn golden_dir(ctx: &Ctx<'_>, spec: &Journeys, info: &Info) -> PathBuf {
+    match (&spec.golden_dir, &info.name) {
+        (Some(dir), Some(name)) => ctx.repo.join(dir.replace("{name}", name)),
+        (None, Some(name)) => info
+            .path
+            .parent()
+            .map_or_else(PathBuf::new, |p| p.join("golden").join(name)),
+        _ => PathBuf::new(),
+    }
+}
+
+/// The journeys stage. `bless` runs every journey on `real` and does not enforce the ratchet.
+pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
+    let result = |source, outcome| StageResult {
+        name: "journeys".into(),
+        source,
+        key: String::new(),
+        outcome,
+    };
+    let Some(spec) = &ctx.game.journeys else {
+        return result(
+            Source::Run,
+            Outcome {
+                checks: vec![Check::skip("journeys", "the game file has no [journeys]")],
+                ..Outcome::default()
+            },
+        );
+    };
+    let gate = match ctx.config.gate() {
+        Ok(g) => g.to_path_buf(),
+        Err(e) => return result(Source::Run, Outcome::error("gate", e)),
+    };
+    let Prepared {
+        paths,
+        instance_keys,
+        mut checks,
+        mut facts,
+        jobs,
+    } = match prepare(ctx, spec, bless, Reach::Built) {
+        Ok(p) => p,
+        Err(check) => {
+            return result(
+                Source::Run,
+                Outcome {
+                    checks: vec![check],
+                    ..Outcome::default()
+                },
+            )
+        }
+    };
     let conformance = format!("--conformance={}", spec.conformance.join(","));
     let receipts = ctx.work.join("gate-receipts");
     let width = ctx.config.budget.emulators;
@@ -373,15 +527,7 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
                 flags.push("--pad".into());
                 flags.push(pad.clone());
             }
-            let golden = match (&spec.golden_dir, &job.info.name) {
-                (Some(dir), Some(name)) => ctx.repo.join(dir.replace("{name}", name)),
-                (None, Some(name)) => job
-                    .info
-                    .path
-                    .parent()
-                    .map_or_else(PathBuf::new, |p| p.join("golden").join(name)),
-                _ => PathBuf::new(),
-            };
+            let golden = golden_dir(ctx, spec, &job.info);
             if spec.golden_dir.is_some() {
                 flags.push("--golden-dir".into());
                 flags.push(golden.display().to_string());
@@ -855,6 +1001,110 @@ pub fn files(repo: &Path, patterns: &[String]) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A game repository under git with one ship build, `build/` ignored, journeys from `tests/`
+    /// and from the build's `build/journeys/`.
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let game = "schema = 1\nname = \"Game\"\nrepository = \"o/game\"\n\
+                    [[build]]\nname = \"ship\"\nout = \"build/ship\"\n\
+                    commands = [[\"make\"]]\ndisc = \"Game.cue\"\n\
+                    [journeys]\nfiles = [\"tests/*.toml\", \"build/journeys/*.toml\"]\n\
+                    precheck = [\"other\"]\n";
+        std::fs::write(root.join(crate::game::GAME_FILE), game).unwrap();
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        for d in ["tests/golden/walk", "build/journeys"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let walk = "name = \"walk\"\npad = \"dualshock\"\ndisc = \"build/ship/Game.cue\"\n\
+                    [[step]]\ntape = \"tests/walk.pxtape\"\n\
+                    [[step]]\ncheckpoint = \"start\"\n\
+                    [[step]]\ncheckpoint = \"state\"\ngolden = false\n\
+                    [[step]]\ncheckpoint = \"real-only\"\ngolden_on = [\"real\"]\n";
+        std::fs::write(root.join("tests/walk.toml"), walk).unwrap();
+        std::fs::write(root.join("tests/walk.pxtape"), "").unwrap();
+        std::fs::write(root.join("tests/golden/walk/start.png"), "").unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        dir
+    }
+
+    fn precheck_in(
+        repo: &Path,
+        tier: Tier,
+        reach: Reach,
+    ) -> Result<BTreeMap<String, String>, Vec<String>> {
+        let repo = repo.canonicalize().unwrap();
+        let game = crate::game::Game::load(&repo).unwrap();
+        let work = repo.join("build/work");
+        let config: crate::config::Config =
+            toml::from_str(&format!("work = \"{}\"", work.display())).unwrap();
+        let ctx = Ctx {
+            repo: repo.clone(),
+            game: &game,
+            baseline: None,
+            config: &config,
+            receipts: crate::receipt::Store::new(work.join("receipts")),
+            work: work.clone(),
+            tier,
+            profile: Profile::Install,
+            all_models: false,
+            rebase_facts: false,
+            accept_slower: None,
+            artifacts: BTreeMap::new(),
+            timing: std::sync::Mutex::new(Vec::new()),
+            originals: std::sync::Mutex::new(crate::originals::Cache::load(
+                &work.join("input-digests.json"),
+            )),
+            jobs_held: std::sync::atomic::AtomicUsize::new(0),
+        };
+        precheck(&ctx, false, reach)
+    }
+
+    #[test]
+    fn a_journey_that_names_a_missing_file_is_refused_before_any_run() {
+        let dir = repo();
+        let root = dir.path();
+        let facts = precheck_in(root, Tier::Full, Reach::Sources).unwrap();
+        assert_eq!(facts.get("open_loop/walk").map(String::as_str), Some("0"));
+        assert!(precheck_in(root, Tier::Full, Reach::Built).is_ok());
+        // Only the golden every model compares is needed: not `golden = false`, not `golden_on`.
+        std::fs::remove_file(root.join("tests/golden/walk/start.png")).unwrap();
+        let problems = precheck_in(root, Tier::Full, Reach::Sources).unwrap_err();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("golden/walk/start.png"),
+            "{problems:?}"
+        );
+        assert!(!problems[0].contains("real-only"), "{problems:?}");
+        std::fs::remove_file(root.join("tests/walk.pxtape")).unwrap();
+        let problems = precheck_in(root, Tier::Full, Reach::Built).unwrap_err();
+        assert!(problems[0].contains("tests/walk.pxtape"), "{problems:?}");
+        // The quick tier plays only the `precheck` journeys: a file nothing plays is not needed.
+        assert!(precheck_in(root, Tier::Quick, Reach::Sources).is_ok());
+    }
+
+    #[test]
+    fn a_journey_without_a_pad_is_refused_before_the_build_unless_a_build_writes_it() {
+        let dir = repo();
+        let root = dir.path();
+        let unpadded = "name = \"other\"\ndisc = \"build/ship/Game.cue\"\n";
+        // An older build's journey: the build writes it again, so only the built one counts.
+        std::fs::write(root.join("build/journeys/other.toml"), unpadded).unwrap();
+        assert!(precheck_in(root, Tier::Quick, Reach::Sources).is_ok());
+        let problems = precheck_in(root, Tier::Quick, Reach::Built).unwrap_err();
+        assert!(problems[0].contains("other has no `pad`"), "{problems:?}");
+        // A source file: refused before the build, on every tier.
+        std::fs::write(root.join("tests/other.toml"), unpadded).unwrap();
+        let problems = precheck_in(root, Tier::Quick, Reach::Sources).unwrap_err();
+        assert!(problems[0].contains("other has no `pad`"), "{problems:?}");
+    }
 
     #[test]
     fn the_install_profile_plays_every_full_model_and_landing_only_real() {

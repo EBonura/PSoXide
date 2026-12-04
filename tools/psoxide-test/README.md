@@ -44,6 +44,11 @@ Unknown keys are errors. A tolerance or an exception needs its reason in the fil
 a bar by editing the file, never the baseline). Journeys say `pad` explicitly and wait on game
 state, not on time: open-loop steps are a ratchet in the baseline that only goes down.
 
+A journey file that breaks a rule (no `pad`, a disc no build writes, a golden frame, tape or card
+fixture that is not there) refuses `run` and `bless` before anything is built, for the journey files
+no build writes; a path git ignores is a build output, and `bless` reads those once it has built,
+before the host checks and the journeys.
+
 ## RAM checks count only once the program has started
 
 Until psx-rt's `_start` has cleared `.bss`, a `.bss` symbol holds whatever RAM held before the

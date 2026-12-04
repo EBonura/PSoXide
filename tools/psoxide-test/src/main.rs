@@ -32,6 +32,7 @@ use config::{Config, GATE_REVISION};
 use game::Game;
 use receipt::Store;
 use report::{Check, Outcome, RunResult, Source, StageResult, Status};
+use stage::journeys::Reach;
 use stage::{Ctx, Tier};
 
 const USAGE: &str = "\
@@ -441,6 +442,12 @@ fn run(o: &Options) -> Result<ExitCode, String> {
         let in_tier = ctx_tier_has(o.tier, s);
         in_tier && (o.stages.is_empty() || o.stages.iter().any(|x| x == s))
     };
+    // A journey file that breaks a rule fails the journeys stage whatever the build does: say so
+    // before building.
+    if wanted("journeys") {
+        stage::journeys::precheck(&ctx, false, Reach::Sources)
+            .map_err(|p| format!("journey files refused: {}", p.join("; ")))?;
+    }
     let mut stages = Vec::new();
     // The SDK pin rule first: it is not a receipt (SDK main moves), and a run that cannot
     // show it is not a landing.
@@ -668,11 +675,16 @@ fn bless(o: &Options) -> Result<ExitCode, String> {
         return Err(problem);
     }
     let mut ctx = context(o, &game, &config)?;
+    // The journey checks that need no gate process, before the build on the files no build
+    // writes, and again once it has written the rest: a refusal comes before the host checks
+    // and the journeys, which take most of a bless.
+    bless_precheck(&ctx, Reach::Sources)?;
     let build = stage::build::run(&mut ctx);
     if !build.passed() {
         print_stage(&build);
         return Err("the build failed: nothing to bless".into());
     }
+    bless_precheck(&ctx, Reach::Built)?;
     let commit = util::git(&o.repo, &["rev-parse", "HEAD"])?;
     let dirty = !util::git(&o.repo, &["status", "--porcelain", "--untracked-files=no"])?.is_empty();
     let mut base = Baseline {
@@ -899,6 +911,13 @@ fn bless(o: &Options) -> Result<ExitCode, String> {
         base.journeys.len()
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// The journey checks a bless makes without playing a journey (`journeys::precheck`).
+fn bless_precheck(ctx: &Ctx<'_>, reach: Reach) -> Result<(), String> {
+    stage::journeys::precheck(ctx, true, reach)
+        .map(|_| ())
+        .map_err(|p| format!("journey files refused, nothing blessed: {}", p.join("; ")))
 }
 
 /// The layout profiles `build` links at `commit`, recorded for the baseline: path, SHA-256 and
