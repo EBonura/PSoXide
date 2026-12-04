@@ -43,8 +43,13 @@ pub fn run_until<J: Sync, R: Send>(
                 };
                 let Some(job) = jobs.get(index) else { break };
                 let result = work(job);
-                if stop(&result) {
-                    stopped.store(true, Ordering::SeqCst);
+                // Judged under the counter lock that every claim takes, so no job is claimed
+                // between a result meeting `stop` and the flag being set.
+                {
+                    let _claim = next.lock().expect("job counter lock");
+                    if stop(&result) {
+                        stopped.store(true, Ordering::SeqCst);
+                    }
                 }
                 results.lock().expect("results lock")[index] = Some(result);
             });
@@ -167,15 +172,24 @@ mod tests {
     fn no_job_starts_after_one_meets_stop_and_the_running_ones_finish() {
         let jobs: Vec<u64> = (0..12).collect();
         // Job 2 is the first to stop the run; jobs 0 and 1 are still running then, and finish.
+        // They wait on the barrier until job 2's result is being judged, which happens under the
+        // claim lock, so their threads can claim nothing before the stop flag is set.
+        let gate = std::sync::Barrier::new(3);
         let out = run_until(
             &jobs,
             3,
             |j| {
-                let ms = if *j == 2 { 5 } else { 100 };
-                std::thread::sleep(std::time::Duration::from_millis(ms));
+                if *j < 2 {
+                    gate.wait();
+                }
                 *j
             },
-            |r| *r == 2,
+            |r| {
+                if *r == 2 {
+                    gate.wait();
+                }
+                *r == 2
+            },
         );
         assert_eq!(out[..3], [Some(0), Some(1), Some(2)]);
         assert!(out[3..].iter().all(Option::is_none), "{out:?}");
