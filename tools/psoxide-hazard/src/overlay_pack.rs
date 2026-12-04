@@ -944,23 +944,18 @@ fn references(
                 let address = if self_target.is_some() {
                     self_window_address(linked, word, relocation.kind, &target.1)?
                 } else {
-                    hi_lo_address(linked, image, relocation, relocations)
-                        .or_else(|e| {
-                            if e == "HI16 missing matching LO16 register" {
-                                hi_lo_address_back_edge(linked, image, relocation, relocations)
-                            } else {
-                                Err(e)
-                            }
-                        })
-                        .map_err(|e| {
-                            format!(
-                                "{e} at {:#010x} target {:#010x}",
-                                relocation.address, relocation.target_address
-                            )
-                        })?
+                    hi_lo_address(linked, image, relocation, relocations).map_err(|e| {
+                        format!(
+                            "{e} at {:#010x} target {:#010x}",
+                            relocation.address, relocation.target_address
+                        )
+                    })?
                 };
                 if address < target.1.start || address > target.1.end {
-                    return Err("HI16 target bounds".into());
+                    return Err(format!(
+                        "HI16 target bounds at {:#010x}: {address:#010x}",
+                        relocation.address
+                    ));
                 }
                 if self_target.is_some() && word & 0xffff != overlay::window(linked) >> 16 {
                     return Err("self HI16 window".into());
@@ -979,7 +974,10 @@ fn references(
                     })?
                 };
                 if address < target.1.start || address > target.1.end {
-                    return Err("LO16 target bounds".into());
+                    return Err(format!(
+                        "LO16 target bounds at {:#010x}: {address:#010x}",
+                        relocation.address
+                    ));
                 }
                 3
             }
@@ -1037,6 +1035,22 @@ fn self_window_address(
     }
 }
 
+// The linker's own HI16/LO16 pairing (o32 REL, as ld and lld resolve it): a
+// HI16 takes the first LO16 after it in the same relocation table against the
+// same symbol. The assembler emits each HI16 just ahead of the LO16 that
+// completes it, wherever the compiler scheduled the two instructions: a `lui`
+// hoisted into a branch delay slot or to the end of a loop body still has its
+// LO16 next in the table. The address the pair forms is the symbol plus addend
+// that the linker resolved, so it needs no proof from the instruction stream.
+fn table_low(index: usize, all: &[Relocation]) -> Option<usize> {
+    let high = &all[index];
+    (index + 1..all.len()).find(|&i| {
+        all[i].kind == 6
+            && all[i].target_section == high.target_section
+            && all[i].target_address == high.target_address
+    })
+}
+
 fn hi_lo_address(
     linked: u32,
     image: &[u32],
@@ -1050,102 +1064,45 @@ fn hi_lo_address(
             .copied()
             .ok_or_else(|| "HI/LO site bounds".to_string())
     };
+    let lui = |r: &Relocation| at(r).is_ok_and(|word| word >> 26 == 15);
+    let index = all
+        .iter()
+        .position(|r| std::ptr::eq(r, relocation))
+        .or_else(|| all.iter().position(|r| r == relocation))
+        .ok_or("HI/LO relocation not in its table")?;
     let current = at(relocation)?;
-    let compatible = |r: &&Relocation| {
-        r.target_section == relocation.target_section
-            && r.target_address == relocation.target_address
-    };
     let (high, low) = if relocation.kind == 5 {
-        if current >> 26 != 15 {
+        if !lui(relocation) {
             return Err("HI16 is not LUI".into());
         }
-        let low = all
-            .iter()
-            .filter(compatible)
-            .filter(|r| r.kind == 6 && r.address > relocation.address)
-            .filter(|r| base_reaches_low(linked, image, relocation, r))
-            .min_by_key(|r| r.address)
-            .ok_or("HI16 missing matching LO16 register")?;
-        (current, at(low)?)
+        let low = table_low(index, all).ok_or("HI16 missing matching LO16")?;
+        (current, at(&all[low])?)
+    } else if let Some(high) = (0..index)
+        .rev()
+        .find(|&i| all[i].kind == 5 && table_low(i, all) == Some(index))
+    {
+        if !lui(&all[high]) {
+            return Err("HI16 is not LUI".into());
+        }
+        (at(&all[high])?, current)
     } else {
+        // A LO16 no HI16 completes reuses a `lui` the compiler shared with an
+        // earlier pair. Only the instruction stream says which one; require
+        // the straight-line proof that its register reaches this base.
+        let compatible = |r: &&Relocation| {
+            r.target_section == relocation.target_section
+                && r.target_address == relocation.target_address
+        };
         let high = all
             .iter()
             .filter(compatible)
             .filter(|r| r.kind == 5 && r.address < relocation.address)
-            .filter(|r| {
-                at(r).is_ok_and(|word| word >> 26 == 15)
-                    && base_reaches_low(linked, image, r, relocation)
-            })
+            .filter(|r| lui(r) && base_reaches_low(linked, image, r, relocation))
             .max_by_key(|r| r.address)
             .ok_or("LO16 missing matching HI16 register")?;
         (at(high)?, current)
     };
     Ok(((high & 0xffff) << 16).wrapping_add(low as u16 as i16 as i32 as u32))
-}
-
-/// A HI16 whose paired LO16 lies EARLIER in the image: the loop shape the
-/// compiler emits when it hoists a `lui` to the end of a loop body (often into a
-/// branch delay slot) and the next iteration's `sw lo(reg)` sits at the loop head.
-/// `hi_lo_address` only pairs forward. This accepts the pairing when the LO16 is
-/// compatible (same relocation target), its base register is the `lui`'s
-/// destination, and a backward `j` or branch between the two lands at or before
-/// the LO16 (within 0x1000 bytes). It is only used to bound-check a non-self
-/// HI16; the straight-line forms keep the stricter forward proof.
-fn hi_lo_address_back_edge(
-    linked: u32,
-    image: &[u32],
-    high: &Relocation,
-    all: &[Relocation],
-) -> Result<u32, String> {
-    let index = |address: u32| {
-        address
-            .checked_sub(linked)
-            .map(|offset| offset as usize / 4)
-            .filter(|&i| i < image.len())
-    };
-    let hi_index = index(high.address).ok_or("HI/LO site bounds")?;
-    let lui = image[hi_index];
-    if high.kind != 5 || lui >> 26 != 15 {
-        return Err("HI16 is not LUI".into());
-    }
-    let register = (lui >> 16) & 31;
-    let found = all
-        .iter()
-        .filter(|r| {
-            r.kind == 6
-                && r.address < high.address
-                && r.target_section == high.target_section
-                && r.target_address == high.target_address
-                && high.address - r.address <= 0x1000
-        })
-        .filter_map(|r| index(r.address).map(|i| (r, i)))
-        .filter(|(_, i)| {
-            let word = image[*i];
-            matches!(word >> 26, 8 | 9 | 32..=38 | 40..=43 | 46)
-                && (word >> 21) & 31 == register
-                && register != 0
-        })
-        .filter(|(low, low_index)| {
-            let end = (hi_index + 16).min(image.len());
-            (*low_index..end).any(|k| {
-                let word = image[k];
-                let pc = linked + (k as u32) * 4;
-                let landing = match word >> 26 {
-                    2 => Some((pc.wrapping_add(4) & 0xf000_0000) | ((word & 0x03ff_ffff) << 2)),
-                    4..=7 | 1 => Some(
-                        pc.wrapping_add(4)
-                            .wrapping_add_signed((word as u16 as i16 as i32) << 2),
-                    ),
-                    _ => None,
-                };
-                landing.is_some_and(|to| to <= low.address && low.address - to <= 0x1000)
-                    && k + 1 >= hi_index
-            })
-        })
-        .max_by_key(|(r, _)| r.address);
-    let (low, low_index) = found.ok_or("HI16 missing matching LO16 register")?;
-    let _ = low;
-    Ok(((lui & 0xffff) << 16).wrapping_add(image[low_index] as u16 as i16 as i32 as u32))
 }
 
 // A compiler jump-table address can add its runtime index before the LO16
@@ -1246,53 +1203,97 @@ fn base_reaches_low(linked: u32, image: &[u32], high: &Relocation, low: &Relocat
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn hi(address: u32) -> Relocation {
+        Relocation {
+            address,
+            kind: 5,
+            target_section: 3,
+            target_address: 0x8010_0000,
+        }
+    }
+    fn lo(address: u32) -> Relocation {
+        Relocation {
+            kind: 6,
+            ..hi(address)
+        }
+    }
+    // A `lui` hoisted into a branch delay slot, its LO16 at the branch target,
+    // and on the fall-through path a second `lui` of the same register whose own
+    // LO16 is the next use of that register in straight-line order. The table
+    // pairs each HI16 with the LO16 that completes it, so neither path is mixed.
+    fn hoisted_hi16_image(low: u32) -> [u32; 9] {
+        [
+            0x1480_0005,       // bne $4, $0, +5 (to word 6)
+            0x3c01_8014,       // lui $1, 0x8014         HI16, delay slot
+            0x3c01_8010,       // lui $1, 0x8010         HI16, fall-through
+            0x2421_2d00,       // addiu $1, $1, 0x2d00   its LO16
+            0x03e0_0008,       // jr $ra
+            0,                 // nop
+            0x8c22_0000 | low, // lw $2, low($1)         LO16 of the hoisted lui
+            0x03e0_0008,       // jr $ra
+            0,                 // nop
+        ]
+    }
+    fn hoisted_hi16_references(image: &[u32]) -> Result<Vec<u32>, String> {
+        let base = 0x8040_8000;
+        let relocations = [hi(base + 4), lo(base + 24), hi(base + 8), lo(base + 12)];
+        references(
+            base,
+            image,
+            std::slice::from_ref(&(base..base + 36)),
+            &[],
+            &[(1, base..base + 36)],
+            &[(3, 0x8010_0000..0x8014_0000)],
+            &relocations,
+        )
+    }
+    #[test]
+    fn hi16_hoisted_into_a_delay_slot_pairs_with_its_branch_target_lo16() {
+        // lui 0x8014 + -0x1000 = 0x8013f000, inside the owner. Pairing the
+        // hoisted lui with the fall-through addiu would form 0x80142d00.
+        assert!(hoisted_hi16_references(&hoisted_hi16_image(0xf000))
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn hi16_hoisted_into_a_delay_slot_still_refuses_its_real_out_of_bounds_pair() {
+        // lui 0x8014 + 0x2000 = 0x80142000, past the owner's end.
+        let error = hoisted_hi16_references(&hoisted_hi16_image(0x2000)).unwrap_err();
+        assert_eq!(error, "HI16 target bounds at 0x80408004: 0x80142000");
+        // A HI16 no LO16 completes is refused, never paired by position.
+        let base = 0x8040_8000;
+        let image = hoisted_hi16_image(0xf000);
+        let unpaired = [lo(base + 24), hi(base + 4)];
+        assert!(hi_lo_address(base, &image, &unpaired[1], &unpaired).is_err());
+    }
     #[test]
     fn hi16_whose_lo16_is_behind_a_loop_back_edge_pairs() {
-        // The shape panic=immediate-abort gave an HK module: `lui $gp` in a branch delay slot at
+        // The shape panic=immediate-abort gave a game module: `lui $gp` in a branch delay slot at
         // the end of a loop body, `sw $18, -0x31ec($gp)` at the loop head, a backward `j` between.
+        // The assembler lists the HI16 just ahead of its LO16, whatever their addresses.
         let base = 0x8050_8558;
         let jump = 0x0800_0000 | ((base & 0x0fff_ffff) >> 2);
         let image = [0xaf92_ce14, 0, 0x3c1c_801d, jump, 0];
         let relocations = [
-            Relocation {
-                address: base,
-                kind: 6,
-                target_section: 3,
-                target_address: 0x8011_06e0,
-            },
             Relocation {
                 address: base + 8,
                 kind: 5,
                 target_section: 3,
                 target_address: 0x8011_06e0,
             },
-        ];
-        assert!(hi_lo_address(base, &image, &relocations[1], &relocations).is_err());
-        assert_eq!(
-            hi_lo_address_back_edge(base, &image, &relocations[1], &relocations).unwrap(),
-            0x801c_ce14
-        );
-        // The lui in the delay slot of the backward jump itself (hk mod_cornifer).
-        let slot = [0xaf92_ce14, 0, jump, 0x3c1c_801d];
-        let hi_in_slot = [
-            relocations[0],
             Relocation {
-                address: base + 12,
-                ..relocations[1]
+                address: base,
+                kind: 6,
+                target_section: 3,
+                target_address: 0x8011_06e0,
             },
         ];
-        assert_eq!(
-            hi_lo_address_back_edge(base, &slot, &hi_in_slot[1], &hi_in_slot).unwrap(),
-            0x801c_ce14
-        );
-        // No backward transfer: the LO16 is not reached from the LUI.
-        let mut straight = image;
-        straight[3] = 0;
-        assert!(hi_lo_address_back_edge(base, &straight, &relocations[1], &relocations).is_err());
-        // A different base register is not a pair.
-        let mut other = image;
-        other[0] = (0xaf92_ce14 & !(31 << 21)) | (29 << 21);
-        assert!(hi_lo_address_back_edge(base, &other, &relocations[1], &relocations).is_err());
+        for relocation in &relocations {
+            assert_eq!(
+                hi_lo_address(base, &image, relocation, &relocations).unwrap(),
+                0x801c_ce14
+            );
+        }
     }
     #[test]
     fn indexed_resident_jump_table_retains_its_proven_lui_base() {
@@ -1334,19 +1335,25 @@ mod tests {
         )
         .unwrap()
         .is_empty());
+        // A LO16 no HI16 completes must prove its LUI base from the code.
+        let shared = [relocations[1], relocations[0]];
+        assert_eq!(
+            hi_lo_address(base, &image, &shared[0], &shared).unwrap(),
+            0x800a1cd0
+        );
         for (index, word) in [(6, 0x00230821), (2, 0x24020009), (2, 0x10000000)] {
             let mut invalid = image;
             invalid[index] = word;
-            assert!(hi_lo_address(base, &invalid, &relocations[0], &relocations).is_err());
+            assert!(hi_lo_address(base, &invalid, &shared[0], &shared).is_err());
         }
         let mut triple = image;
         triple[5] = 0x00421821; // addu r3,r2,r2
         triple[6] = 0x00620821; // addu r1,r3,r2
-        assert!(hi_lo_address(base, &triple, &relocations[0], &relocations).is_err());
+        assert!(hi_lo_address(base, &triple, &shared[0], &shared).is_err());
     }
     #[test]
     fn indexed_cold_table_seventeen_instruction_path() {
-        // Compiler-emitted HK False Knight path, not an original game method.
+        // Compiler-emitted False Knight path, not an original game method.
         let base = 0x8040bc4c;
         let image = [
             0x3c028041, 0x0140a025, 0x0100f025, 0xafa10028, 0x96210020, 0, 0xafa1002c, 0x24010a0a,
@@ -1373,21 +1380,26 @@ mod tests {
                 0x8040d6ac
             );
         }
+        let shared = [relocations[1], relocations[0]];
+        assert_eq!(
+            hi_lo_address(base, &image, &shared[0], &shared).unwrap(),
+            0x8040d6ac
+        );
         for (index, word) in [(8, 0x10000000), (8, 0x24020009)] {
             let mut invalid = image;
             invalid[index] = word;
-            assert!(hi_lo_address(base, &invalid, &relocations[0], &relocations).is_err());
+            assert!(hi_lo_address(base, &invalid, &shared[0], &shared).is_err());
         }
         let mut triple = image;
         triple[15] = 0x00421821;
         triple[16] = 0x00620821;
-        assert!(hi_lo_address(base, &triple, &relocations[0], &relocations).is_err());
+        assert!(hi_lo_address(base, &triple, &shared[0], &shared).is_err());
         let mut too_long = vec![0; 34];
         too_long[0] = image[0];
         too_long[32] = image[16];
         too_long[33] = image[17];
-        let mut distant = relocations;
-        distant[1].address = base + 132;
+        let mut distant = shared;
+        distant[0].address = base + 132;
         assert!(hi_lo_address(base, &too_long, &distant[0], &distant).is_err());
     }
     #[test]
