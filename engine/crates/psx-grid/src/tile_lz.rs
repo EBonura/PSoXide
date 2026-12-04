@@ -190,8 +190,6 @@ mod encode {
 
     /// Shortest match worth a sequence.
     const MIN_MATCH: usize = 4;
-    /// Candidate offsets kept per position when parsing.
-    const CANDIDATES: usize = 16;
     /// Longest offset (16 bits).
     const WINDOW: usize = 65535;
 
@@ -204,27 +202,36 @@ mod encode {
         }
     }
 
-    /// The longest matches ending the search at `pos`: `(length, offset)` for the offsets that
-    /// match longest, best first.
-    fn matches(data: &[u8], pos: usize) -> Vec<(usize, usize)> {
-        let mut found: Vec<(usize, usize)> = Vec::new();
-        let start = pos.saturating_sub(WINDOW);
-        for from in (start..pos).rev() {
-            if data[from] != data[pos] {
-                continue;
-            }
+    /// The longest match at every position of `data`, as `(length, offset)` with the nearest
+    /// offset among equally long ones; `(0, 0)` where nothing of [`MIN_MATCH`] matches.
+    ///
+    /// One backward pass per offset: the match at `pos` for offset `d` is one longer than at
+    /// `pos + 1` when `data[pos] == data[pos - d]`, so the whole table costs one compare per
+    /// (position, offset). Measuring each match byte by byte from every position instead is
+    /// cubic on runs and repeated rows, where most offsets match long, and a far-panel cook
+    /// spent minutes there.
+    ///
+    /// Only the longest match matters to the parse: its cost depends on the length alone, and
+    /// a shorter candidate at the same position reaches only ends the longest already reached
+    /// at the same cost.
+    fn longest_matches(data: &[u8]) -> Vec<(usize, usize)> {
+        let n = data.len();
+        let mut longest = vec![(0usize, 0usize); n];
+        for offset in 1..n.min(WINDOW + 1) {
             let mut length = 0;
-            while pos + length < data.len() && data[from + length] == data[pos + length] {
-                length += 1;
-            }
-            if length >= MIN_MATCH {
-                found.push((length, pos - from));
+            for pos in (offset..n).rev() {
+                length = if data[pos] == data[pos - offset] {
+                    length + 1
+                } else {
+                    0
+                };
+                // Offsets come nearest first, so only a strictly longer match replaces one.
+                if length >= MIN_MATCH && length > longest[pos].0 {
+                    longest[pos] = (length, offset);
+                }
             }
         }
-        // Longest first; among equals the nearest offset (it was found first).
-        found.sort_by_key(|found| core::cmp::Reverse(found.0));
-        found.truncate(CANDIDATES);
-        found
+        longest
     }
 
     /// Encode a tile as the smallest block this parser finds, or the tile itself when no
@@ -243,18 +250,18 @@ mod encode {
         let mut best = vec![inf; n + 1];
         let mut via: Vec<(usize, usize, usize)> = vec![(0, 0, 0); n + 1];
         best[0] = 0;
+        let longest = longest_matches(tile);
         for p in 0..n {
             if best[p] == inf {
                 continue;
             }
-            for (length, offset) in matches(tile, p) {
-                // Every shorter length is as good a candidate at its own end.
-                for l in MIN_MATCH..=length {
-                    let cost = best[p] + 3 + extra(l - 4);
-                    if cost < best[p + l] {
-                        best[p + l] = cost;
-                        via[p + l] = (p, l, offset);
-                    }
+            let (length, offset) = longest[p];
+            // Every shorter length is as good a candidate at its own end.
+            for l in MIN_MATCH..=length {
+                let cost = best[p] + 3 + extra(l - 4);
+                if cost < best[p + l] {
+                    best[p + l] = cost;
+                    via[p + l] = (p, l, offset);
                 }
             }
             // Literals carry on from here: a boundary at p + 1 costs one more byte; modelled as
@@ -456,6 +463,142 @@ mod tests {
             let mut out = [0u8; TILE_BYTES];
             decode_tile(&block, &mut out).unwrap_or_else(|e| panic!("round {round}: {e:?}"));
             assert_eq!(&out[..], &tile[..], "round {round}");
+        }
+    }
+
+    /// The parse as it was first written: every candidate offset measured byte by byte from
+    /// every position, the 16 longest kept. [`encode_tile`] must write the same bytes.
+    fn encode_tile_by_scan(tile: &[u8]) -> Vec<u8> {
+        let n = tile.len();
+        let extra = |n: usize| if n >= 15 { 1 + (n - 15) / 255 } else { 0 };
+        let matches = |pos: usize| {
+            let mut found: Vec<(usize, usize)> = Vec::new();
+            for from in (0..pos).rev() {
+                let mut length = 0;
+                while pos + length < n && tile[from + length] == tile[pos + length] {
+                    length += 1;
+                }
+                if length >= 4 {
+                    found.push((length, pos - from));
+                }
+            }
+            found.sort_by_key(|found| core::cmp::Reverse(found.0));
+            found.truncate(16);
+            found
+        };
+        let inf = usize::MAX / 2;
+        let mut best = std::vec![inf; n + 1];
+        let mut via = std::vec![(0, 0, 0); n + 1];
+        best[0] = 0;
+        for p in 0..n {
+            for (length, offset) in matches(p) {
+                for l in 4..=length {
+                    let cost = best[p] + 3 + extra(l - 4);
+                    if cost < best[p + l] {
+                        best[p + l] = cost;
+                        via[p + l] = (p, l, offset);
+                    }
+                }
+            }
+            if best[p] + 1 < best[p + 1] {
+                best[p + 1] = best[p] + 1;
+                via[p + 1] = (p, 0, 0);
+            }
+        }
+        let mut seqs = Vec::new();
+        let mut p = n;
+        while p > 0 {
+            let (from, l, offset) = via[p];
+            if l != 0 {
+                seqs.push((p, l, offset));
+            }
+            p = from;
+        }
+        seqs.reverse();
+        let push_len = |out: &mut Vec<u8>, mut rest: usize| {
+            while rest >= 255 {
+                out.push(255);
+                rest -= 255;
+            }
+            out.push(rest as u8);
+        };
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        for (end, l, offset) in seqs {
+            let start = end - l;
+            let literals = start - cursor;
+            out.push((literals.min(15) as u8) << 4 | (l - 4).min(15) as u8);
+            if literals >= 15 {
+                push_len(&mut out, literals - 15);
+            }
+            out.extend_from_slice(&tile[cursor..start]);
+            out.extend_from_slice(&[offset as u8, (offset >> 8) as u8]);
+            if l - 4 >= 15 {
+                push_len(&mut out, l - 4 - 15);
+            }
+            cursor = end;
+        }
+        let literals = n - cursor;
+        out.push((literals.min(15) as u8) << 4);
+        if literals >= 15 {
+            push_len(&mut out, literals - 15);
+        }
+        out.extend_from_slice(&tile[cursor..]);
+        if out.len() >= TILE_BYTES {
+            tile.to_vec()
+        } else {
+            out
+        }
+    }
+
+    #[test]
+    fn the_encoder_writes_what_the_byte_by_byte_parse_wrote() {
+        // The reference is cubic on runs: a run of a few hundred bytes covers the case without
+        // making this test slow.
+        let mut run = noise(11);
+        run[100..700].fill(0x33);
+        let mut tiles: Vec<Vec<u8>> = std::vec![run, noise(11)];
+        // Repeated rows of 32 bytes (a 64-texel 4-bit row), some rows changed.
+        let row = noise(5);
+        let mut rows = std::vec![0u8; TILE_BYTES];
+        for (k, byte) in rows.iter_mut().enumerate() {
+            *byte = if (k / 32) % 9 == 4 {
+                (k * 7) as u8
+            } else {
+                row[k % 32]
+            };
+        }
+        tiles.push(rows);
+        // Short periods, runs and noise in stretches, as the round-trip test mixes them.
+        let mut x = 777u32;
+        let mut next = move || {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            x >> 16
+        };
+        for _ in 0..4 {
+            let mut tile = std::vec![0u8; TILE_BYTES];
+            let mut at = 0;
+            while at < TILE_BYTES {
+                let len = (next() as usize % 300 + 1).min(TILE_BYTES - at);
+                match next() % 4 {
+                    0 => tile[at..at + len].fill((next() & 15) as u8 * 0x11),
+                    1 => tile[at..at + len]
+                        .iter_mut()
+                        .for_each(|b| *b = next() as u8),
+                    2 if at >= 64 => {
+                        let back = [1usize, 2, 3, 5, 32, 64][next() as usize % 6];
+                        for k in 0..len {
+                            tile[at + k] = tile[at + k - back];
+                        }
+                    }
+                    _ => {}
+                }
+                at += len;
+            }
+            tiles.push(tile);
+        }
+        for (k, tile) in tiles.iter().enumerate() {
+            assert_eq!(encode_tile(tile), encode_tile_by_scan(tile), "tile {k}");
         }
     }
 }

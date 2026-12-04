@@ -795,30 +795,50 @@ mod tests {
 
     /// Every reference project: the chunk decodes to exactly what the cook
     /// built, table by table (the default project has no sky or
-    /// props to speak of, these do).
+    /// props to speak of, these do). The projects cook side by side, one
+    /// thread each; a failure names its project.
     #[test]
     fn every_reference_projects_records_survive_the_chunk() {
-        let mut seen = 0;
-        for entry in std::fs::read_dir(crate::projects_dir()).expect("projects dir") {
-            let root = entry.expect("entry").path();
-            let Ok(project) = ProjectDocument::load_from_path(root.join("project.ron")) else {
-                continue;
-            };
-            let (package, report) = super::super::build_package(&project, &root);
-            let Some(package) = package else {
-                continue;
-            };
-            assert!(report.is_ok(), "{root:?}: {:?}", report.error_messages());
-            let built = OwnedLevelRecords::build(&package);
-            let decoded = super::super::tests::decode_level_records(&package);
-            assert_eq!(
-                format!("{:#?}", built.records()),
-                format!("{decoded:#?}"),
-                "{root:?}"
-            );
-            seen += 1;
-        }
+        let roots: Vec<_> = std::fs::read_dir(crate::projects_dir())
+            .expect("projects dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        let seen = std::thread::scope(|scope| {
+            let cooks: Vec<_> = roots
+                .iter()
+                .map(|root| scope.spawn(move || records_survive_the_chunk(root)))
+                .collect();
+            cooks
+                .into_iter()
+                .map(|cook| {
+                    cook.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .filter(|&compared| compared)
+                .count()
+        });
         assert!(seen >= 8, "only {seen} reference projects cooked");
+    }
+
+    /// Cook the project at `root` and check its chunk decodes to the records the cook built.
+    /// False when there is no project there or the cook refuses it.
+    fn records_survive_the_chunk(root: &std::path::Path) -> bool {
+        let Ok(project) = ProjectDocument::load_from_path(root.join("project.ron")) else {
+            return false;
+        };
+        let (package, report) = super::super::build_package(&project, root);
+        let Some(package) = package else {
+            return false;
+        };
+        assert!(report.is_ok(), "{root:?}: {:?}", report.error_messages());
+        let built = OwnedLevelRecords::build(&package);
+        let decoded = super::super::tests::decode_level_records(&package);
+        assert_eq!(
+            format!("{:#?}", built.records()),
+            format!("{decoded:#?}"),
+            "{root:?}"
+        );
+        true
     }
 
     #[test]
