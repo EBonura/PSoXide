@@ -50,6 +50,7 @@ dependencies = [
  "psx-hw",
  "psx-io",
  "psx-rt",
+ "psx-scene-abi",
 ]
 
 [[package]]

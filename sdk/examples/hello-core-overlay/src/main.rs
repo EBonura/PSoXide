@@ -18,6 +18,12 @@
 //! (`place=before-world tail=1`) the header comes from RAM; on the others it is read after the
 //! core's stop. The CD command log of each disc shows what that costs.
 //!
+//! The `prefetch` build (feature `prefetch`) then reads in the background as a game reads its next
+//! room (`psx_cdstream::prefetch` with `core-cd`: the core's stream client): a prefetch polled with
+//! busy stretches between polls must match a blocking core read of the same sectors word for word;
+//! the core's blocking read must refuse while it runs (0x31); a prefetch cancelled mid-read and
+//! one cancelled during its seek must each leave the drive to a blocking read that works.
+//!
 //! The `host` build (feature `host`, linked with ram-host.ld) puts the overlay over a static,
 //! `WORLD`, in `.bss.overlay_host`: psoxide-overlay.ld makes it the host buffer, so the overlay
 //! runs at its start without an OVERLAY_VMA and the link keeps every other overlap an error. The
@@ -253,6 +259,154 @@ fn check_boot() {
 #[cfg(not(feature = "boot"))]
 fn check_boot() {}
 
+#[cfg(feature = "prefetch")]
+mod background {
+    use super::{fail, link};
+    use core::hint::black_box;
+    use psx_cdstream::prefetch::{self, Status};
+    use psx_rt::tty;
+
+    /// The sectors read: the program's own EXE and what follows it (anything not all one byte).
+    const LBA: u32 = psx_core::abi::table::BOOT_EXE_LBA;
+    const SECTORS: u32 = 16;
+    const WORDS: usize = SECTORS as usize * 512;
+
+    static mut REFERENCE: [u32; WORDS] = [0; WORDS];
+    static mut BUFFER: [u32; WORDS] = [0; WORDS];
+
+    /// A refusal as a number for the TTY: 1 busy, 2 arguments, 3 client, 4 drive.
+    fn refusal(e: prefetch::Refused) -> u32 {
+        use prefetch::Refused::{Arguments, Busy, Client, Drive};
+        [Busy, Arguments, Client, Drive]
+            .iter()
+            .position(|&r| r == e)
+            .map_or(0, |p| p as u32 + 1)
+    }
+
+    fn spin(n: u32) {
+        let mut i = 0;
+        while i < n {
+            black_box(i);
+            i += 1;
+        }
+    }
+
+    fn fill(buffer: &mut [u32; WORDS], word: u32) {
+        for w in buffer.iter_mut() {
+            // SAFETY: a word of the buffer; no read is running.
+            unsafe { core::ptr::write_volatile(w, word) };
+        }
+    }
+
+    /// The first `sectors` sectors of the buffer equal the reference.
+    fn same(buffer: &[u32; WORDS], reference: &[u32; WORDS], sectors: u32) -> bool {
+        let n = sectors as usize * 512;
+        // SAFETY: words of two live statics; the reads have ended.
+        (0..n).all(|i| unsafe {
+            core::ptr::read_volatile(&buffer[i]) == core::ptr::read_volatile(&reference[i])
+        })
+    }
+
+    /// A blocking read into the buffer, compared with the reference.
+    fn blocking(buffer: &mut [u32; WORDS], reference: &[u32; WORDS], what: &str) {
+        fill(buffer, 0x5555_5555);
+        // SAFETY: SECTORS sectors of words.
+        let r = unsafe { link::read(LBA, SECTORS, buffer.as_mut_ptr(), None) };
+        if r != 0 || !same(buffer, reference, SECTORS) {
+            fail(what, r);
+        }
+    }
+
+    pub(super) fn run() {
+        // SAFETY: the one reference to each buffer, taken once.
+        let (reference, buffer) = unsafe {
+            (
+                &mut *core::ptr::addr_of_mut!(REFERENCE),
+                &mut *core::ptr::addr_of_mut!(BUFFER),
+            )
+        };
+        fill(reference, 0xAAAA_AAAA);
+        // SAFETY: SECTORS sectors of words.
+        let r = unsafe { link::read(LBA, SECTORS, reference.as_mut_ptr(), None) };
+        if r != 0 {
+            fail("prefetch reference read", r);
+        }
+        // Polled with busy stretches of growing length between polls.
+        fill(buffer, 0x5555_5555);
+        let before = psx_rt::interrupts::vblank_count();
+        // SAFETY: the buffer is not touched until poll() says the read ended.
+        if let Err(e) = unsafe { prefetch::begin(LBA, SECTORS, buffer.as_mut_ptr()) } {
+            fail("prefetch begin", refusal(e));
+        }
+        let begin_vblanks = psx_rt::interrupts::vblank_count().wrapping_sub(before);
+        // The core's blocking read is refused while the prefetch holds the drive.
+        let mut sector = [0u32; 512];
+        // SAFETY: one sector of words.
+        let refused = unsafe { link::read(LBA, 1, sector.as_mut_ptr(), None) };
+        if refused != psx_core::abi::code::CLIENT {
+            fail("blocking read during a prefetch", refused);
+        }
+        let mut polls = 0u32;
+        let status = loop {
+            match prefetch::poll() {
+                Status::Pending { .. } => {}
+                other => break other,
+            }
+            polls += 1;
+            spin((polls % 7) * 20_000);
+            if polls > 2_000_000 {
+                fail("prefetch never ended", polls);
+            }
+        };
+        if status != Status::Done || !same(buffer, reference, SECTORS) {
+            fail("prefetch data", prefetch::transfers());
+        }
+        tty::print("hello-core-overlay: prefetch matches the blocking read, polls ");
+        tty::print_hex_u32(polls);
+        tty::print(" begin vblanks ");
+        tty::print_hex_u32(begin_vblanks);
+        tty::println("");
+        blocking(buffer, reference, "blocking read after a prefetch");
+
+        // Cancelled after 4 sectors, then cancelled during the seek: each time a blocking read
+        // after it works.
+        for after in [4u32, 0] {
+            fill(buffer, 0x5555_5555);
+            // SAFETY: as above; cancel() ends the read.
+            if let Err(e) = unsafe { prefetch::begin(LBA, SECTORS, buffer.as_mut_ptr()) } {
+                fail("prefetch begin (cancel)", refusal(e));
+            }
+            let mut landed = 0;
+            while after > 0 {
+                match prefetch::poll() {
+                    Status::Pending { received } if received < after => {}
+                    Status::Pending { received } => {
+                        landed = received;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if !prefetch::cancel() {
+                fail("prefetch cancel", after);
+            }
+            if prefetch::poll() != Status::Failed(0) || !same(buffer, reference, landed) {
+                fail("prefetch after cancel", landed);
+            }
+            blocking(buffer, reference, "blocking read after a cancel");
+            tty::print("hello-core-overlay: prefetch cancelled after ");
+            tty::print_hex_u32(landed);
+            tty::println(" sectors, blocking read after it ok");
+        }
+        tty::println("hello-core-overlay: prefetch ok");
+    }
+}
+
+#[cfg(not(feature = "prefetch"))]
+mod background {
+    pub(super) fn run() {}
+}
+
 #[no_mangle]
 fn main() {
     tty::println("hello-core-overlay: main");
@@ -289,6 +443,7 @@ fn main() {
         fail("second sum", second);
     }
     header_after_overlay(table);
+    background::run();
     tty::println("hello-core-overlay: PASS");
     loop {}
 }

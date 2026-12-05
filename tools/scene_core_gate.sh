@@ -15,8 +15,8 @@
 #   another core (refused 0x23) and a window of another core (fatal 0x01); the launcher (the walk
 #   with its program B at row 8) is the outer disc every nested case below starts from;
 # - hello-core-overlay: volatile, swap (STALE), before-world, tail, .bss host, host with boot-only
-#   memory, and an empty .boot, alone and (volatile, tail) nested, and nested without the entry bit
-#   (refused 0x25);
+#   memory, an empty .boot, and a background prefetch on the core (psx_cdstream::prefetch), alone
+#   and (volatile, tail) nested, and nested without the entry bit (refused 0x25);
 # - hello-modular: a member of two programs whose scenes need images (carried, service, volatile,
 #   tailed, hosted), alone and nested; its soak (P and Q switch to each other, with pad presses
 #   while the core waits and the VBlank counter on), alone and nested; its entry-state line, which
@@ -202,7 +202,7 @@ M=$OUT/mod
 job walk "$S/walk.cue" 1500000000 'tty:hello-scene: B PASS'
 job walk-mism-row "$S/walk-mism-row.cue" 1500000000 'tty:hello-scene: O switch refused 00000023'
 job walk-mism-win "$S/walk-mism-win.cue" 700000000 'fatal:01'
-for d in volatile before tail host/host hostboot/hostboot hostboot-empty/hostboot-empty; do
+for d in volatile before tail host/host hostboot/hostboot hostboot-empty/hostboot-empty prefetch/prefetch; do
     job "ovl-${d##*/}" "$O/$d.cue" 900000000 'tty:hello-core-overlay: PASS'
 done
 job ovl-swap "$O/swap.cue" 900000000 'tty:hello-core-overlay: STALE'
@@ -237,6 +237,7 @@ if [ "$TIER" = full ] && [ -n "${PCSX_REDUX:-}" ]; then
     for c in "walk|$S/walk.cue|hello-scene: B PASS" "n-member|$D/n-member.cue|hello-modular: PASS" \
         "n-soak40|$D/n-soak40.cue|hello-modular: SOAK PASS" "n-film|$D/n-film.cue|hello-boot: PASS" \
         "ovl-tail|$O/tail.cue|hello-core-overlay: PASS" "ovl-host|$O/host/host.cue|hello-core-overlay: PASS" \
+        "ovl-prefetch|$O/prefetch/prefetch.cue|hello-core-overlay: PASS" \
         "n-volatile-nobit|$D/n-volatile-nobit.cue|hello-core-overlay: FAIL load 00000025"; do
         IFS='|' read -r name disc want <<EOF
 $c

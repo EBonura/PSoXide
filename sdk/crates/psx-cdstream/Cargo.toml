@@ -11,6 +11,7 @@ description  = "Interrupt-driven CD-ROM sector streaming: a queue of read reques
 psx-hw = { workspace = true }
 psx-io = { workspace = true }
 psx-rt = { workspace = true }
+psx-scene-abi = { path = "../psx-scene-abi", optional = true }
 
 [features]
 default = []
@@ -18,6 +19,10 @@ default = []
 # | flag or command<<8 | received&0xff), index in `PSX_CD_TRACE_N`. For
 # cancel and ordering questions on a development disc; costs a store per event.
 trace = []
+# `prefetch` takes the drive from the resident scene core as its stream client (its client and
+# command slots) instead of from the caller. The program's link script defines the slot symbols
+# (psx-core's `link` feature with psoxide-core.ld).
+core-cd = ["dep:psx-scene-abi"]
 
 [lints]
 workspace = true

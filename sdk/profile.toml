@@ -17,6 +17,9 @@ psx-settings = ["card"]
 # The program side of the scene core (sdk/crates/psx-core): every program on the core enables it.
 psx-core = ["link"]
 psx-io   = ["core-cd"]
+# psx_cdstream::prefetch on the core: the drive taken as the core's stream client (psx-io core-cd's
+# pattern: the same reader, the drive handed over by the core instead of by the program).
+psx-cdstream = ["core-cd"]
 
 # Development taps. A build with one of these on is a diagnostic build: it runs, it cannot
 # become a disc without --diag (the receipt psoxide-pgo apply writes says so).

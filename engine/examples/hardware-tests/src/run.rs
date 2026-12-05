@@ -965,6 +965,8 @@ const STEPS: &[Step] = &[
     focused(Area::Drive, "CD FIFO AND OUTER CHUNKS", 3, step_cd_v225),
     // v2.25 (lane cs-cd): the drain transport's cost and start-up, implicit seek against seek-first.
     focused(Area::Drive, "CD DRAIN AND SEEK", 4, step_cd_drain),
+    // v2.25: the background chunk read (psx_cdstream::prefetch) with busy frames between polls.
+    focused(Area::Drive, "CD PREFETCH", 5, step_cd_prefetch),
     // Last of the safe steps: it changes the display mode, and a failure here
     // cannot stop anything before it (only the risky step after it).
     step(Area::Drive, "480I DRAW RULE", step_field_rule),
@@ -1120,6 +1122,12 @@ fn step_card_save(run: &mut Run) {
 fn step_cd_drain(run: &mut Run) {
     let font = run.font.take().expect("font uploaded by reset_area");
     cd_drain::run(&font, &mut run.timing.records, &mut run.next);
+    run.font = Some(font);
+}
+
+fn step_cd_prefetch(run: &mut Run) {
+    let font = run.font.take().expect("font uploaded by reset_area");
+    cd_prefetch::run(&font, &mut run.timing.records, &mut run.next);
     run.font = Some(font);
 }
 
