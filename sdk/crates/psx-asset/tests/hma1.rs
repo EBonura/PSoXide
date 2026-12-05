@@ -29,6 +29,13 @@ struct Layout {
 /// on rate 0 and the bind translation; bone 1 is its child with a single
 /// 8-bit rotation key and a per-clip translation.
 fn build_blob() -> (Vec<u8>, Layout) {
+    build_blob_keys(false)
+}
+
+/// [`build_blob`] with bone 0's rotation keys in the packed form (mode bit 7):
+/// the same values, fields of 3, 3, 0 and 0 bits, keys 6 bits apart.
+/// `rot_key_bytes` then points at the low byte of its width word.
+fn build_blob_keys(packed: bool) -> (Vec<u8>, Layout) {
     let mut out = Vec::new();
     put_u16(&mut out, N_BONES as u16);
     put_u16(&mut out, 1); // clips
@@ -58,7 +65,7 @@ fn build_blob() -> (Vec<u8>, Layout) {
     }
     // modes: rotation rate in bits 0..2 (7 = one key), translation code in
     // bits 3..5 (7 = bind, 6 = one per-clip value), bit 6 = 12-bit keys
-    out.extend_from_slice(&[7 << 3, 7 | (6 << 3)]);
+    out.extend_from_slice(&[(7 << 3) | if packed { 0x80 } else { 0 }, 7 | (6 << 3)]);
     while out.len() % 2 != 0 {
         out.push(0);
     }
@@ -66,9 +73,18 @@ fn build_blob() -> (Vec<u8>, Layout) {
     // bone 0: i8 base, key bytes, pad, then SEGMENTS + 1 two-byte keys
     out.extend_from_slice(&[0, 0, 0, 127]);
     let rot_key_bytes = out.len();
-    out.extend_from_slice(&[2, 0]);
-    for k in 0..=SEGMENTS {
-        out.extend_from_slice(&[k as u8 * 0x11, 0x00]);
+    if packed {
+        out.extend_from_slice(&[0x33, 0]);
+        let mut bits = 0u64;
+        for k in 0..=SEGMENTS as u64 {
+            bits |= (k | k << 3) << (6 * k);
+        }
+        out.extend_from_slice(&bits.to_le_bytes()[..4]);
+    } else {
+        out.extend_from_slice(&[2, 0]);
+        for k in 0..=SEGMENTS {
+            out.extend_from_slice(&[k as u8 * 0x11, 0x00]);
+        }
     }
     let keyed_end = out.len();
     // bone 1: one 8-bit key (identity), then a per-clip translation
@@ -201,4 +217,46 @@ fn every_key_byte_count_is_either_rejected_or_decodes_without_overflow() {
     }
     // The two-byte blob itself is among the accepted counts.
     assert!(accepted >= 1);
+}
+
+#[test]
+fn packed_keys_decode_like_range_reduced_keys() {
+    let plain = new(build_blob().0).expect("well-formed blob");
+    let packed = new(build_blob_keys(true).0).expect("well-formed packed blob");
+    let (mut a, mut b) = ([Affine::ZERO; N_BONES], [Affine::ZERO; N_BONES]);
+    for pos in 0..=(SEGMENTS as u32 + 2) * 256 {
+        plain.decode(0, pos, &mut a);
+        packed.decode(0, pos, &mut b);
+        for k in 0..N_BONES {
+            assert_eq!(a[k].r, b[k].r, "pos {pos} bone {k}");
+            assert_eq!(a[k].t, b[k].t, "pos {pos} bone {k}");
+        }
+    }
+}
+
+#[test]
+fn packed_keys_are_rejected_when_too_wide_or_cut_short() {
+    let (blob, at) = build_blob_keys(true);
+    assert!(new(blob[..at.last_read].to_vec()).is_some());
+    for cut in [at.last_read - 1, at.rot_key_bytes + 4, at.rot_key_bytes + 1] {
+        assert!(new(blob[..cut].to_vec()).is_none(), "cut at {cut}");
+    }
+    // An 8-bit key field wider than 8 bits, and fields past one word.
+    for widths in [0x0009u16, 0x8888, 0x0f0f] {
+        let mut wide = blob.clone();
+        wide[at.rot_key_bytes..at.rot_key_bytes + 2].copy_from_slice(&widths.to_le_bytes());
+        assert!(new(wide).is_none(), "widths {widths:#x}");
+    }
+    for i in 0..blob.len() {
+        for v in [0u8, 1, 0x7f, 0x80, 0xfe, 0xff] {
+            let mut damaged = blob.clone();
+            damaged[i] = v;
+            if let Some(model) = new(damaged) {
+                let mut out = [Affine::ZERO; N_BONES];
+                for pos in [0, 255, 4 * 256, 5 * 256] {
+                    model.decode(0, pos, &mut out);
+                }
+            }
+        }
+    }
 }

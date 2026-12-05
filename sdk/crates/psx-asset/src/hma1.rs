@@ -9,7 +9,12 @@
 //! * 8-bit keys are range-reduced (i8 base + 4/6/8-bit offsets per
 //!   component), 12-bit keys are packed; the cooker picks per bone;
 //! * translation: the bind value, one per-clip value, or range-reduced Q2
-//!   keys (quarter cooked units, so hierarchy rounding stays small).
+//!   keys (quarter cooked units, so hierarchy rounding stays small);
+//! * packed keys: a keyed rotation (mode bit 7) or translation (bit 15 of
+//!   its width word) may store each component as `base + field` with its own
+//!   field width, keys `stride` bits apart, each read as one unaligned word
+//!   (see `psx_anim_cook::hma_dec` for the byte layout). The values are the
+//!   same integers the range-reduced keys would give.
 //!
 //! [`Model::decode`] evaluates every bone parents-first into model-space
 //! affines. Composition runs on the GTE (MVMVA sf=0, rounded on the CPU) so
@@ -99,6 +104,63 @@ unsafe fn read12(d: *const u8, o: usize) -> [i32; 4] {
             s(packed >> 12),
             s((packed >> 24) | (w2 << 8)),
             s(w2 >> 4),
+        ]
+    }
+}
+
+/// Bits between packed keys for a field width sum of at most 32.
+#[inline(always)]
+const fn packed_stride(sum: u32) -> u32 {
+    if sum <= 25 {
+        sum
+    } else {
+        32
+    }
+}
+
+/// Bytes of `keys` packed keys `stride` bits apart.
+#[inline(always)]
+const fn packed_key_bytes(keys: usize, stride: u32) -> usize {
+    (keys * stride as usize).div_ceil(8)
+}
+
+/// Field widths and masks of a packed track, read once per bone.
+#[derive(Clone, Copy)]
+struct Packed {
+    stride: u32,
+    shift: [u32; 4],
+    mask: [u32; 4],
+}
+
+impl Packed {
+    #[inline(always)]
+    fn new(w: [u32; 4]) -> Packed {
+        let s1 = w[0];
+        let s2 = s1 + w[1];
+        let s3 = s2 + w[2];
+        Packed {
+            stride: packed_stride(s3 + w[3]),
+            shift: [0, s1, s2, s3],
+            mask: [
+                (1 << w[0]) - 1,
+                (1 << w[1]) - 1,
+                (1 << w[2]) - 1,
+                (1 << w[3]) - 1,
+            ],
+        }
+    }
+
+    /// The fields of key `k`, keys from `ks`.
+    #[inline(always)]
+    unsafe fn key(&self, d: *const u8, ks: usize, k: usize) -> [u32; 4] {
+        let bit = k as u32 * self.stride;
+        // SAFETY: `tracks_fit` checked one word at every key's byte.
+        let word = unsafe { u32_unaligned(d, ks + (bit >> 3) as usize) } >> (bit & 7);
+        [
+            word & self.mask[0],
+            word.wrapping_shr(self.shift[1]) & self.mask[1],
+            word.wrapping_shr(self.shift[2]) & self.mask[2],
+            word.wrapping_shr(self.shift[3]) & self.mask[3],
         ]
     }
 }
@@ -300,6 +362,13 @@ fn track_end(keys: usize, segments: usize, key_bytes: usize, read: usize) -> usi
         .saturating_add(read)
 }
 
+/// One past the last byte a packed track can read: one word at the byte of
+/// key `max(segments, 1)` (see `seg`).
+fn packed_end(keys: usize, segments: usize, stride: u32) -> usize {
+    keys.saturating_add((segments.max(1).saturating_mul(stride as usize)) >> 3)
+        .saturating_add(4)
+}
+
 /// Walk every clip exactly as `decode_with` does and check each read against
 /// `d`, for every playback position at once.
 fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> bool {
@@ -321,6 +390,29 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
             let end = if rc == 7 {
                 p = p.saturating_add(if hi { 6 } else { 4 });
                 p
+            } else if mode & 0x80 != 0 {
+                // Packed: base (4 or 6 bytes), u16 widths, keys.
+                let header = if hi { 8 } else { 6 };
+                if p.saturating_add(header) > len {
+                    return false;
+                }
+                let widths = u16_at(p + header - 2) as u32;
+                let w = [
+                    widths & 15,
+                    (widths >> 4) & 15,
+                    (widths >> 8) & 15,
+                    widths >> 12,
+                ];
+                // Fields stay inside one word, and values inside the range
+                // the unpacked keys of the same size can reach.
+                let limit = if hi { 12 } else { 8 };
+                if w.iter().any(|&x| x > limit) || w.iter().sum::<u32>() > 32 {
+                    return false;
+                }
+                let ks = p + header;
+                let stride = packed_stride(w.iter().sum());
+                p = ks.saturating_add(packed_key_bytes(segments(rc) + 1, stride));
+                packed_end(ks, segments(rc), stride)
             } else if !hi {
                 if p.saturating_add(6) > len {
                     return false;
@@ -348,6 +440,16 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
             } else if pc == 6 {
                 p = p.saturating_add(6);
                 p
+            } else if p.saturating_add(8) <= len && u16_at(p + 6) & 0x8000 != 0 {
+                let widths = u16_at(p + 6) as u32;
+                let w = [widths & 31, (widths >> 5) & 31, (widths >> 10) & 31];
+                if w.iter().any(|&x| x > 16) || w.iter().sum::<u32>() > 32 {
+                    return false;
+                }
+                let ks = p + 8;
+                let stride = packed_stride(w.iter().sum());
+                p = ks.saturating_add(packed_key_bytes(segments(pc) + 1, stride));
+                packed_end(ks, segments(pc), stride)
             } else {
                 if p.saturating_add(7) > len {
                     return false;
@@ -477,6 +579,19 @@ impl Model {
             let modes = off + CLIP_HEADER;
             let mut p = (modes + nb + 1) & !1;
             let mut loaded = usize::MAX;
+            // Each rate's segment position, computed the first time a track
+            // of that rate needs it (a key count of 0 marks "not yet").
+            let mut rates = [(0usize, 0i32, 0usize); RATE_COUNT];
+            let mut rate = |r: usize| {
+                let cached = *rates.get_unchecked(r);
+                if cached.2 != 0 {
+                    cached
+                } else {
+                    let fresh = seg(d, off, r, pos_q8);
+                    *rates.get_unchecked_mut(r) = fresh;
+                    fresh
+                }
+            };
             for b in 0..nb {
                 let mode = u8_at(d, modes + b);
                 let rc = (mode & 7) as usize;
@@ -492,8 +607,45 @@ impl Model {
                         p += 4;
                         q
                     }
+                } else if mode & 0x80 != 0 {
+                    let (i, f, nk) = rate(rc);
+                    let (base, widths, ks, shift) = if hi {
+                        let b = read12(d, p);
+                        (
+                            [b[0] >> 1, b[1] >> 1, b[2] >> 1, b[3] >> 1],
+                            u16_at(d, p + 6),
+                            p + 8,
+                            1,
+                        )
+                    } else {
+                        let b = [
+                            i8_at(d, p),
+                            i8_at(d, p + 1),
+                            i8_at(d, p + 2),
+                            i8_at(d, p + 3),
+                        ];
+                        (b, u16_at(d, p + 4), p + 6, 5)
+                    };
+                    let packed = Packed::new([
+                        widths & 15,
+                        (widths >> 4) & 15,
+                        (widths >> 8) & 15,
+                        widths >> 12,
+                    ]);
+                    let ex = |k: [u32; 4]| -> [i32; 4] {
+                        [
+                            (base[0] + k[0] as i32) << shift,
+                            (base[1] + k[1] as i32) << shift,
+                            (base[2] + k[2] as i32) << shift,
+                            (base[3] + k[3] as i32) << shift,
+                        ]
+                    };
+                    let a = ex(packed.key(d, ks, i));
+                    let c = ex(packed.key(d, ks, i + 1));
+                    p = ks + packed_key_bytes(nk, packed.stride);
+                    lerp4(a, c, f)
                 } else if !hi {
-                    let (i, f, nk) = seg(d, off, rc, pos_q8);
+                    let (i, f, nk) = rate(rc);
                     let kb = u8_at(d, p + 4) as usize;
                     // `tracks_fit` rejects `kb > 4`, so a model that got this far
                     // has `w <= 8` and the field shifts below cannot overflow.
@@ -520,7 +672,7 @@ impl Model {
                     p = ks + nk * kb;
                     lerp4(ex(wa), ex(wb), f)
                 } else {
-                    let (i, f, nk) = seg(d, off, rc, pos_q8);
+                    let (i, f, nk) = rate(rc);
                     let q = lerp4(read12(d, p + i * 6), read12(d, p + i * 6 + 6), f);
                     p += nk * 6;
                     q
@@ -534,10 +686,23 @@ impl Model {
                     v
                 } else {
                     let base = [i16_at(d, p), i16_at(d, p + 2), i16_at(d, p + 4)];
-                    let kb = u8_at(d, p + 6) as usize;
+                    let widths = u16_at(d, p + 6);
+                    let kb = (widths & 0xff) as usize;
                     let ks = p + 8;
-                    let (i, f, nk) = seg(d, off, pc, pos_q8);
-                    let v = if kb == 6 {
+                    let (i, f, nk) = rate(pc);
+                    if widths & 0x8000 != 0 {
+                        let packed =
+                            Packed::new([widths & 31, (widths >> 5) & 31, (widths >> 10) & 31, 0]);
+                        let a = packed.key(d, ks, i);
+                        let c = packed.key(d, ks, i + 1);
+                        p = ks + packed_key_bytes(nk, packed.stride);
+                        [
+                            base[0] + a[0] as i32 + (((c[0] as i32 - a[0] as i32) * f) >> 8),
+                            base[1] + a[1] as i32 + (((c[1] as i32 - a[1] as i32) * f) >> 8),
+                            base[2] + a[2] as i32 + (((c[2] as i32 - a[2] as i32) * f) >> 8),
+                        ]
+                    } else if kb == 6 {
+                        p = ks + nk * 6;
                         let a = [
                             i16_at(d, ks + i * 6) & 0xffff,
                             i16_at(d, ks + i * 6 + 2) & 0xffff,
@@ -564,6 +729,7 @@ impl Model {
                         let mask = (1u32 << w) - 1;
                         let wa = u32_unaligned(d, ks + i * kb);
                         let wb = u32_unaligned(d, ks + (i + 1) * kb);
+                        p = ks + nk * kb;
                         let ex = |word: u32| {
                             [
                                 (word & mask) as i32,
@@ -577,9 +743,7 @@ impl Model {
                             base[1] + a[1] + (((c[1] - a[1]) * f) >> 8),
                             base[2] + a[2] + (((c[2] - a[2]) * f) >> 8),
                         ]
-                    };
-                    p = ks + nk * kb;
-                    v
+                    }
                 };
                 let q = if b == jaw.bone {
                     if jaw.post {
