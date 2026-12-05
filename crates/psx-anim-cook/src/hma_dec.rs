@@ -13,7 +13,18 @@
 //!           u16 seg[7], u16 factor_q15[7], u8 mode[n_bones], pad,
 //!           then per bone: rotation keys, then translation keys (i16x3)
 //!   mode:   bits0-2 rotation rate (0..6 keyed, 7 = one key),
-//!           bits3-5 translation (0..5 keyed at that rate, 6 = one key, 7 = bind_t)
+//!           bits3-5 translation (0..5 keyed at that rate, 6 = one key, 7 = bind_t),
+//!           bit 6 12-bit keys (qfmt 3), bit 7 packed keyed rotation (qfmt 3)
+//!
+//! Packed keys (qfmt 3): each component is `base + field`, with its own field
+//! width, and key k's fields sit at bit `k * stride` of the key bytes, read as
+//! one little-endian word (`stride` = the width sum, or 32 when that is 26..=32).
+//! A packed rotation is `i8 base[4]` (8-bit keys) or the 12-bit form of
+//! `base[4]` in 6 bytes (12-bit keys), then `u16` widths (4 bits each), then
+//! the keys; its values are `(base + field) << 5` or `<< 1`. A packed
+//! translation is `i16 base[3]`, then `u16` widths (5 bits each) with bit 15
+//! set, then the keys. Bit 15 clear there means the range-reduced form
+//! (`u8 key_bytes`, pad).
 //!
 //! Rate r has seg[r] segments over the clip and seg[r]+1 keys. The caller
 //! passes the clip position in source frames * 256; per clip the decoder turns
@@ -87,6 +98,49 @@ pub fn read_quat(d: &[u8], o: usize, qfmt: u8) -> [i32; 4] {
             rd_i16(d, o + 6) as i32,
         ],
     }
+}
+
+/// Mode bit of a packed keyed rotation.
+pub const MODE_PACKED: u8 = 0x80;
+/// Bit of a keyed translation's width word that marks the packed form.
+pub const POS_PACKED: u16 = 0x8000;
+
+/// Bits between packed keys for a field width sum of `sum` (at most 32): the
+/// sum itself while one unaligned word read at any bit offset holds a key,
+/// whole words above that.
+#[inline(always)]
+#[must_use]
+pub const fn packed_stride(sum: u32) -> u32 {
+    if sum <= 25 {
+        sum
+    } else {
+        32
+    }
+}
+
+/// Bytes of `keys` packed keys at `stride` bits.
+#[inline(always)]
+#[must_use]
+pub const fn packed_key_bytes(keys: usize, stride: u32) -> usize {
+    (keys * stride as usize).div_ceil(8)
+}
+
+/// The fields of packed key `k` (widths `w`, unused trailing widths 0).
+#[inline(always)]
+#[must_use]
+pub fn packed_fields(d: &[u8], ks: usize, k: usize, stride: u32, w: &[u32; 4]) -> [i32; 4] {
+    let bit = k * stride as usize;
+    let o = ks + bit / 8;
+    let word = u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) >> (bit % 8);
+    let mut out = [0i32; 4];
+    let mut shift = 0;
+    for c in 0..4 {
+        if w[c] != 0 {
+            out[c] = ((word >> shift) & ((1u32 << w[c]) - 1)) as i32;
+            shift += w[c];
+        }
+    }
+    out
 }
 
 /// Catmull-Rom weights (Q12) for a Q8 fraction (0..=256).
@@ -306,6 +360,49 @@ impl<'a> ModelView<'a> {
                 let q = read_quat(d, p, kfmt);
                 p += kqb;
                 q
+            } else if mixed && mode & MODE_PACKED != 0 {
+                let (base, wd, ks, sh) = if kfmt == 1 {
+                    let b = read_quat(d, p, 1);
+                    (
+                        [b[0] >> 1, b[1] >> 1, b[2] >> 1, b[3] >> 1],
+                        rd_u16(d, p + 6),
+                        p + 8,
+                        1,
+                    )
+                } else {
+                    let b = [0, 1, 2, 3].map(|k| d[p + k] as i8 as i32);
+                    (b, rd_u16(d, p + 4), p + 6, 5)
+                };
+                let wd = wd as u32;
+                let w = [wd & 15, (wd >> 4) & 15, (wd >> 8) & 15, wd >> 12];
+                let stride = packed_stride(w[0] + w[1] + w[2] + w[3]);
+                let key = |k: usize| -> [i32; 4] {
+                    let f = packed_fields(d, ks, k, stride, &w);
+                    [0, 1, 2, 3].map(|c| (base[c] + f[c]) << sh)
+                };
+                let (i, f) = segpos[rc as usize];
+                let q = if cubic {
+                    let last = clip.seg[rc as usize] as usize;
+                    cr4(
+                        [
+                            key(i.saturating_sub(1)),
+                            key(i),
+                            key(i + 1),
+                            key((i + 2).min(last)),
+                        ],
+                        &weights[rc as usize],
+                    )
+                } else {
+                    let (a, bq) = (key(i), key(i + 1));
+                    [
+                        a[0] + (((bq[0] - a[0]) * f) >> 8),
+                        a[1] + (((bq[1] - a[1]) * f) >> 8),
+                        a[2] + (((bq[2] - a[2]) * f) >> 8),
+                        a[3] + (((bq[3] - a[3]) * f) >> 8),
+                    ]
+                };
+                p = ks + packed_key_bytes(key_count(&clip.seg, rc), stride);
+                q
             } else if mixed && kfmt == 0 {
                 // range-reduced 8-bit keys: 4 x i8 base, key bytes, pad, keys
                 let kb = d[p + 4] as usize;
@@ -393,6 +490,14 @@ impl<'a> ModelView<'a> {
                 let nk = key_count(&clip.seg, pc);
                 let (ks, kb, key): (usize, usize, &dyn Fn(usize) -> [i32; 4]);
                 let base = rd3(p);
+                let wd = rd_u16(d, p + 6) as u32;
+                let pw = [wd & 31, (wd >> 5) & 31, (wd >> 10) & 31, 0];
+                let pstride = packed_stride(pw[0] + pw[1] + pw[2]);
+                let packed = mixed && wd & POS_PACKED as u32 != 0;
+                let pk = |k: usize| -> [i32; 4] {
+                    let f = packed_fields(d, p + 8, k, pstride, &pw);
+                    [base[0] + f[0], base[1] + f[1], base[2] + f[2], 0]
+                };
                 let rkb = d[p + 6] as usize;
                 let rr = |k: usize| -> [i32; 4] {
                     let o = p + 8 + k * rkb;
@@ -418,7 +523,11 @@ impl<'a> ModelView<'a> {
                     let v = rd3(p + k * 6);
                     [v[0], v[1], v[2], 0]
                 };
-                if mixed {
+                if packed {
+                    ks = p + 8;
+                    kb = 0;
+                    key = &pk;
+                } else if mixed {
                     ks = p + 8;
                     kb = rkb;
                     key = &rr;
@@ -447,7 +556,11 @@ impl<'a> ModelView<'a> {
                         a[2] + (((c[2] - a[2]) * f) >> 8),
                     ]
                 };
-                p = ks + nk * kb;
+                p = if packed {
+                    ks + packed_key_bytes(nk, pstride)
+                } else {
+                    ks + nk * kb
+                };
                 v
             };
             let q = match jaw {

@@ -22,6 +22,10 @@ pub struct Opts {
     pub budget: f64,
     /// absolute bound: every point within tol of exact (floor permitting)
     pub absolute: bool,
+    /// qfmt 3, not cubic: store keyed tracks in the packed form wherever it
+    /// is smaller. The keys, and so every decoded transform, are the same;
+    /// rates and widths are still chosen on the range-reduced sizes.
+    pub packed: bool,
 }
 
 /// Frames-per-segment for each rate code.
@@ -188,6 +192,10 @@ pub struct Encoded {
     pub rate_hist: [usize; 8],
     /// [header+modes, const rot, keyed rot, pos, range-reduced estimate of keyed rot]
     pub parts: [usize; 5],
+    /// Bytes the same tracks take in the range-reduced form without packed
+    /// keys or shared identical records (what budgets compare, so a smaller
+    /// layout never changes which keys are chosen).
+    pub legacy_len: usize,
 }
 
 fn affine_f(a: &Affine) -> Mat34 {
@@ -337,7 +345,12 @@ pub fn write_track(o: &mut Vec<u8>, t: &Track, qfmt: u8) {
         }
         return;
     }
-    // qfmt 3: 12-bit raw when hi, else 8-bit; keyed 8-bit tracks range-reduced
+    write_rot(o, t);
+    write_pos(o, t);
+}
+
+/// qfmt 3 rotation: 12-bit raw when hi, else 8-bit; keyed 8-bit tracks range-reduced.
+fn write_rot(o: &mut Vec<u8>, t: &Track) {
     if t.hi || t.rc == RATE_CONST {
         for q in &t.rot {
             write_quat(o, *q, if t.hi { 1 } else { 0 });
@@ -358,6 +371,10 @@ pub fn write_track(o: &mut Vec<u8>, t: &Track, qfmt: u8) {
             o.extend_from_slice(&word.to_le_bytes()[..kb]);
         }
     }
+}
+
+/// qfmt 3 translation: one value per clip, or range-reduced keys.
+fn write_pos(o: &mut Vec<u8>, t: &Track) {
     if t.pc == POS_CLIP_CONST {
         let p = t.pos[0];
         for k in 0..3 {
@@ -384,6 +401,111 @@ pub fn write_track(o: &mut Vec<u8>, t: &Track, qfmt: u8) {
             o.extend_from_slice(&word.to_le_bytes()[..kb]);
         }
     }
+}
+
+/// Bits needed for every value in `0..=range`.
+fn width(range: i32) -> u32 {
+    32 - (range as u32).leading_zeros()
+}
+
+/// Packed keys: `values[k][c] - base[c]` in `w[c]` bits, key k at bit k * stride.
+fn write_packed_keys(o: &mut Vec<u8>, values: &[[i32; 4]], base: &[i32; 4], w: &[u32; 4]) {
+    let stride = hma_dec::packed_stride(w.iter().sum());
+    let start = o.len();
+    o.resize(start + hma_dec::packed_key_bytes(values.len(), stride), 0);
+    for (k, v) in values.iter().enumerate() {
+        let mut fields = 0u64;
+        let mut shift = 0;
+        for c in 0..4 {
+            fields |= ((v[c] - base[c]) as u64) << shift;
+            shift += w[c];
+        }
+        let bit = k * stride as usize;
+        let fields = fields << (bit % 8);
+        for byte in 0..5 {
+            let value = (fields >> (8 * byte)) as u8;
+            if value != 0 {
+                o[start + bit / 8 + byte] |= value;
+            }
+        }
+    }
+}
+
+/// Packed form of a keyed qfmt 3 rotation, when its fields fit the decoder's
+/// one-word read (widths of at most 8 bits for 8-bit keys, 12 for 12-bit).
+fn packed_rot(t: &Track) -> Option<Vec<u8>> {
+    let shift = if t.hi { 1 } else { 5 };
+    let values: Vec<[i32; 4]> = t.rot.iter().map(|q| q.map(|v| v >> shift)).collect();
+    let mut base = [0i32; 4];
+    let mut w = [0u32; 4];
+    for c in 0..4 {
+        base[c] = values.iter().map(|v| v[c]).min()?;
+        w[c] = width(values.iter().map(|v| v[c]).max()? - base[c]);
+    }
+    let limit = if t.hi { 12 } else { 8 };
+    if w.iter().any(|&x| x > limit) || w.iter().sum::<u32>() > 32 {
+        return None;
+    }
+    let mut o = Vec::new();
+    if t.hi {
+        write_quat(&mut o, base.map(|v| v << 1), 1);
+    } else {
+        o.extend(base.iter().map(|&v| v as i8 as u8));
+    }
+    let widths = w[0] | w[1] << 4 | w[2] << 8 | w[3] << 12;
+    o.extend_from_slice(&(widths as u16).to_le_bytes());
+    write_packed_keys(&mut o, &values, &base, &w);
+    Some(o)
+}
+
+/// Packed form of a keyed translation, when it fits one word read.
+fn packed_pos(t: &Track) -> Option<Vec<u8>> {
+    let values: Vec<[i32; 4]> = t.pos.iter().map(|p| [p[0], p[1], p[2], 0]).collect();
+    let mut base = [0i32; 4];
+    let mut w = [0u32; 4];
+    for c in 0..3 {
+        base[c] = values.iter().map(|v| v[c]).min()?;
+        if !(-32768..=32767).contains(&base[c]) {
+            return None;
+        }
+        w[c] = width(values.iter().map(|v| v[c]).max()? - base[c]);
+    }
+    if w.iter().any(|&x| x > 16) || w.iter().sum::<u32>() > 32 {
+        return None;
+    }
+    let mut o = Vec::new();
+    for c in 0..3 {
+        o.extend_from_slice(&(base[c] as i16).to_le_bytes());
+    }
+    let widths = w[0] | w[1] << 5 | w[2] << 10 | hma_dec::POS_PACKED as u32;
+    o.extend_from_slice(&(widths as u16).to_le_bytes());
+    write_packed_keys(&mut o, &values, &base, &w);
+    Some(o)
+}
+
+/// One bone's serialized tracks for a qfmt 3 clip with packed keys: the
+/// smaller of the packed and range-reduced form for each keyed track, and
+/// whether the rotation is packed (mode bit 7).
+fn write_track_packed(o: &mut Vec<u8>, t: &Track) -> bool {
+    let mut rot = Vec::new();
+    write_rot(&mut rot, t);
+    let mut rot_packed = false;
+    if t.rc != RATE_CONST {
+        if let Some(p) = packed_rot(t).filter(|p| p.len() < rot.len()) {
+            rot = p;
+            rot_packed = true;
+        }
+    }
+    o.extend_from_slice(&rot);
+    let mut pos = Vec::new();
+    write_pos(&mut pos, t);
+    if (t.pc as usize) < N_RATES {
+        if let Some(p) = packed_pos(t).filter(|p| p.len() < pos.len()) {
+            pos = p;
+        }
+    }
+    o.extend_from_slice(&pos);
+    rot_packed
 }
 
 const CLIP_HEADER_BYTES: usize = hma_dec::CLIP_HEADER;
@@ -449,12 +571,16 @@ pub fn encode(sk: &Skeleton, clips: &[&dyn ClipSource], bones: &[usize], o: Opts
     let mut rate_hist = [0usize; 8];
     let mut parts = [0usize; 5];
     let mut seen: Vec<(usize, usize)> = Vec::new();
+    // (offset, length) of every record written, for sharing identical ones
+    let mut records: Vec<(usize, usize)> = Vec::new();
+    let mut legacy_len = table + clips.len() * 4;
 
     for (ci, clip) in clips.iter().enumerate() {
         if let Some(&(_, off)) = seen.iter().find(|(s, _)| *s == clip.key()) {
             blob[table + ci * 4..table + ci * 4 + 4].copy_from_slice(&(off as u32).to_le_bytes());
             continue;
         }
+        let unpadded = blob.len();
         while blob.len() % 2 != 0 {
             blob.push(0);
         }
@@ -895,12 +1021,29 @@ pub fn encode(sk: &Skeleton, clips: &[&dyn ClipSource], bones: &[usize], o: Opts
         for r in 0..N_RATES {
             blob.extend_from_slice(&factor[r].to_le_bytes());
         }
+        let packed = o.packed && o.qfmt == 3 && !o.cubic;
+        let mut track_data = Vec::new();
+        let mut legacy_tracks = 0usize;
         for t in &tracks {
-            blob.push(t.rc | (t.pc << 3) | if t.hi { 0x40 } else { 0 });
+            let rot_packed = if packed {
+                write_track_packed(&mut track_data, t)
+            } else {
+                write_track(&mut track_data, t, o.qfmt);
+                false
+            };
+            legacy_tracks += track_bytes(t, o.qfmt);
+            blob.push(
+                t.rc | (t.pc << 3)
+                    | if t.hi { 0x40 } else { 0 }
+                    | if rot_packed { hma_dec::MODE_PACKED } else { 0 },
+            );
         }
         while blob.len() % 2 != 0 {
             blob.push(0);
         }
+        legacy_len += legacy_len % 2;
+        legacy_len += CLIP_HEADER_BYTES + nb;
+        legacy_len += legacy_len % 2 + legacy_tracks;
         parts[0] += CLIP_HEADER_BYTES + nb + 4;
         let qbytes = hma_dec::quat_bytes(o.qfmt);
         for t in &tracks {
@@ -925,11 +1068,24 @@ pub fn encode(sk: &Skeleton, clips: &[&dyn ClipSource], bones: &[usize], o: Opts
             }
             parts[3] += t.pos.len() * 6;
         }
-        let kstart = blob.len();
-        for t in tracks.iter() {
-            write_track(&mut blob, t, o.qfmt);
+        key_bytes += track_data.len();
+        blob.extend_from_slice(&track_data);
+        // A record identical to an earlier one (another key with the same
+        // frames) decodes the same at every position: point at that one.
+        let record = off..blob.len();
+        if let Some(&(shared, _)) = records
+            .iter()
+            .find(|(start, len)| blob[*start..*start + *len] == blob[record.clone()])
+        {
+            blob.truncate(unpadded);
+            blob[table + ci * 4..table + ci * 4 + 4]
+                .copy_from_slice(&(shared as u32).to_le_bytes());
+            if let Some(last) = seen.last_mut() {
+                last.1 = shared;
+            }
+        } else {
+            records.push((off, record.len()));
         }
-        key_bytes += blob.len() - kstart;
     }
     Encoded {
         bytes: blob,
@@ -937,5 +1093,6 @@ pub fn encode(sk: &Skeleton, clips: &[&dyn ClipSource], bones: &[usize], o: Opts
         key_bytes,
         rate_hist,
         parts,
+        legacy_len,
     }
 }

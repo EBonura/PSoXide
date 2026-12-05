@@ -302,3 +302,115 @@ fn hmd8_rejects_a_jaw_outside_the_tracks() {
         "a bad section must fail the whole model"
     );
 }
+
+/// The arm with a bobbing, drifting root: keyed translation as well.
+struct Bob(usize);
+impl ClipSource for Bob {
+    fn key(&self) -> usize {
+        self.0
+    }
+    fn n_int(&self) -> usize {
+        24
+    }
+    fn looping(&self) -> bool {
+        false
+    }
+    fn local_at(&self, pos: f64) -> Vec<Mat34> {
+        let ph = pos / 24.0 * std::f64::consts::TAU;
+        vec![
+            (
+                rot_z(0.3 * ph.cos()),
+                [3.0 * pos, 160.0 + 9.0 * ph.sin(), -2.0 * pos],
+            ),
+            (rot_x(0.4 + 1.1 * ph.sin()), [0.0, -60.0, 0.0]),
+            (rot_z(0.2 * (3.0 * ph).sin()), [0.0, -55.0, 0.0]),
+        ]
+    }
+}
+
+/// Every bone of every clip at every position (and past the end), runtime
+/// decoder on both blobs.
+fn assert_same_decode(a: &[u8], b: &[u8], clips: usize, intervals: u32) {
+    let leak = |bytes: &[u8]| -> psx_asset::hma1::Model {
+        let mut blob = bytes.to_vec();
+        blob.extend_from_slice(&[0; 4]);
+        psx_asset::hma1::Model::new(Box::leak(blob.into_boxed_slice())).expect("blob validates")
+    };
+    let (ma, mb) = (leak(a), leak(b));
+    let (ra, rb) = (hma_dec::ModelView::new(a), hma_dec::ModelView::new(b));
+    for clip in 0..clips {
+        for pos_q8 in 0..=(intervals + 1) * 256 {
+            let mut x = [psx_asset::hma1::Affine::ZERO; 3];
+            let mut y = [psx_asset::hma1::Affine::ZERO; 3];
+            ma.decode(clip, pos_q8, &mut x);
+            mb.decode(clip, pos_q8, &mut y);
+            let mut z = [hma_dec::Affine::default(); 3];
+            rb.decode(&rb.clip(clip), pos_q8, true, &mut z);
+            let mut w = [hma_dec::Affine::default(); 3];
+            ra.decode(&ra.clip(clip), pos_q8, true, &mut w);
+            for k in 0..3 {
+                assert_eq!(x[k].r, y[k].r, "clip {clip} pos {pos_q8} bone {k}");
+                assert_eq!(x[k].t, y[k].t, "clip {clip} pos {pos_q8} bone {k}");
+                assert_eq!(
+                    y[k].r, z[k].r,
+                    "reference, clip {clip} pos {pos_q8} bone {k}"
+                );
+                assert_eq!(
+                    y[k].t, z[k].t,
+                    "reference, clip {clip} pos {pos_q8} bone {k}"
+                );
+                assert_eq!(
+                    w[k].r, z[k].r,
+                    "reference, clip {clip} pos {pos_q8} bone {k}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_keys_decode_exactly_like_range_reduced_keys() {
+    let sk = skeleton();
+    let bones = needed_bones(&sk.parents, &[true, true, true]);
+    for tol in [0.25, 1.4] {
+        let (walk, swing) = (Bob(7), Swing);
+        let clips: [&dyn ClipSource; 2] = [&walk, &swing];
+        let mut unpacked_opts = production_opts(tol);
+        unpacked_opts.packed = false;
+        let unpacked = encode(&sk, &clips, &bones, unpacked_opts);
+        let packed = encode(&sk, &clips, &bones, production_opts(tol));
+        assert_eq!(packed.legacy_len, unpacked.bytes.len());
+        assert_eq!(unpacked.legacy_len, unpacked.bytes.len());
+        assert!(packed.bytes.len() < unpacked.bytes.len(), "tol {tol}");
+        let view = hma_dec::ModelView::new(&packed.bytes);
+        let modes = |c: usize| {
+            let off = view.clip(c).off + hma_dec::CLIP_HEADER;
+            packed.bytes[off..off + 3].to_vec()
+        };
+        assert!(
+            (0..2).any(|c| modes(c).iter().any(|m| m & hma_dec::MODE_PACKED != 0)),
+            "tol {tol}: no packed rotation"
+        );
+        assert_same_decode(&unpacked.bytes, &packed.bytes, 2, 30);
+    }
+}
+
+#[test]
+fn identical_records_under_different_keys_are_shared() {
+    let sk = skeleton();
+    let bones = needed_bones(&sk.parents, &[true, true, true]);
+    let (a, b, c) = (Bob(5), Swing, Bob(6));
+    let clips: [&dyn ClipSource; 3] = [&a, &b, &c];
+    let e = encode(&sk, &clips, &bones, production_opts(1.4));
+    let view = hma_dec::ModelView::new(&e.bytes);
+    assert_eq!(view.clip(0).off, view.clip(2).off);
+    assert_ne!(view.clip(0).off, view.clip(1).off);
+    let alone: [&dyn ClipSource; 2] = [&a, &b];
+    let two = encode(&sk, &alone, &bones, production_opts(1.4));
+    assert_eq!(
+        e.bytes.len(),
+        two.bytes.len() + 4,
+        "only the clip table grows"
+    );
+    assert!(e.legacy_len > e.bytes.len());
+}

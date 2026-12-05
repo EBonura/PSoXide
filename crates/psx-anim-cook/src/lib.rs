@@ -190,6 +190,7 @@ pub fn production_opts(tol: f64) -> Opts {
         absolute: true,
         cubic: false,
         budget: 0.0,
+        packed: true,
     }
 }
 
@@ -208,7 +209,7 @@ pub fn encode_within(
     let mut last = None;
     for tol in LADDER {
         let e = encode(sk, clips, bones, production_opts(tol));
-        if e.bytes.len() <= max_bytes {
+        if e.legacy_len <= max_bytes {
             return (e, tol);
         }
         last = Some((e, tol));
