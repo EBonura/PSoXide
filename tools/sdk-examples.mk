@@ -13,7 +13,15 @@ FRONTEND ?=
 # PGO driver runs it, hazard-scan and stack-guard in-process with the link
 # map it has the link write, so every jump table is proven from the map and
 # every scratchpad stack call tree is proven to fit its region.
-PSX_DELAY_SLOT_FLAGS := "-Cllvm-args=-disable-mips-df-succbb-search=false","-Cllvm-args=-disable-mips-df-forward-search=false"
+# The load delay is filled by the post-RA list scheduler alone: LLVM's MIPS
+# branch expansion pass then puts a nop after every load whose next
+# instruction reads it, without moving anything. Register reuse (one
+# temporary for everything) leaves that scheduler little to move, so it is
+# allowed to rename registers to break anti-dependences
+# (-break-anti-dependencies=all) and to reorder memory accesses alias
+# analysis proves independent (-enable-aa-sched-mi; volatile accesses keep
+# their order). hl-psx: 23% fewer load-use nops, .text -8.9 KB.
+PSX_DELAY_SLOT_FLAGS := "-Cllvm-args=-disable-mips-df-succbb-search=false","-Cllvm-args=-disable-mips-df-forward-search=false","-Cllvm-args=-break-anti-dependencies=all","-Cllvm-args=-enable-aa-sched-mi"
 # Panics are a bare `break` at the faulting instruction (-Cpanic=immediate-abort),
 # the shared policy of tools/psoxide-size (policy.rs): core::fmt, the panic
 # locations and their file names stay out of the image, and psx-rt records
