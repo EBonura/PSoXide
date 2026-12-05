@@ -340,11 +340,11 @@ pub fn pack_sized<'a>(
                         && relocation.kind == 2
                         && executable(&cold_code, target) =>
                     {
-                        word
+                        vec![word]
                     }
                     _ => return Err("unsupported pinned import form".into()),
                 };
-                if actual != target
+                if actual.iter().any(|&address| address != target)
                     || target < target_section.address
                     || target >= target_section.address.saturating_add(target_section.size)
                     || !incoming_sites.insert(relocation.address)
@@ -941,8 +941,13 @@ fn references(
                 4
             }
             5 => {
-                let address = if self_target.is_some() {
-                    self_window_address(linked, word, relocation.kind, &target.1)?
+                let addresses = if self_target.is_some() {
+                    vec![self_window_address(
+                        linked,
+                        word,
+                        relocation.kind,
+                        &target.1,
+                    )?]
                 } else {
                     hi_lo_address(linked, image, relocation, relocations).map_err(|e| {
                         format!(
@@ -951,7 +956,10 @@ fn references(
                         )
                     })?
                 };
-                if address < target.1.start || address > target.1.end {
+                if let Some(address) = addresses
+                    .iter()
+                    .find(|&&address| address < target.1.start || address > target.1.end)
+                {
                     return Err(format!(
                         "HI16 target bounds at {:#010x}: {address:#010x}",
                         relocation.address
@@ -963,8 +971,13 @@ fn references(
                 2
             }
             6 => {
-                let address = if self_target.is_some() {
-                    self_window_address(linked, word, relocation.kind, &target.1)?
+                let addresses = if self_target.is_some() {
+                    vec![self_window_address(
+                        linked,
+                        word,
+                        relocation.kind,
+                        &target.1,
+                    )?]
                 } else {
                     hi_lo_address(linked, image, relocation, relocations).map_err(|e| {
                         format!(
@@ -973,7 +986,10 @@ fn references(
                         )
                     })?
                 };
-                if address < target.1.start || address > target.1.end {
+                if let Some(address) = addresses
+                    .iter()
+                    .find(|&&address| address < target.1.start || address > target.1.end)
+                {
                     return Err(format!(
                         "LO16 target bounds at {:#010x}: {address:#010x}",
                         relocation.address
@@ -1051,12 +1067,14 @@ fn table_low(index: usize, all: &[Relocation]) -> Option<usize> {
     })
 }
 
+// Every address the pair can form: one for a HI16 and for a LO16 a HI16
+// completes, one for each `lui` reaching a shared-`lui` LO16.
 fn hi_lo_address(
     linked: u32,
     image: &[u32],
     relocation: &Relocation,
     all: &[Relocation],
-) -> Result<u32, String> {
+) -> Result<Vec<u32>, String> {
     let at = |r: &Relocation| {
         r.address
             .checked_sub(linked)
@@ -1087,23 +1105,212 @@ fn hi_lo_address(
         }
         (at(&all[high])?, current)
     } else {
-        // A LO16 no HI16 completes reuses a `lui` the compiler shared with an
-        // earlier pair. Only the instruction stream says which one; require
-        // the straight-line proof that its register reaches this base.
-        let compatible = |r: &&Relocation| {
-            r.target_section == relocation.target_section
-                && r.target_address == relocation.target_address
-        };
-        let high = all
-            .iter()
-            .filter(compatible)
-            .filter(|r| r.kind == 5 && r.address < relocation.address)
-            .filter(|r| lui(r) && base_reaches_low(linked, image, r, relocation))
-            .max_by_key(|r| r.address)
-            .ok_or("LO16 missing matching HI16 register")?;
-        (at(high)?, current)
+        return shared_lui_addresses(linked, image, relocation, all, current);
     };
-    Ok(((high & 0xffff) << 16).wrapping_add(low as u16 as i16 as i32 as u32))
+    Ok(vec![
+        ((high & 0xffff) << 16).wrapping_add(low as u16 as i16 as i32 as u32)
+    ])
+}
+
+// A LO16 no HI16 completes reuses a `lui` the compiler shared with other
+// pairs, possibly one `lui` per path into it. Only the instruction stream says
+// which: every compatible `lui` of the base register whose value reaches this
+// LO16 along some control-flow path is a source, and the caller checks every
+// address they form. A `lui` of another register counts only through the
+// bounded straight-line indexed proof.
+fn shared_lui_addresses(
+    linked: u32,
+    image: &[u32],
+    relocation: &Relocation,
+    all: &[Relocation],
+    low: u32,
+) -> Result<Vec<u32>, String> {
+    let index = |address: u32| {
+        address
+            .checked_sub(linked)
+            .map(|offset| offset as usize / 4)
+            .filter(|&i| i < image.len())
+    };
+    let goal = index(relocation.address).ok_or("HI/LO site bounds")?;
+    let base = ((low >> 21) & 31) as usize;
+    let mut reached = BTreeSet::new();
+    let mut escaped = BTreeSet::new();
+    for high in all.iter().filter(|r| {
+        r.kind == 5
+            && r.target_section == relocation.target_section
+            && r.target_address == relocation.target_address
+    }) {
+        let Some((start, &word)) = index(high.address).and_then(|i| Some((i, image.get(i)?)))
+        else {
+            continue;
+        };
+        if word >> 26 != 15 {
+            continue;
+        }
+        let address = ((word & 0xffff) << 16).wrapping_add(low as u16 as i16 as i32 as u32);
+        let origin = ((word >> 16) & 31) as usize;
+        if base == 0 || origin != base {
+            if high.address < relocation.address
+                && base_reaches_low(linked, image, high, relocation)
+            {
+                reached.insert(address);
+            }
+            continue;
+        }
+        match lui_reaches(linked, image, start, base, goal) {
+            Reach::Yes => {
+                reached.insert(address);
+            }
+            Reach::Unknown => {
+                escaped.insert(address);
+            }
+            Reach::No => {}
+        }
+    }
+    // A `lui` whose register leaves through an indirect jump may reach this
+    // LO16 by a path no instruction names; when no direct path explains the
+    // base, each such `lui` must form an in-bounds address too.
+    let addresses = if reached.is_empty() { escaped } else { reached };
+    if addresses.is_empty() {
+        return Err("LO16 missing matching HI16 register".into());
+    }
+    Ok(addresses.into_iter().collect())
+}
+
+enum Reach {
+    Yes,
+    No,
+    Unknown,
+}
+
+// The GPR an R3000 instruction writes, 0 when none. `jal`, `jalr` and the
+// linking REGIMM branches write $31 (`jalr` its rd); COPz moves write rt.
+fn written(word: u32) -> usize {
+    let (op, rs, rt, rd) = (
+        word >> 26,
+        (word >> 21) & 31,
+        ((word >> 16) & 31) as usize,
+        ((word >> 11) & 31) as usize,
+    );
+    match op {
+        0 => match word & 63 {
+            8 | 12 | 13 | 17 | 19 | 24..=27 => 0,
+            _ => rd,
+        },
+        1 if rt & 16 != 0 => 31,
+        3 => 31,
+        8..=15 | 32..=38 => rt,
+        16..=19 if rs == 0 || rs == 2 => rt,
+        _ => 0,
+    }
+}
+
+// Whether the value a `lui` at `start` puts in `register` reaches the
+// instruction at `goal` unchanged on some path. The walk follows fall-through,
+// branch delay slots and direct branch and jump targets; it stops where the
+// register is written, at `jr $ra`, and after a call unless the register is
+// callee-saved. An indirect jump or a branch out of the image makes the
+// answer unknown rather than no.
+fn lui_reaches(linked: u32, image: &[u32], start: usize, register: usize, goal: usize) -> Reach {
+    // Successors of a control transfer at `at`, after its delay slot ran.
+    // `None` for an instruction that is not a transfer.
+    let transfer = |at: usize, unknown: &mut bool| -> Option<Vec<usize>> {
+        let word = image[at];
+        let (op, rs, rt) = (word >> 26, (word >> 21) & 31, (word >> 16) & 31);
+        let pc = linked.wrapping_add(at as u32 * 4);
+        let branch = pc
+            .wrapping_add(4)
+            .wrapping_add(((word as u16 as i16 as i32) << 2) as u32);
+        let jump = (pc.wrapping_add(4) & 0xf000_0000) | ((word & 0x03ff_ffff) << 2);
+        let callee_saved = matches!(register, 16..=23 | 28..=30);
+        let resume = if callee_saved { vec![at + 2] } else { vec![] };
+        let mut target = |address: u32| {
+            let offset = address.wrapping_sub(linked);
+            if offset & 3 != 0 || offset as usize / 4 >= image.len() {
+                *unknown = true;
+                None
+            } else {
+                Some(offset as usize / 4)
+            }
+        };
+        Some(match op {
+            0 if word & 63 == 8 => {
+                if rs != 31 {
+                    *unknown = true;
+                }
+                vec![]
+            }
+            0 if word & 63 == 9 => resume,
+            // `bal` always calls; a conditional linking branch can fall through.
+            1 if rs == 0 && rt == 17 => resume,
+            1 if rt & 16 != 0 => vec![at + 2],
+            1 => [target(branch), Some(at + 2)]
+                .into_iter()
+                .flatten()
+                .collect(),
+            2 => target(jump).into_iter().collect(),
+            3 => resume,
+            4 if rs == 0 && rt == 0 => target(branch).into_iter().collect(),
+            4..=7 => [target(branch), Some(at + 2)]
+                .into_iter()
+                .flatten()
+                .collect(),
+            16..=19 if rs == 8 => [target(branch), Some(at + 2)]
+                .into_iter()
+                .flatten()
+                .collect(),
+            _ => return None,
+        })
+    };
+    let mut unknown = false;
+    let mut visited = BTreeSet::new();
+    // A `lui` in a delay slot continues where the branch before it goes.
+    let mut work = match start
+        .checked_sub(1)
+        .and_then(|at| transfer(at, &mut unknown))
+    {
+        Some(next) => next,
+        None => vec![start + 1],
+    };
+    while let Some(at) = work.pop() {
+        if at >= image.len() {
+            unknown = true;
+            continue;
+        }
+        if !visited.insert(at) {
+            continue;
+        }
+        if at == goal {
+            return Reach::Yes;
+        }
+        let word = image[at];
+        let Some(next) = transfer(at, &mut unknown) else {
+            if written(word) != register {
+                work.push(at + 1);
+            }
+            continue;
+        };
+        // The delay slot runs before the transfer takes effect; a link
+        // register write lands before it too.
+        if written(word) == register {
+            continue;
+        }
+        if at + 1 == goal {
+            return Reach::Yes;
+        }
+        if image
+            .get(at + 1)
+            .is_some_and(|&slot| written(slot) == register)
+        {
+            continue;
+        }
+        work.extend(next);
+    }
+    if unknown {
+        Reach::Unknown
+    } else {
+        Reach::No
+    }
 }
 
 // A compiler jump-table address can add its runtime index before the LO16
@@ -1292,7 +1499,7 @@ mod tests {
         for relocation in &relocations {
             assert_eq!(
                 hi_lo_address(base, &image, relocation, &relocations).unwrap(),
-                0x801c_ce14
+                vec![0x801c_ce14]
             );
         }
     }
@@ -1322,7 +1529,7 @@ mod tests {
         for relocation in &relocations {
             assert_eq!(
                 hi_lo_address(base, &image, relocation, &relocations).unwrap(),
-                0x800a1cd0
+                vec![0x800a1cd0]
             );
         }
         assert!(references(
@@ -1340,7 +1547,7 @@ mod tests {
         let shared = [relocations[1], relocations[0]];
         assert_eq!(
             hi_lo_address(base, &image, &shared[0], &shared).unwrap(),
-            0x800a1cd0
+            vec![0x800a1cd0]
         );
         for (index, word) in [(6, 0x00230821), (2, 0x24020009), (2, 0x10000000)] {
             let mut invalid = image;
@@ -1378,13 +1585,13 @@ mod tests {
         for relocation in &relocations {
             assert_eq!(
                 hi_lo_address(base, &image, relocation, &relocations).unwrap(),
-                0x8040d6ac
+                vec![0x8040d6ac]
             );
         }
         let shared = [relocations[1], relocations[0]];
         assert_eq!(
             hi_lo_address(base, &image, &shared[0], &shared).unwrap(),
-            0x8040d6ac
+            vec![0x8040d6ac]
         );
         for (index, word) in [(8, 0x10000000), (8, 0x24020009)] {
             let mut invalid = image;
@@ -1402,6 +1609,157 @@ mod tests {
         let mut distant = shared;
         distant[0].address = base + 132;
         assert!(hi_lo_address(base, &too_long, &distant[0], &distant).is_err());
+    }
+    // Shared-`lui` LO16 fixtures: the owner is 0x80100000..0x80140000, every
+    // relocation is against its section symbol, and the last LO16 in the table
+    // is one no HI16 completes.
+    fn shared_lui_references(
+        image: &[u32],
+        relocations: &[Relocation],
+    ) -> Result<Vec<u32>, String> {
+        let base = 0x8040_8000;
+        let end = base + 4 * image.len() as u32;
+        references(
+            base,
+            image,
+            std::slice::from_ref(&(base..end)),
+            &[],
+            &[(1, base..end)],
+            &[(3, 0x8010_0000..0x8014_0000)],
+            relocations,
+        )
+    }
+    // The shape opt-level s gave a game function: the state base reaches the
+    // shared LO16 from the first `lui` only; a nearer `lui` of the same
+    // register on a path that returns is never its source.
+    fn returning_path_image(far: u32, near: u32) -> [u32; 11] {
+        [
+            0x3c02_0000 | far,  // lui $2, far           HI16
+            0x8c43_fff0,        // lw $3, -0x10($2)      its LO16
+            0x1460_0005,        // bne $3, $0, +5 (to word 8)
+            0,                  // nop
+            0x3c02_0000 | near, // lui $2, near          HI16, nearer by address
+            0xac40_fff0,        // sw $0, -0x10($2)      its LO16
+            0x03e0_0008,        // jr $ra
+            0,                  // nop
+            0x8c44_7ff0,        // lw $4, 0x7ff0($2)     shared LO16
+            0x03e0_0008,        // jr $ra
+            0,                  // nop
+        ]
+    }
+    const SHARED_BASE: u32 = 0x8040_8000;
+    fn returning_path_relocations() -> [Relocation; 5] {
+        let b = SHARED_BASE;
+        [hi(b), lo(b + 4), hi(b + 16), lo(b + 20), lo(b + 32)]
+    }
+    #[test]
+    fn shared_lui_lo16_pairs_with_the_lui_whose_path_reaches_it() {
+        // 0x8011 + 0x7ff0 = 0x80117ff0 is in the owner; pairing by address took
+        // the nearer 0x8014 and formed 0x80147ff0, past the owner's end.
+        let image = returning_path_image(0x8011, 0x8014);
+        let relocations = returning_path_relocations();
+        assert!(shared_lui_references(&image, &relocations)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            hi_lo_address(SHARED_BASE, &image, &relocations[4], &relocations).unwrap(),
+            vec![0x8011_7ff0]
+        );
+        // The real source out of bounds still refuses.
+        let image = returning_path_image(0x8014, 0x8011);
+        assert_eq!(
+            shared_lui_references(&image, &relocations).unwrap_err(),
+            "LO16 target bounds at 0x80408020: 0x80147ff0"
+        );
+    }
+    // One `lui` per path, both paths joining at the shared LO16.
+    fn two_path_image(first: u32, second: u32) -> [u32; 12] {
+        [
+            0x1080_0005,          // beq $4, $0, +5 (to word 6)
+            0,                    // nop
+            0x3c02_0000 | first,  // lui $2, first         HI16
+            0x8c43_fff0,          // lw $3, -0x10($2)      its LO16
+            0x1000_0004,          // b +4 (to word 9)
+            0,                    // nop
+            0x3c02_0000 | second, // lui $2, second        HI16
+            0x8c43_ffe0,          // lw $3, -0x20($2)      its LO16
+            0,                    // nop, falls into the join
+            0xac45_7ff0,          // sw $5, 0x7ff0($2)     shared LO16
+            0x03e0_0008,          // jr $ra
+            0,                    // nop
+        ]
+    }
+    fn two_path_relocations() -> [Relocation; 5] {
+        let b = SHARED_BASE;
+        [hi(b + 8), lo(b + 12), hi(b + 24), lo(b + 28), lo(b + 36)]
+    }
+    #[test]
+    fn shared_lui_lo16_reached_from_two_paths_checks_every_address() {
+        let relocations = two_path_relocations();
+        let image = two_path_image(0x8011, 0x8013);
+        assert_eq!(
+            hi_lo_address(SHARED_BASE, &image, &relocations[4], &relocations).unwrap(),
+            vec![0x8011_7ff0, 0x8013_7ff0]
+        );
+        assert!(shared_lui_references(&image, &relocations)
+            .unwrap()
+            .is_empty());
+        // Either path forming an address outside the owner refuses, whichever
+        // `lui` is nearer: pairing by address passed the first of these.
+        for (first, second) in [(0x8014, 0x8011), (0x8011, 0x8014)] {
+            assert_eq!(
+                shared_lui_references(&two_path_image(first, second), &relocations).unwrap_err(),
+                "LO16 target bounds at 0x80408024: 0x80147ff0"
+            );
+        }
+        // A write to the register on one path ends that path's claim.
+        let mut image = two_path_image(0x8011, 0x8014);
+        image[8] = 0x0080_1025; // or $2, $4, $0
+        assert_eq!(
+            hi_lo_address(SHARED_BASE, &image, &relocations[4], &relocations).unwrap(),
+            vec![0x8011_7ff0]
+        );
+        // A call ends a caller-saved register's path too.
+        let mut called = two_path_image(0x8011, 0x8014);
+        called[7] = 0x0c00_0000; // jal 0, its delay slot a nop
+        assert_eq!(
+            hi_lo_address(SHARED_BASE, &called, &relocations[4], &relocations).unwrap(),
+            vec![0x8011_7ff0]
+        );
+        image[2] = 0x2402_0001; // addiu $2, $0, 1: no `lui` reaches at all
+        assert_eq!(
+            hi_lo_address(SHARED_BASE, &image, &relocations[4], &relocations).unwrap_err(),
+            "LO16 missing matching HI16 register"
+        );
+    }
+    #[test]
+    fn shared_lui_lo16_behind_an_indirect_jump_checks_every_escaping_lui() {
+        // No direct path reaches the LO16; both `lui`s leave through `jr $3`,
+        // so each may be its source and each must form an in-bounds address.
+        let b = SHARED_BASE;
+        let image = |first: u32, second: u32| {
+            [
+                0x3c02_0000 | first,  // lui $2, first
+                0x8c43_fff0,          // lw $3, -0x10($2)
+                0x0060_0008,          // jr $3
+                0,                    // nop
+                0x3c02_0000 | second, // lui $2, second
+                0x8c43_ffe0,          // lw $3, -0x20($2)
+                0x0060_0008,          // jr $3
+                0,                    // nop
+                0xac45_7ff0,          // sw $5, 0x7ff0($2)  shared LO16
+                0x03e0_0008,          // jr $ra
+                0,                    // nop
+            ]
+        };
+        let relocations = [hi(b), lo(b + 4), hi(b + 16), lo(b + 20), lo(b + 32)];
+        assert!(shared_lui_references(&image(0x8011, 0x8013), &relocations)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            shared_lui_references(&image(0x8014, 0x8013), &relocations).unwrap_err(),
+            "LO16 target bounds at 0x80408020: 0x80147ff0"
+        );
     }
     #[test]
     fn self_window_relocations_survive_scheduling_and_loaded_low_sign_change() {
