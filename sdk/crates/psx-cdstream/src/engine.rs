@@ -501,6 +501,7 @@ pub type CountedEngine<H> = Engine<H, 0, 0, false, false, true>;
 /// the divisions left to the CPU's divider: this runs once per transfer, and the compiler's
 /// multiply-and-shift expansion of five constant divisions is four times the code.
 #[inline(never)]
+#[optimize(size)]
 fn location(lba: u32) -> [u8; 3] {
     // The divisor values are hidden from the optimiser, so two hardware divides stand in for the
     // multiply-and-shift expansions of the constant divisions, and each is known not to be zero,
@@ -1251,21 +1252,51 @@ where
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn pause_complete(&mut self) {
         if self.recovering && self.active.is_some_and(|a| a.cancelled == 0) {
             // The recovery Pause is done: start the seek it was clearing the
             // way for.
             self.recovering = false;
-            let location = self.location;
-            self.hw.drop_data_request();
-            self.command(CMD_SETLOC, &location, Phase::SettingTarget);
+            self.seek();
             return;
         }
+        self.stopped(Phase::Done, None);
+    }
+
+    /// The first command of every seek: the Setloc of [`location`](Self::location), with the
+    /// data request dropped first. Shared by a transfer's start and the end of a recovery Pause.
+    #[inline(never)]
+    #[optimize(size)]
+    fn seek(&mut self) {
+        self.hw.drop_data_request();
+        let location = self.location;
+        self.command(CMD_SETLOC, &location, Phase::SettingTarget);
+    }
+
+    /// The transfer's end, shared by a completed Pause (`Done`, no failure) and a failure
+    /// (`Failed`): the drive's output silenced, the active request ended (`Cancelled` after a
+    /// Pause or a cancel, resumed or `Failed` after a failure), then the next start.
+    #[inline(never)]
+    #[optimize(size)]
+    fn stopped(&mut self, phase: Phase, failure: Option<Failure>) {
         self.recovering = false;
-        self.change(Phase::Done);
+        self.change(phase);
         self.hw.silence_output();
+        if failure.is_some() {
+            self.hw.acknowledge(0);
+        }
         if let Some(active) = self.active.take() {
-            self.finish(active, Outcome::Cancelled);
+            match failure {
+                Some(failure) if active.cancelled == 0 => {
+                    if active.resumes_left > 0 && active.received < active.request.sectors {
+                        self.requeue_remainder(active);
+                    } else {
+                        self.finish(active, Outcome::Failed(failure));
+                    }
+                }
+                _ => self.finish(active, Outcome::Cancelled),
+            }
         }
         self.settle();
     }
@@ -1279,6 +1310,7 @@ where
 
     /// Send a command; its acknowledge and completion arrive as interrupts.
     #[inline(never)]
+    #[optimize(size)]
     fn command(&mut self, command: u8, params: &[u8], next: Phase) {
         self.trace(6, command);
         if !self.hw.issue(command, params) {
@@ -1289,6 +1321,7 @@ where
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn pause(&mut self) {
         self.command(CMD_PAUSE, &[], Phase::Stopping);
     }
@@ -1296,26 +1329,14 @@ where
     /// End the transfer in the failed state. The active request resumes from
     /// where it stopped if it has resumes left, else it ends `Failed`.
     #[inline(never)]
+    #[optimize(size)]
     fn fail(&mut self, failure: Failure) {
         self.trace(4, (failure.0 >> 24) as u8);
         self.trace(5, (failure.0 >> 8) as u8);
         if STATS || COUNT {
             self.error = failure.0;
         }
-        self.recovering = false;
-        self.change(Phase::Failed);
-        self.hw.silence_output();
-        self.hw.acknowledge(0);
-        if let Some(active) = self.active.take() {
-            if active.cancelled != 0 {
-                self.finish(active, Outcome::Cancelled);
-            } else if active.resumes_left > 0 && active.received < active.request.sectors {
-                self.requeue_remainder(active);
-            } else {
-                self.finish(active, Outcome::Failed(failure));
-            }
-        }
-        self.settle();
+        self.stopped(Phase::Failed, Some(failure));
     }
 
     fn requeue_remainder(&mut self, active: Active) {
@@ -1390,9 +1411,7 @@ where
             self.pause();
         } else {
             self.recovering = false;
-            self.hw.drop_data_request();
-            let location = self.location;
-            self.command(CMD_SETLOC, &location, Phase::SettingTarget);
+            self.seek();
         }
     }
 

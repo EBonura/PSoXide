@@ -671,6 +671,48 @@ fn resumes_run_out() {
 }
 
 #[test]
+fn a_drive_error_after_a_cancel_ends_the_request_cancelled_with_resumes_left() {
+    // The end of a transfer has one body for a completed Pause and a failure: a cancel wins over
+    // the resumes, the failure is still recorded, and the next start recovers.
+    let mut engine = engine();
+    engine.hw_mut().error_at.push(103);
+    let buf = Buf::new(10);
+    let ticket = submit(&mut engine, request(100, 10, &buf).with_resumes(2));
+    step_until_received(&mut engine, ticket, 3);
+    assert!(engine.cancel(ticket));
+    run(&mut engine);
+    let done = finished(&mut engine, ticket);
+    assert_eq!((done.outcome, done.received), (Outcome::Cancelled, 3));
+    buf.assert_sectors(100, 3);
+    buf.assert_untouched_from(3);
+    assert_eq!(engine.phase(), Phase::Failed);
+    assert_eq!(engine.stats().resumed, 0);
+    assert_eq!(engine.stats().requests_cancelled, 1);
+    assert_eq!(engine.stats().requests_failed, 0);
+    assert_ne!(engine.stats().error, 0);
+    assert_eq!(engine.hw().setloc_targets(), [100]);
+
+    let other = Buf::new(2);
+    let next = submit(&mut engine, request(300, 2, &other));
+    run(&mut engine);
+    assert_eq!(finished(&mut engine, next).outcome, Outcome::Done);
+    other.assert_sectors(300, 2);
+    let log = engine.hw().commands();
+    assert_eq!(
+        &log[log.len() - 6..],
+        [
+            CMD_PAUSE,
+            CMD_SETLOC,
+            CMD_SEEKL,
+            CMD_SETMODE,
+            CMD_READN,
+            CMD_PAUSE
+        ],
+        "the recovery pause, then the seek"
+    );
+}
+
+#[test]
 fn a_resume_goes_ahead_of_other_requests_of_its_priority() {
     let mut engine = engine();
     engine.hw_mut().error_at.push(105);

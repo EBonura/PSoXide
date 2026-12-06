@@ -292,6 +292,7 @@ mod console {
     }
 
     /// Start a transfer of `sectors` at `lba` into `destination`; the transport's count marked.
+    #[optimize(size)]
     fn submit(lba: u32, sectors: u32, destination: *mut u32) -> bool {
         let s = state();
         s.mark = counted::sectors_landed();
@@ -301,14 +302,23 @@ mod console {
         counted::submit(request).is_ok()
     }
 
-    /// End the prefetch: the transport detached, the drive handed back, `status` kept for
-    /// [`poll`].
-    fn finish(status: Status) -> Status {
-        let s = state();
-        // The transport is idle whenever this runs (a terminal status, or a cancel that waited
-        // for one), so it detaches; a refusal leaves the CD source closed all the same.
+    /// The transport detached and the drive handed back: the end of every prefetch, and of a
+    /// [`begin`] the transport refused. The transport is idle whenever this runs (a terminal
+    /// status, a cancel that waited for one, or no transfer started), so it detaches; a refusal
+    /// leaves the CD source closed all the same. One out-of-line body for [`finish`] and `begin`.
+    #[inline(never)]
+    #[optimize(size)]
+    fn release() {
         let _ = counted::uninstall();
         drive::give_back();
+    }
+
+    /// End the prefetch: [`release`], `status` kept for [`poll`].
+    #[inline(never)]
+    #[optimize(size)]
+    fn finish(status: Status) -> Status {
+        release();
+        let s = state();
         s.running = false;
         s.last = status;
         status
@@ -327,6 +337,7 @@ mod console {
     /// nothing may read or write them until [`poll`] reports `Done` or `Failed`, or [`cancel`]
     /// returns: the CD interrupt writes them. See the module documentation for who else may
     /// use the drive meanwhile.
+    #[optimize(size)]
     pub unsafe fn begin(lba: u32, sectors: u32, destination: *mut u32) -> Result<(), Refused> {
         let s = state();
         if s.running {
@@ -345,8 +356,7 @@ mod console {
         s.job = Job::new(lba, sectors);
         s.destination = destination;
         if !submit(lba, sectors, destination) {
-            let _ = counted::uninstall();
-            drive::give_back();
+            release();
             return Err(Refused::Drive);
         }
         s.running = true;
@@ -356,6 +366,11 @@ mod console {
     /// Where the prefetch is. A transfer that failed is started again from its first missing
     /// sector here; an ended prefetch hands the drive back here. Never waits for the drive.
     /// After the end it keeps returning that end until the next [`begin`].
+    #[optimize(size)]
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "a call that ignores the answer still restarts a failed transfer or hands the drive back"
+    )]
     pub fn poll() -> Status {
         let s = state();
         if !s.running {
@@ -386,6 +401,7 @@ mod console {
     }
 
     /// Transfers the latest prefetch started: 1, plus one per retry. For diagnostics.
+    #[must_use]
     pub fn transfers() -> u32 {
         state().job.transfers()
     }
@@ -397,6 +413,11 @@ mod console {
     /// is left to the next reader's proof: the core's blocking read proves it before it seeks).
     /// The prefetch then reports `Failed(0)` unless it had already ended. Required before any
     /// blocking read while a prefetch may run.
+    #[optimize(size)]
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "the cancel is the point; whether the Pause was proven is for callers that check"
+    )]
     pub fn cancel() -> bool {
         let s = state();
         if !s.running {

@@ -74,6 +74,7 @@ impl<const SINGLE: bool, const LEAN: bool, const COUNT: bool> Mmio<SINGLE, LEAN,
 /// count hidden from the optimiser, because the compiler otherwise unrolls the polls into 770
 /// bytes at every command site.
 #[inline(never)]
+#[optimize(size)]
 fn wait_room(cd: &mut Cd) -> bool {
     cd.wait_parameter_room(core::hint::black_box(PARAM_POLLS))
 }
@@ -415,6 +416,7 @@ fn publish<T: Transport>(engine: &T) {
 /// the dispatcher registration that goes with it, stay as they are. Out of line
 /// so each caller carries a call, not the sequence.
 #[inline(never)]
+#[optimize(size)]
 fn enter<T: Transport>() -> &'static mut T {
     let mask = irq::mask();
     irq::set_mask(mask & !CD_BIT);
@@ -428,6 +430,7 @@ fn enter<T: Transport>() -> &'static mut T {
 /// wants it (registering or unregistering the handler with it), unmask it if
 /// it is open, and publish the counters.
 #[inline(never)]
+#[optimize(size)]
 fn leave<T: Transport>(engine: &mut T) {
     engine.sync_source();
     if engine.source_open() {
@@ -946,12 +949,14 @@ macro_rules! lean_front {
         /// # Errors
         ///
         /// The token comes back when the transport is already installed.
+        #[optimize(size)]
         pub fn install(cd: Cd, config: Config) -> Result<(), Cd> {
             install_in::<$engine>(cd, config)
         }
 
         /// Give the controller back to polled code; see [`uninstall`](fn@crate::uninstall).
         #[must_use]
+        #[optimize(size)]
         pub fn uninstall() -> Option<Cd> {
             uninstall_in::<$engine>()
         }
@@ -959,6 +964,7 @@ macro_rules! lean_front {
         /// Install if not installed, taking the token itself; see
         /// [`ensure_installed`](fn@crate::ensure_installed).
         #[must_use]
+        #[optimize(size)]
         pub fn ensure_installed(config: Config) -> bool {
             super::ensure_in::<$engine>(config)
         }
@@ -966,6 +972,7 @@ macro_rules! lean_front {
         /// Cancel the read and wait for the drive to stop; see
         /// [`stop_and_wait`](fn@crate::stop_and_wait).
         #[must_use]
+        #[optimize(size)]
         pub fn stop_and_wait(max_vblanks: u32) -> bool {
             stop_in::<$engine>(max_vblanks)
         }
@@ -978,11 +985,13 @@ macro_rules! lean_front {
         ///
         /// [`SubmitError::QueueFull`] while a transfer is running or the drive is still stopping,
         /// and before [`install`]; the other variants as for any request.
+        #[optimize(size)]
         pub fn submit(request: Request) -> Result<(), SubmitError> {
             with_engine(|engine| engine.submit(request).map(drop))
         }
 
         /// Cancel the running read, if any; it stops at the next sector and the drive pauses.
+        #[optimize(size)]
         pub fn cancel() {
             with_engine(<$engine as Transport>::cancel_all);
         }
@@ -991,12 +1000,14 @@ macro_rules! lean_front {
         /// transfer that has made no progress for [`Config::timeout_vblanks`], so call it once per
         /// frame while a read is in flight.
         #[must_use]
+        #[optimize(size)]
         pub fn status() -> Status {
             with_engine(|engine| engine.status())
         }
 
         /// Whether the drive is stopped and no read holds it.
         #[must_use]
+        #[optimize(size)]
         pub fn is_idle() -> bool {
             with_engine(|engine| engine.is_idle())
         }
