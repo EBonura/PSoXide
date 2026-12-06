@@ -243,34 +243,6 @@ unsafe fn packed_rot_keys(
     (lerp4(a, c, f), ks + packed_key_bytes(nk, packed.stride))
 }
 
-/// A packed keyed rotation of 8-bit keys at `p` (base, widths, keys) at
-/// segment `i`, fraction `f`, `nk` keys: the rotation and the byte after the
-/// track.
-#[inline(always)]
-unsafe fn packed_rot8(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([i32; 4], usize) {
-    // SAFETY: `tracks_fit` checked the header and every key word.
-    unsafe {
-        let base = [
-            i8_at(d, p),
-            i8_at(d, p + 1),
-            i8_at(d, p + 2),
-            i8_at(d, p + 3),
-        ];
-        packed_rot_keys(d, base, 5, u16_at(d, p + 4), p + 6, i, f, nk)
-    }
-}
-
-/// [`packed_rot8`] for 12-bit keys.
-#[inline(always)]
-unsafe fn packed_rot12(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([i32; 4], usize) {
-    // SAFETY: `tracks_fit` checked the header and every key word.
-    unsafe {
-        let b = read12(d, p);
-        let base = [b[0] >> 1, b[1] >> 1, b[2] >> 1, b[3] >> 1];
-        packed_rot_keys(d, base, 1, u16_at(d, p + 6), p + 8, i, f, nk)
-    }
-}
-
 /// [`seg`] forced in line, with halfword loads, for [`Model::decode_packed`].
 /// `seg` stays as it was for [`Model::decode_unpacked`].
 #[inline(always)]
@@ -288,28 +260,6 @@ unsafe fn seg_inline(d: *const u8, off: usize, r: usize, pos_q8: u32) -> (usize,
             (i, (sp & 255) as i32, s + 1)
         }
     }
-}
-
-/// A range-reduced 8-bit rotation key: fields of `w` bits in `word` added to
-/// `base`, shifted to the 12-bit scale.
-#[inline(always)]
-fn rot8_key(word: u32, base: [i32; 4], w: u32, mask: u32) -> [i32; 4] {
-    [
-        (base[0] + (word & mask) as i32) << 5,
-        (base[1] + ((word >> w) & mask) as i32) << 5,
-        (base[2] + ((word >> (2 * w)) & mask) as i32) << 5,
-        (base[3] + ((word >> (3 * w)) & mask) as i32) << 5,
-    ]
-}
-
-/// A range-reduced translation key: three fields of `w` bits in `word`.
-#[inline(always)]
-fn pos_key(word: u32, w: u32, mask: u32) -> [i32; 3] {
-    [
-        (word & mask) as i32,
-        ((word >> w) & mask) as i32,
-        ((word >> (2 * w)) & mask) as i32,
-    ]
 }
 
 #[inline(always)]
@@ -553,7 +503,8 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                 p = ks.saturating_add(packed_key_bytes(segments(rc) + 1, stride));
                 packed_end(ks, segments(rc), stride)
             } else if !hi {
-                if p.saturating_add(6) > len {
+                // A flagged clip packs every keyed 8-bit rotation.
+                if packed_clip || p.saturating_add(6) > len {
                     return false;
                 }
                 let kb = d[p + 4] as usize;
@@ -597,6 +548,11 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                     return false;
                 }
                 let kb = d[p + 6] as usize;
+                // A flagged clip packs every range-reduced translation
+                // (`decode_packed` reads only the 16-bit form unpacked).
+                if packed_clip && kb != 6 {
+                    return false;
+                }
                 let ks = p + 8;
                 p = ks.saturating_add((segments(pc) + 1).saturating_mul(kb));
                 if kb == 6 {
@@ -906,30 +862,30 @@ impl Model {
                 } else {
                     let (i, f, nk) = seg_inline(d, off, rc, pos_q8);
                     if mode & 0x80 != 0 {
-                        let (q, next) = if hi {
-                            packed_rot12(d, p, i, f, nk)
+                        // One packed reader for both key sizes.
+                        let (base, shift, widths, ks) = if hi {
+                            let b = read12(d, p);
+                            (
+                                [b[0] >> 1, b[1] >> 1, b[2] >> 1, b[3] >> 1],
+                                1,
+                                u16_at(d, p + 6),
+                                p + 8,
+                            )
                         } else {
-                            packed_rot8(d, p, i, f, nk)
+                            let base = [
+                                i8_at(d, p),
+                                i8_at(d, p + 1),
+                                i8_at(d, p + 2),
+                                i8_at(d, p + 3),
+                            ];
+                            (base, 5, u16_at(d, p + 4), p + 6)
                         };
+                        let (q, next) = packed_rot_keys(d, base, shift, widths, ks, i, f, nk);
                         p = next;
                         q
-                    } else if !hi {
-                        // `tracks_fit` rejects `kb > 4`, so `w <= 8`.
-                        let kb = u8_at(d, p + 4) as usize;
-                        let w = (kb as u32) << 1;
-                        let mask = (1u32 << w) - 1;
-                        let base = [
-                            i8_at(d, p),
-                            i8_at(d, p + 1),
-                            i8_at(d, p + 2),
-                            i8_at(d, p + 3),
-                        ];
-                        let ks = p + 6;
-                        let a = rot8_key(u32_unaligned(d, ks + i * kb), base, w, mask);
-                        let c = rot8_key(u32_unaligned(d, ks + (i + 1) * kb), base, w, mask);
-                        p = ks + nk * kb;
-                        lerp4(a, c, f)
                     } else {
+                        // 12-bit keys, unpacked: a keyed 8-bit rotation in a
+                        // flagged clip is always packed (`tracks_fit`).
                         let q = lerp4(read12(d, p + i * 6), read12(d, p + i * 6 + 6), f);
                         p += nk * 6;
                         q
@@ -947,7 +903,6 @@ impl Model {
                 } else {
                     let base = [i16_at(d, p), i16_at(d, p + 2), i16_at(d, p + 4)];
                     let widths = u16_at(d, p + 6);
-                    let kb = (widths & 0xff) as usize;
                     let ks = p + 8;
                     let (i, f, nk) = seg_inline(d, off, pc, pos_q8);
                     let (a, c) = if widths & 0x8000 != 0 {
@@ -961,7 +916,9 @@ impl Model {
                             [a[0] as i32, a[1] as i32, a[2] as i32],
                             [c[0] as i32, c[1] as i32, c[2] as i32],
                         )
-                    } else if kb == 6 {
+                    } else {
+                        // 16-bit offsets: the only unpacked keyed
+                        // translation a flagged clip holds (`tracks_fit`).
                         p = ks + nk * 6;
                         (
                             [
@@ -975,19 +932,6 @@ impl Model {
                                 i16_at(d, ks + i * 6 + 10) & 0xffff,
                             ],
                         )
-                    } else {
-                        let w: u32 = if kb == 2 {
-                            5
-                        } else if kb == 3 {
-                            8
-                        } else {
-                            10
-                        };
-                        let mask = (1u32 << w) - 1;
-                        let a = pos_key(u32_unaligned(d, ks + i * kb), w, mask);
-                        let c = pos_key(u32_unaligned(d, ks + (i + 1) * kb), w, mask);
-                        p = ks + nk * kb;
-                        (a, c)
                     };
                     [
                         base[0] + a[0] + (((c[0] - a[0]) * f) >> 8),

@@ -273,20 +273,12 @@ fn only_a_flagged_clip_may_hold_packed_keys() {
 }
 
 #[test]
-fn a_flagged_clip_without_packed_keys_decodes_like_an_unflagged_one() {
-    let (plain, at) = build_blob();
-    let mut flagged = plain.clone();
-    flagged[at.flags] |= CLIP_PACKED;
-    let (plain, flagged) = (new(plain).unwrap(), new(flagged).expect("well-formed blob"));
-    let (mut a, mut b) = ([Affine::ZERO; N_BONES], [Affine::ZERO; N_BONES]);
-    for pos in 0..=(SEGMENTS as u32 + 2) * 256 {
-        plain.decode(0, pos, &mut a);
-        flagged.decode(0, pos, &mut b);
-        for k in 0..N_BONES {
-            assert_eq!(a[k].r, b[k].r, "pos {pos} bone {k}");
-            assert_eq!(a[k].t, b[k].t, "pos {pos} bone {k}");
-        }
-    }
+fn a_flagged_clip_may_not_hold_range_reduced_keys() {
+    // The cooker packs every keyed 8-bit rotation of a flagged clip, so the
+    // flagged decoder has no range-reduced path and the check refuses one.
+    let (mut plain, at) = build_blob();
+    plain[at.flags] |= CLIP_PACKED;
+    assert!(new(plain).is_none());
 }
 
 /// `blob` copied `skip` bytes into a leaked halfword buffer (an even address).

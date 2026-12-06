@@ -510,6 +510,66 @@ fn write_track_packed(o: &mut Vec<u8>, t: &Track) -> (bool, bool) {
     (rot_packed, pos_packed)
 }
 
+/// One bone's tracks in a flagged clip ([`hma_dec::CLIP_PACKED`]): every
+/// keyed 8-bit rotation and every range-reduced translation of 2 to 4 bytes a
+/// key is packed (never larger: the packed fields are at most as wide as the
+/// range-reduced ones), so the PS1 decoder of such clips has no range-reduced
+/// paths. 12-bit rotations and 16-bit translations stay unpacked where
+/// packing would not make them smaller. `None` when a track that must pack
+/// cannot; the clip then keeps the forms from before packed keys.
+fn write_track_flagged(o: &mut Vec<u8>, t: &Track) -> Option<bool> {
+    let mut rot = Vec::new();
+    write_rot(&mut rot, t);
+    let mut rot_packed = false;
+    if t.rc != RATE_CONST {
+        let packed = packed_rot(t).filter(|p| p.len() <= rot.len());
+        if t.hi {
+            if let Some(p) = packed.filter(|p| p.len() < rot.len()) {
+                rot = p;
+                rot_packed = true;
+            }
+        } else {
+            rot = packed?;
+            rot_packed = true;
+        }
+    }
+    let mut pos = Vec::new();
+    write_pos(&mut pos, t);
+    if t.pc < POS_CLIP_CONST {
+        let (kb, _) = rr_width_pos(t);
+        let packed = packed_pos(t).filter(|p| p.len() <= pos.len());
+        if kb == 6 {
+            if let Some(p) = packed.filter(|p| p.len() < pos.len()) {
+                pos = p;
+            }
+        } else {
+            pos = packed?;
+        }
+    }
+    o.extend_from_slice(&rot);
+    o.extend_from_slice(&pos);
+    Some(rot_packed)
+}
+
+/// The tracks of a qfmt 3 clip with packed keys allowed: `Some` (track bytes,
+/// mode bit 7 of each bone) when the clip is flagged, `None` when no track
+/// packs smaller or one that must pack cannot (see [`write_track_flagged`]).
+fn packed_clip_tracks(tracks: &[Track]) -> Option<(Vec<u8>, Vec<bool>)> {
+    let mut scratch = Vec::new();
+    if !tracks.iter().any(|t| {
+        let (r, p) = write_track_packed(&mut scratch, t);
+        r || p
+    }) {
+        return None;
+    }
+    let mut data = Vec::new();
+    let mut rot_packed = Vec::with_capacity(tracks.len());
+    for t in tracks {
+        rot_packed.push(write_track_flagged(&mut data, t)?);
+    }
+    Some((data, rot_packed))
+}
+
 const CLIP_HEADER_BYTES: usize = hma_dec::CLIP_HEADER;
 
 /// Encode `clips` for the skeleton's `bones` (see [`needed_bones`]).
@@ -1024,19 +1084,26 @@ pub fn encode(sk: &Skeleton, clips: &[&dyn ClipSource], bones: &[usize], o: Opts
         for r in 0..N_RATES {
             blob.extend_from_slice(&factor[r].to_le_bytes());
         }
-        let packed = o.packed && o.qfmt == 3 && !o.cubic;
-        let mut track_data = Vec::new();
-        let mut legacy_tracks = 0usize;
-        for t in &tracks {
-            let (rot_packed, pos_packed) = if packed {
-                write_track_packed(&mut track_data, t)
-            } else {
-                write_track(&mut track_data, t, o.qfmt);
-                (false, false)
-            };
-            if rot_packed || pos_packed {
+        let flagged = if o.packed && o.qfmt == 3 && !o.cubic {
+            packed_clip_tracks(&tracks)
+        } else {
+            None
+        };
+        let (track_data, rot_forms) = match flagged {
+            Some((data, forms)) => {
                 blob[flags_at] |= hma_dec::CLIP_PACKED;
+                (data, forms)
             }
+            None => {
+                let mut data = Vec::new();
+                for t in &tracks {
+                    write_track(&mut data, t, o.qfmt);
+                }
+                (data, vec![false; tracks.len()])
+            }
+        };
+        let mut legacy_tracks = 0usize;
+        for (t, &rot_packed) in tracks.iter().zip(&rot_forms) {
             legacy_tracks += track_bytes(t, o.qfmt);
             blob.push(
                 t.rc | (t.pc << 3)
