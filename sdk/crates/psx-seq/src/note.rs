@@ -119,6 +119,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn decay_or_release(&mut self, o: u16, release: bool) {
         let (p, c, l) = unpack(o);
         self.players[p].channels[c].layers[l].bit3 = false;
@@ -655,6 +656,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
 
     /// Stop a player and let go of everything it holds.
     #[optimize(size)]
+    #[inline(never)]
     pub(crate) fn disable_player(&mut self, p: usize) {
         for c in 0..CHANNELS {
             if self.players[p].channels[c].enabled
