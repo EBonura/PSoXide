@@ -656,6 +656,28 @@ pub fn decompress_hlzc_in_place(buf: &mut [u8], loaded: usize) -> Option<usize> 
     lz4_block_decode_in_place(buf, src_start, raw_len)
 }
 
+/// [`decompress_hlzc_in_place`] for a payload that already sits where the decode
+/// wants its source: `buf[at..at + loaded]`, read there instead of at the head,
+/// so only the decode runs (no move of the stored bytes). The stream ends at
+/// `at + loaded`; what follows in `buf` is left alone. A payload without the
+/// frame is moved to the head and returned as `Some(loaded)`, as the head
+/// staging would have left it.
+pub fn decompress_hlzc_staged(buf: &mut [u8], at: usize, loaded: usize) -> Option<usize> {
+    let end = at.checked_add(loaded)?;
+    if end > buf.len() {
+        return None;
+    }
+    if loaded < 8 || buf[at..at + 4] != HLZC_MAGIC {
+        buf.copy_within(at..end, 0);
+        return Some(loaded);
+    }
+    let raw_len = le32(buf, at + 4)? as usize;
+    if raw_len > end {
+        return None;
+    }
+    lz4_block_decode_in_place(&mut buf[..end], at + 8, raw_len)
+}
+
 /// Decode one raw LZ4 block that has been staged at `buf[src_start..]`,
 /// writing the output from `buf[0]`. Returns the decoded length, which must
 /// equal `raw_len`.
@@ -1298,6 +1320,33 @@ mod tests {
         let n = decompress_hlzc_in_place(&mut buf, framed.len()).expect("decode");
         assert_eq!(n, raw.len());
         assert_eq!(&buf[..n], raw.as_slice());
+    }
+
+    #[test]
+    fn staged_decode_equals_the_head_staged_decode() {
+        let mut raw = Vec::new();
+        for i in 0..7000u32 {
+            raw.push(((i / 48) ^ (i % 7)) as u8);
+        }
+        let framed = frame_hlzc(&raw);
+        let cap = raw.len() + 512;
+        let mut head = vec![0u8; cap];
+        head[..framed.len()].copy_from_slice(&framed);
+        let want = decompress_hlzc_in_place(&mut head, framed.len());
+        for tail in [0usize, 4, 100] {
+            let mut buf = vec![0u8; cap + tail];
+            let at = (cap - framed.len()) & !3;
+            buf[at..at + framed.len()].copy_from_slice(&framed);
+            let got = decompress_hlzc_staged(&mut buf, at, framed.len());
+            assert_eq!(got, want);
+            assert_eq!(&buf[..raw.len()], raw.as_slice());
+        }
+        // A raw payload comes back at the head.
+        let plain: Vec<u8> = (0..300u32).map(|i| (i * 13) as u8).collect();
+        let mut buf = vec![0u8; 400];
+        buf[96..396].copy_from_slice(&plain);
+        assert_eq!(decompress_hlzc_staged(&mut buf, 96, 300), Some(300));
+        assert_eq!(&buf[..300], plain.as_slice());
     }
 
     #[test]
