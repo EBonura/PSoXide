@@ -147,6 +147,39 @@ pub fn pack_sized<'a>(
     pinned: &[PinnedImport<'_>],
     trampoline_words: u32,
 ) -> Result<PackedImage<'a>, String> {
+    pack_placed(
+        elf,
+        id,
+        code,
+        data,
+        resident,
+        calls,
+        pinned,
+        trampoline_words,
+        Placement::Window,
+    )
+}
+
+/// [`pack_sized`] for a chosen [`Placement`]. A window package is byte for byte
+/// what [`pack_sized`] gives; an anywhere package ([`overlay::MAGIC_ANYWHERE`])
+/// carries its self `lui`s as groups and may be installed at any word address.
+///
+/// # Errors
+/// Everything [`pack_sized`] refuses, and an anywhere image with a self `lui`
+/// whose LO16s do not all target one word (it would need a coarser alignment
+/// than the format carries).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_placed<'a>(
+    elf: &Elf<'a>,
+    id: u32,
+    code: &str,
+    data: &[&str],
+    resident: &[&str],
+    calls: &[(&str, &str)],
+    pinned: &[PinnedImport<'_>],
+    trampoline_words: u32,
+    placement: Placement,
+) -> Result<PackedImage<'a>, String> {
     if !TRAMPOLINE_WORDS_RANGE.contains(&trampoline_words) {
         return Err("trampoline reservation out of range".into());
     }
@@ -193,7 +226,10 @@ pub fn pack_sized<'a>(
     let full_bytes = bytes
         .checked_add(4 * (trampoline_words + 2))
         .ok_or("trampoline overflow")?;
-    overlay::placement(text.address, full_bytes, true).map_err(|e| format!("placement: {e:?}"))?;
+    if placement == Placement::Window {
+        overlay::placement(text.address, full_bytes, true)
+            .map_err(|e| format!("placement: {e:?}"))?;
+    }
     let symbols = elf.symbols()?;
     let exports = symbols
         .iter()
@@ -252,7 +288,7 @@ pub fn pack_sized<'a>(
         .iter()
         .map(|(i, s)| Ok((*i as u16, range(s.address, s.size)?)))
         .collect::<Result<Vec<_>, String>>()?;
-    let fixups = references(
+    let (fixups, align) = references_placed(
         text.address,
         &image,
         &cold_code,
@@ -260,7 +296,15 @@ pub fn pack_sized<'a>(
         &selected_ranges,
         &resident_ranges,
         &relocations,
+        placement,
     )?;
+    // The format has no alignment field: an anywhere image installs at any word
+    // address, so each of its `lui` groups must target one word.
+    if align > 4 {
+        return Err(format!(
+            "anywhere placement: a self lui group needs {align}-byte alignment"
+        ));
+    }
     let mut incoming = Vec::new();
     let mut incoming_sites = BTreeSet::new();
     for (index, section) in elf.sections().filter(|(_, s)| s.flags & 2 != 0) {
@@ -424,8 +468,12 @@ pub fn pack_sized<'a>(
             return Err("at least one site per declared typed call required".into());
         }
     }
+    let magic = match placement {
+        Placement::Window => overlay::MAGIC,
+        Placement::Anywhere => overlay::MAGIC_ANYWHERE,
+    };
     let mut words = vec![
-        overlay::MAGIC,
+        magic,
         id,
         image.len() as u32,
         fixups.len() as u32,
@@ -816,7 +864,7 @@ pub(crate) fn finalize_payload<'a>(
     )?;
     let mut result = original.clone();
     result.words = vec![
-        overlay::MAGIC,
+        original.words[0],
         original.words[1],
         final_image.len() as u32,
         final_fixups.len() as u32,
@@ -843,8 +891,14 @@ fn hardened_fixups(
         return Err("hardened trampoline header changed".into());
     }
     let old_fixups = &original.words[5 + before.len()..];
+    // An anywhere package's `lui` groups follow its independent records in an
+    // order the loader depends on; they are kept as they are.
+    let groups = old_fixups
+        .iter()
+        .position(|&fixup| fixup >> 28 == overlay::HI16_GROUP)
+        .unwrap_or(old_fixups.len());
     let mut fixups = BTreeSet::new();
-    for &fixup in old_fixups {
+    for (index, &fixup) in old_fixups.iter().enumerate() {
         let kind = fixup >> 28;
         let site = (fixup & 0x0fffffff) as usize / 4;
         if kind == 1 {
@@ -859,7 +913,9 @@ fn hardened_fixups(
         {
             return Err("patched table target is not cold code".into());
         }
-        fixups.insert(fixup);
+        if index < groups {
+            fixups.insert(fixup);
+        }
     }
     for (i, (&old, &new)) in before.iter().zip(after).enumerate() {
         let address = original.linked + i as u32 * 4;
@@ -885,9 +941,12 @@ fn hardened_fixups(
             }
         }
     }
-    Ok(fixups.into_iter().collect())
+    let mut fixups = fixups.into_iter().collect::<Vec<_>>();
+    fixups.extend_from_slice(&old_fixups[groups..]);
+    Ok(fixups)
 }
 
+#[cfg(test)]
 fn references(
     linked: u32,
     image: &[u32],
@@ -897,6 +956,33 @@ fn references(
     resident: &[(u16, Range<u32>)],
     relocations: &[Relocation],
 ) -> Result<Vec<u32>, String> {
+    references_placed(
+        linked,
+        image,
+        cold_code,
+        resident_code,
+        cold,
+        resident,
+        relocations,
+        Placement::Window,
+    )
+    .map(|(fixups, _)| fixups)
+}
+
+/// The image's fixups and the alignment its placement must keep (see
+/// [`overlay::Package::align`]): 0 for a window package, which carries none.
+#[allow(clippy::too_many_arguments)]
+fn references_placed(
+    linked: u32,
+    image: &[u32],
+    cold_code: &[Range<u32>],
+    resident_code: &[Range<u32>],
+    cold: &[(u16, Range<u32>)],
+    resident: &[(u16, Range<u32>)],
+    relocations: &[Relocation],
+    placement: Placement,
+) -> Result<(Vec<u32>, u32), String> {
+    let anywhere = placement == Placement::Anywhere;
     let mut fixups = BTreeSet::new();
     for range in cold_code {
         for pc in (range.start..range.end).step_by(4) {
@@ -940,6 +1026,8 @@ fn references(
                 }
                 4
             }
+            // Anywhere, a self HI16/LO16 is relocated by its group (`self_groups`).
+            5 | 6 if anywhere && self_target.is_some() => continue,
             5 => {
                 let addresses = if self_target.is_some() {
                     vec![self_window_address(
@@ -1017,7 +1105,147 @@ fn references(
             fixups.insert((kind << 28) | offset);
         }
     }
-    Ok(fixups.into_iter().collect())
+    let mut fixups = fixups.into_iter().collect::<Vec<_>>();
+    if !anywhere {
+        return Ok((fixups, 0));
+    }
+    let (groups, align) = self_groups(linked, image, cold, relocations)?;
+    fixups.extend(groups);
+    Ok((fixups, align))
+}
+
+/// Where a packed image may be installed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Placement {
+    /// Inside one signed-low 64 KiB window: every self HI16 carries the window
+    /// (`overlay::MAGIC` packages, the form every existing loader applies).
+    #[default]
+    Window,
+    /// Anywhere at the package's alignment: each self `lui` is relocated with the
+    /// carry of the LO16s it serves (`overlay::MAGIC_ANYWHERE` packages).
+    Anywhere,
+}
+
+// Anywhere, each self `lui` is a group: the HI16 record, then a record for
+// every LO16 its value reaches (by the table pairing, or by data flow for a
+// shared `lui`, every direct and escaping source). The loader writes the
+// `lui` from its first member's carry and checks every other member's carry
+// against it; each LO16 is written once (kind 3) and only checked where a
+// later group reaches it again (kind 6). The targets of one group sit in one
+// signed window at the link address; the returned alignment keeps them in
+// one wherever the image is installed (`overlay::group_align`).
+fn self_groups(
+    linked: u32,
+    image: &[u32],
+    cold: &[(u16, Range<u32>)],
+    all: &[Relocation],
+) -> Result<(Vec<u32>, u32), String> {
+    use std::collections::BTreeMap;
+    let owner = |r: &Relocation| {
+        cold.iter()
+            .find(|(i, _)| *i == r.target_section)
+            .map(|(_, range)| range)
+    };
+    let word = |r: &Relocation| {
+        r.address
+            .checked_sub(linked)
+            .filter(|offset| offset & 3 == 0)
+            .and_then(|offset| image.get(offset as usize / 4))
+            .copied()
+            .ok_or_else(|| format!("self HI/LO site bounds at {:#010x}", r.address))
+    };
+    // Group head (index in `all`) to its LO16 members (indices in `all`).
+    let mut groups = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for (index, low) in all.iter().enumerate() {
+        if low.kind != 6 || owner(low).is_none() {
+            continue;
+        }
+        let lo = word(low)?;
+        if !matches!(lo >> 26, 8 | 9 | 32..=38 | 40..=43 | 46) || (lo >> 21) & 31 == 0 {
+            return Err(format!(
+                "unsupported self LO16 instruction at {:#010x}",
+                low.address
+            ));
+        }
+        let mut sources = (0..index)
+            .filter(|&i| all[i].kind == 5 && table_low(i, all) == Some(index))
+            .collect::<Vec<_>>();
+        if sources.is_empty() {
+            let (reached, escaped) = shared_lui_sources(linked, image, low, all, lo)?;
+            sources = reached.into_iter().chain(escaped).map(|(i, _)| i).collect();
+        }
+        if sources.is_empty() {
+            return Err(format!(
+                "self LO16 missing matching HI16 register at {:#010x}",
+                low.address
+            ));
+        }
+        for source in sources {
+            groups.entry(source).or_default().insert(index);
+        }
+    }
+    let mut align = 4;
+    let mut ordered = Vec::new();
+    for (index, high) in all.iter().enumerate() {
+        if high.kind != 5 || owner(high).is_none() {
+            continue;
+        }
+        let hi = word(high)?;
+        if hi >> 26 != 15 || (hi >> 16) & 31 == 0 {
+            return Err(format!(
+                "unsupported self HI16 instruction at {:#010x}",
+                high.address
+            ));
+        }
+        let members = groups
+            .remove(&index)
+            .ok_or_else(|| format!("self HI16 missing matching LO16 at {:#010x}", high.address))?;
+        let mut targets = Vec::new();
+        for &member in &members {
+            let low = &all[member];
+            let target = (hi << 16).wrapping_add(word(low)? as u16 as i16 as i32 as u32);
+            let range = owner(low).ok_or("self LO16 owner")?;
+            if target < range.start || target > range.end {
+                return Err(format!(
+                    "self HI16/LO16 target bounds at {:#010x}: {target:#010x}",
+                    low.address
+                ));
+            }
+            targets.push(target);
+        }
+        let low = *targets.iter().min().ok_or("empty self HI16 group")?;
+        let high_target = *targets.iter().max().ok_or("empty self HI16 group")?;
+        align = align.max(overlay::group_align(low, high_target));
+        let mut members = members
+            .into_iter()
+            .map(|member| all[member].address - linked)
+            .collect::<Vec<_>>();
+        members.sort_unstable();
+        ordered.push((high.address - linked, members));
+    }
+    // A shared-`lui` source that is not itself a self HI16 relocation.
+    if let Some((&index, _)) = groups.iter().next() {
+        return Err(format!(
+            "self LO16 source at {:#010x} is not a self HI16",
+            all[index].address
+        ));
+    }
+    ordered.sort_unstable();
+    let mut written = BTreeSet::new();
+    let mut fixups = Vec::new();
+    for (high, members) in ordered {
+        fixups.push((overlay::HI16_GROUP << 28) | high);
+        for low in members {
+            let kind = if written.insert(low) {
+                overlay::LO16
+            } else {
+                overlay::LO16_CHECK
+            };
+            fixups.push((kind << 28) | low);
+        }
+    }
+    Ok((fixups, align))
 }
 
 // A selected self image is admitted wholly inside one signed-low window.
@@ -1125,6 +1353,32 @@ fn shared_lui_addresses(
     all: &[Relocation],
     low: u32,
 ) -> Result<Vec<u32>, String> {
+    let (reached, escaped) = shared_lui_sources(linked, image, relocation, all, low)?;
+    // A `lui` whose register leaves through an indirect jump may reach this
+    // LO16 by a path no instruction names; when no direct path explains the
+    // base, each such `lui` must form an in-bounds address too.
+    let sources = if reached.is_empty() { escaped } else { reached };
+    let addresses = sources
+        .into_iter()
+        .map(|(_, address)| address)
+        .collect::<BTreeSet<_>>();
+    if addresses.is_empty() {
+        return Err("LO16 missing matching HI16 register".into());
+    }
+    Ok(addresses.into_iter().collect())
+}
+
+/// The candidate `lui`s of a shared-`lui` LO16 as (index in `all`, address the
+/// pair forms): those whose value reaches it along a direct path, and those
+/// whose register leaves through an indirect jump or a branch out of the image.
+type Sources = Vec<(usize, u32)>;
+fn shared_lui_sources(
+    linked: u32,
+    image: &[u32],
+    relocation: &Relocation,
+    all: &[Relocation],
+    low: u32,
+) -> Result<(Sources, Sources), String> {
     let index = |address: u32| {
         address
             .checked_sub(linked)
@@ -1133,9 +1387,9 @@ fn shared_lui_addresses(
     };
     let goal = index(relocation.address).ok_or("HI/LO site bounds")?;
     let base = ((low >> 21) & 31) as usize;
-    let mut reached = BTreeSet::new();
-    let mut escaped = BTreeSet::new();
-    for high in all.iter().filter(|r| {
+    let mut reached = Vec::new();
+    let mut escaped = Vec::new();
+    for (at, high) in all.iter().enumerate().filter(|(_, r)| {
         r.kind == 5
             && r.target_section == relocation.target_section
             && r.target_address == relocation.target_address
@@ -1153,28 +1407,17 @@ fn shared_lui_addresses(
             if high.address < relocation.address
                 && base_reaches_low(linked, image, high, relocation)
             {
-                reached.insert(address);
+                reached.push((at, address));
             }
             continue;
         }
         match lui_reaches(linked, image, start, base, goal) {
-            Reach::Yes => {
-                reached.insert(address);
-            }
-            Reach::Unknown => {
-                escaped.insert(address);
-            }
+            Reach::Yes => reached.push((at, address)),
+            Reach::Unknown => escaped.push((at, address)),
             Reach::No => {}
         }
     }
-    // A `lui` whose register leaves through an indirect jump may reach this
-    // LO16 by a path no instruction names; when no direct path explains the
-    // base, each such `lui` must form an in-bounds address too.
-    let addresses = if reached.is_empty() { escaped } else { reached };
-    if addresses.is_empty() {
-        return Err("LO16 missing matching HI16 register".into());
-    }
-    Ok(addresses.into_iter().collect())
+    Ok((reached, escaped))
 }
 
 enum Reach {
@@ -1848,6 +2091,221 @@ mod tests {
             &escaped
         )
         .is_err());
+    }
+    // Anywhere fixups and alignment for a one-section image at `linked` whose self
+    // relocations all target section 1 (the image itself).
+    fn anywhere(linked: u32, image: &[u32], relocations: &[Relocation]) -> (Vec<u32>, u32) {
+        let code = linked..linked + 4 * image.len() as u32;
+        references_placed(
+            linked,
+            image,
+            std::slice::from_ref(&code),
+            &[],
+            &[(1, code.clone())],
+            &[],
+            relocations,
+            Placement::Anywhere,
+        )
+        .unwrap()
+    }
+    fn self_hi(address: u32, target: u32) -> Relocation {
+        Relocation {
+            address,
+            kind: 5,
+            target_section: 1,
+            target_address: target,
+        }
+    }
+    fn self_lo(address: u32, target: u32) -> Relocation {
+        Relocation {
+            kind: 6,
+            ..self_hi(address, target)
+        }
+    }
+    fn install(
+        image: &[u32],
+        fixups: &[u32],
+        linked: u32,
+        loaded: u32,
+    ) -> Result<Vec<u32>, overlay::Error> {
+        let mut image = image.to_vec();
+        let mut relocator = overlay::Relocator::new(linked, loaded, true);
+        for &fixup in fixups {
+            relocator.apply(&mut image, fixup)?;
+        }
+        relocator.finish()?;
+        Ok(image)
+    }
+    fn formed(high: u32, low: u32) -> u32 {
+        (high << 16).wrapping_add(low as u16 as i16 as i32 as u32)
+    }
+    #[test]
+    fn anywhere_image_straddling_a_window_packs_and_runs_where_it_lands() {
+        // Linked across the window boundary at 0x80408000: a `lui` at 0x80407ff0 reaching
+        // a table at 0x80408010, past the boundary, and one that reaches back below it.
+        let linked = 0x8040_7ff0;
+        let mut image = vec![0; 12];
+        image[0] = 0x3c01_8041; // lui $1, 0x8041
+        image[1] = 0x8c22_8010; // lw $2, -0x7ff0($1): 0x80408010
+        image[2] = 0x3c03_8041; // lui $3, 0x8041
+        image[3] = 0x2463_7ff8; // addiu $3, $3, 0x7ff8: 0x80417ff8
+        let relocations = [
+            self_hi(linked, linked),
+            self_lo(linked + 4, linked),
+            self_hi(linked + 8, linked),
+            self_lo(linked + 12, linked),
+        ];
+        // 0x80417ff8 is not in the image: the composer refuses it.
+        let code = linked..linked + 48;
+        let refused = references_placed(
+            linked,
+            &image,
+            std::slice::from_ref(&code),
+            &[],
+            &[(1, code.clone())],
+            &[],
+            &relocations,
+            Placement::Anywhere,
+        )
+        .unwrap_err();
+        assert!(refused.contains("target bounds"), "{refused}");
+        image[2] = 0x3c03_8040; // lui $3, 0x8040: 0x80407ff8, below the boundary
+        let (fixups, align) = anywhere(linked, &image, &relocations);
+        assert_eq!(align, 4);
+        assert_eq!(fixups, [0x5000_0000, 0x3000_0004, 0x5000_0008, 0x3000_000c]);
+        // The window form refuses an owner across the boundary.
+        assert!(references(
+            linked,
+            &image,
+            std::slice::from_ref(&code),
+            &[],
+            &[(1, code.clone())],
+            &[],
+            &relocations
+        )
+        .is_err());
+        for loaded in (0x8010_7f00u32..0x8010_8100).step_by(4) {
+            let out = install(&image, &fixups, linked, loaded).unwrap();
+            assert_eq!(formed(out[0], out[1]), loaded + 0x20);
+            assert_eq!(formed(out[2], out[3]), loaded + 8);
+        }
+    }
+    #[test]
+    fn anywhere_shared_lui_with_two_carries_needs_more_than_word_alignment() {
+        // One `lui` (0x80408000 + 0x7ffc table end) serving LO16s 4 bytes apart: wherever
+        // the image puts 0x...7ffc on the boundary they need different high halves.
+        let linked = 0x8040_0000;
+        let image = vec![
+            0x3c01_8041, // lui $1, 0x8041
+            0x8c22_7ff8, // lw $2, 0x7ff8($1): 0x80417ff8 (table HI16 pair)
+            0x8c23_7ffc, // lw $3, 0x7ffc($1): 0x80417ffc (shared `lui`)
+            0x03e0_0008,
+            0,
+        ];
+        let image = [image, vec![0; 0x8000 - 5]].concat();
+        let relocations = [
+            self_hi(linked, linked),
+            self_lo(linked + 4, linked),
+            self_lo(linked + 8, linked),
+        ];
+        let (fixups, align) = anywhere(linked, &image, &relocations);
+        assert_eq!(align, 8);
+        assert_eq!(fixups, [0x5000_0000, 0x3000_0004, 0x3000_0008]);
+        // At the link residue modulo 8 both agree; 4 bytes off they cannot.
+        assert!(install(&image, &fixups, linked, 0x8010_0000).is_ok());
+        assert_eq!(
+            install(&image, &fixups, linked, 0x8010_0004),
+            Err(overlay::Error::Window)
+        );
+        // So `pack_placed` refuses such an image rather than ship it (the format has
+        // no alignment field); the same pair on one word packs.
+        let mut same_word = image.clone();
+        same_word[2] = 0x8023_7ffb; // lb $3, 0x7ffb($1)
+        assert_eq!(anywhere(linked, &same_word, &relocations).1, 4);
+    }
+    #[test]
+    fn anywhere_carry_at_the_0x8000_boundary() {
+        // lui/addiu forming 0x80407ffc and lui/lw forming 0x80408000 (a negative LO16).
+        let linked = 0x8040_0000;
+        let mut image = vec![0; 0x2004];
+        image[0] = 0x3c04_8040; // lui $4, 0x8040
+        image[1] = 0x2484_7ffc; // addiu $4, $4, 0x7ffc
+        image[2] = 0x3c05_8041; // lui $5, 0x8041
+        image[3] = 0x8ca6_8000; // lw $6, -0x8000($5)
+        let relocations = [
+            self_hi(linked, linked),
+            self_lo(linked + 4, linked),
+            self_hi(linked + 8, linked),
+            self_lo(linked + 12, linked),
+        ];
+        let (fixups, _) = anywhere(linked, &image, &relocations);
+        for loaded in [
+            0x8010_0000,
+            0x8010_0004,
+            0x800f_8004,
+            0x800f_8008,
+            0x8010_8000,
+        ] {
+            let out = install(&image, &fixups, linked, loaded).unwrap();
+            assert_eq!(formed(out[0], out[1]), loaded + 0x7ffc, "{loaded:#x}");
+            assert_eq!(formed(out[2], out[3]), loaded + 0x8000, "{loaded:#x}");
+        }
+        // 0x800f8004 + 0x7ffc = 0x80100000: the low half is 0 and the high half carries.
+        let out = install(&image, &fixups, linked, 0x800f_8004).unwrap();
+        assert_eq!((out[0] & 0xffff, out[1] & 0xffff), (0x8010, 0));
+    }
+    #[test]
+    fn anywhere_negative_lo16_and_a_lo16_two_luis_reach() {
+        // The two-path shape: each path's `lui` with its own LO16, both reaching a shared
+        // LO16 at the join, every LO16 negative and all three on one word.
+        let linked = 0x8040_8000;
+        let mut image = vec![0; 0x2400];
+        image[..12].copy_from_slice(&[
+            0x1080_0005, // beq $4, $0, +5
+            0,
+            0x3c02_8041, // lui $2, 0x8041
+            0x8c43_fff0, // lw $3, -0x10($2): 0x8040fff0
+            0x1000_0004, // b +4
+            0,
+            0x3c02_8041, // lui $2, 0x8041
+            0x8443_fff2, // lh $3, -0xe($2): the same word
+            0,
+            0xac45_fff0, // sw $5, -0x10($2): 0x8040fff0
+            0x03e0_0008,
+            0,
+        ]);
+        let b = linked;
+        let relocations = [
+            self_hi(b + 8, b),
+            self_lo(b + 12, b),
+            self_hi(b + 24, b),
+            self_lo(b + 28, b),
+            self_lo(b + 36, b),
+        ];
+        let (fixups, align) = anywhere(linked, &image, &relocations);
+        assert_eq!(align, 4);
+        // The shared LO16 is written by the first group and checked by the second.
+        assert_eq!(
+            fixups,
+            [
+                0x5000_0008,
+                0x3000_000c,
+                0x3000_0024,
+                0x5000_0018,
+                0x3000_001c,
+                0x6000_0024
+            ]
+        );
+        for loaded in (0x8010_0000u32..0x8012_0000).step_by(0x1004) {
+            let out = install(&image, &fixups, linked, loaded).unwrap();
+            let delta = loaded.wrapping_sub(linked);
+            for (high, low) in [(2, 3), (2, 9), (6, 7), (6, 9)] {
+                assert_eq!(
+                    formed(out[high], out[low]),
+                    formed(image[high], image[low]).wrapping_add(delta)
+                );
+            }
+        }
     }
     fn hardening_fixture() -> PackedImage<'static> {
         let base = 0x80408000;

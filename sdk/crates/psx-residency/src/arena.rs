@@ -16,7 +16,7 @@ pub enum Error {
     Format(overlay::Error),
     /// The supplied arena has a different range or alignment.
     Arena,
-    /// No legal fixed-window range is free.
+    /// No legal range is free (inside one window for a window package's code).
     Space,
     /// An allocation was evicted or reused.
     Stale,
@@ -213,6 +213,8 @@ pub struct Streaming {
     code_end: u32,
     /// Word FNV of the words arrived so far.
     hash: u32,
+    /// Fixups applied so far, and the open `lui` group of an anywhere package.
+    relocator: overlay::Relocator,
 }
 impl Streaming {
     /// Package words arrived so far, the five header words included.
@@ -251,27 +253,31 @@ impl<const SLOTS: usize> Registry<SLOTS> {
         }
         Ok(())
     }
-    fn place(&mut self, arena: &CallerArena<'_>, bytes: u32, code: bool) -> Result<Handle, Error> {
-        if bytes == 0 || bytes & 3 != 0 || (code && bytes > 0x10000) {
+    // First fit by address: the lowest free range where the package may start
+    // ([`overlay::next_place`]: anywhere, or inside one window for a window
+    // package's code).
+    fn place(
+        &mut self,
+        arena: &CallerArena<'_>,
+        bytes: u32,
+        code: bool,
+        anywhere: bool,
+    ) -> Result<Handle, Error> {
+        if bytes == 0 || bytes & 3 != 0 || (code && !anywhere && bytes > 0x10000) {
             return Err(Error::Space);
         }
         let mut at = 0u32;
         loop {
+            let address = arena.address.checked_add(at).ok_or(Error::Space)?;
+            let next = overlay::next_place(address, bytes, code, anywhere).ok_or(Error::Space)?;
+            if next != address {
+                at = next.checked_sub(arena.address).ok_or(Error::Space)?;
+                continue;
+            }
             let end = at
                 .checked_add(bytes)
                 .filter(|end| *end <= self.pool.capacity_pages())
                 .ok_or(Error::Space)?;
-            let address = arena.address.checked_add(at).ok_or(Error::Space)?;
-            if overlay::placement(address, bytes, code).is_err() {
-                if !code {
-                    return Err(Error::Space);
-                }
-                at = overlay::window(address)
-                    .checked_add(0x8000)
-                    .and_then(|next| next.checked_sub(arena.address))
-                    .ok_or(Error::Space)?;
-                continue;
-            }
             let overlap = self
                 .pool
                 .iter_runs()
@@ -305,28 +311,21 @@ impl<const SLOTS: usize> Registry<SLOTS> {
             return Err(Error::Space);
         }
         let bytes = u32::try_from(package.image.len() * 4).map_err(|_| Error::Space)?;
-        let handle = self.place(arena, bytes, package.code_end != 0)?;
+        let handle = self.place(arena, bytes, package.code_end != 0, package.anywhere)?;
         let run = self.pool.try_run(handle).ok_or(Error::Stale)?;
         let start = run.first_page as usize / 4;
         let image = &mut arena.words[start..start + package.image.len()];
         image.copy_from_slice(package.image);
         let address = arena.address + run.first_page;
-        for &fixup in package.fixups {
-            let offset = fixup & 0x0fff_ffff;
-            let index = offset as usize / 4;
-            match overlay::relocate(
-                image[index],
-                fixup >> 28,
-                descriptor.linked,
-                address,
-                offset,
-            ) {
-                Ok(word) => image[index] = word,
-                Err(error) => {
-                    self.pool.free(handle);
-                    return Err(error.into());
-                }
-            }
+        let mut relocator = overlay::Relocator::new(descriptor.linked, address, package.anywhere);
+        let relocated = package
+            .fixups
+            .iter()
+            .try_for_each(|&fixup| relocator.apply(image, fixup))
+            .and_then(|()| relocator.finish());
+        if let Err(error) = relocated {
+            self.pool.free(handle);
+            return Err(error.into());
         }
         flush();
         self.installed[handle.slot() as usize] = Installed {
@@ -363,9 +362,11 @@ impl<const SLOTS: usize> Registry<SLOTS> {
         let header = header
             .get(..5)
             .ok_or(Error::Format(overlay::Error::Bounds))?;
-        if header[0] != overlay::MAGIC {
-            return Err(Error::Format(overlay::Error::Bounds));
-        }
+        let anywhere = match header[0] {
+            overlay::MAGIC => false,
+            overlay::MAGIC_ANYWHERE => true,
+            _ => return Err(Error::Format(overlay::Error::Bounds)),
+        };
         let image = header[2] as usize;
         let end = 5usize
             .checked_add(image)
@@ -380,20 +381,22 @@ impl<const SLOTS: usize> Registry<SLOTS> {
             return Err(Error::Space);
         }
         let bytes = u32::try_from(image * 4).map_err(|_| Error::Space)?;
-        let handle = self.place(arena, bytes, header[4] != 0)?;
+        let handle = self.place(arena, bytes, header[4] != 0, anywhere)?;
         let run = self.pool.try_run(handle).ok_or(Error::Stale)?;
         let mut hash = psx_pack::WordFnv32::new();
         hash.update(header);
+        let address = arena.address + run.first_page;
         Ok(Streaming {
             handle,
             descriptor,
             start: run.first_page as usize / 4,
-            address: arena.address + run.first_page,
+            address,
             image,
             words,
             seen: 5,
             code_end: header[4],
             hash: hash.finish(),
+            relocator: overlay::Relocator::new(descriptor.linked, address, anywhere),
         })
     }
     /// The image words of `stream` that have not arrived yet, in their final place: a reader may
@@ -465,22 +468,7 @@ impl<const SLOTS: usize> Registry<SLOTS> {
         arena.words[at..at + image_words.len()].copy_from_slice(image_words);
         let image = &mut arena.words[stream.start..stream.start + stream.image];
         for &fixup in fixups {
-            let offset = fixup & 0x0fff_ffff;
-            let kind = fixup >> 28;
-            if offset & 3 != 0 || offset as usize >= stream.image * 4 {
-                return Err(Error::Format(overlay::Error::Bounds));
-            }
-            if !(1..=4).contains(&kind) {
-                return Err(Error::Format(overlay::Error::Kind));
-            }
-            let index = offset as usize / 4;
-            image[index] = overlay::relocate(
-                image[index],
-                kind,
-                stream.descriptor.linked,
-                stream.address,
-                offset,
-            )?;
+            stream.relocator.apply(image, fixup)?;
         }
         stream.seen += words.len();
         Ok(())
@@ -504,6 +492,10 @@ impl<const SLOTS: usize> Registry<SLOTS> {
         if stream.seen != stream.words || stream.hash != stream.descriptor.checksum {
             self.abandon_stream(stream);
             return Err(Error::Integrity);
+        }
+        if let Err(error) = stream.relocator.finish() {
+            self.abandon_stream(stream);
+            return Err(error.into());
         }
         flush();
         self.installed[stream.handle.slot() as usize] = Installed {
@@ -906,9 +898,12 @@ mod tests {
             .install(&mut arena, &words, descriptor(&words))
             .unwrap();
         assert_eq!(registry.pool.try_run(handle).unwrap().first_page, 16);
-        assert_eq!(registry.place(&arena, 0x10004, true), Err(Error::Space));
         assert_eq!(
-            registry.place(&arena, 0xffff_fffc, false),
+            registry.place(&arena, 0x10004, true, false),
+            Err(Error::Space)
+        );
+        assert_eq!(
+            registry.place(&arena, 0xffff_fffc, false, false),
             Err(Error::Space)
         );
     }
@@ -1106,6 +1101,138 @@ mod tests {
                 assert_eq!(admission.id(streamed).unwrap(), 9);
             }
         }
+    }
+    /// An anywhere package: a J to its own word 3, a `lui` group with a LO16, a second
+    /// LO16 and a check of a LO16 a second `lui` reaches again, and a self address word.
+    fn anywhere_package(id: u32, image_words: usize) -> std::vec::Vec<u32> {
+        let mut image: std::vec::Vec<u32> = (0..image_words as u32)
+            .map(|i| i.wrapping_mul(0x9e37_79b9))
+            .collect();
+        image[0] = 0x0c00_0000 | ((0x8040_8000u32 + 12) >> 2 & 0x03ff_ffff);
+        image[1] = 0x3c01_8041; // lui $1, 0x8041
+        image[2] = 0x2421_8010; // addiu $1, $1, -0x7ff0
+        image[3] = 0x8022_8013; // lb $2, -0x7fed($1), the same word
+        image[4] = 0x3c01_8041; // lui $1, 0x8041 (another path)
+        image[image_words - 1] = 0x8040_8000 + 8;
+        let fixups = [
+            0x1000_0000,
+            0x4000_0000 | ((image_words as u32 - 1) * 4),
+            0x5000_0004,
+            0x3000_0008,
+            0x3000_000c,
+            0x5000_0010,
+            0x6000_0008,
+        ];
+        let mut words = std::vec![
+            overlay::MAGIC_ANYWHERE,
+            id,
+            image_words as u32,
+            fixups.len() as u32,
+            20
+        ];
+        words.extend_from_slice(&image);
+        words.extend_from_slice(&fixups);
+        words
+    }
+    #[test]
+    fn an_anywhere_package_straddles_a_window_and_streams_word_for_word() {
+        for image_words in [8usize, 13, 40] {
+            let words = anywhere_package(9, image_words);
+            for sector in [5usize, 6, 7, 8, 13, 64] {
+                // After a two-word filler the package starts at 0x801d7ff0: its `lui`s sit
+                // below the window boundary at 0x801d8000, their targets at and above it.
+                let base = 0x801d_7fe8;
+                let mut staged_backing = [0u32; 160];
+                let mut streamed_backing = [0u32; 160];
+                let mut staged_registry = Registry::<4>::new(0, 640);
+                let mut streamed_registry = Registry::<4>::new(0, 640);
+                let filler = package(3);
+                let (staged, streamed) = {
+                    let mut a = CallerArena::new(&mut staged_backing, base).unwrap();
+                    let mut b = CallerArena::new(&mut streamed_backing, base).unwrap();
+                    staged_registry
+                        .install(&mut a, &filler, descriptor(&filler))
+                        .unwrap();
+                    stream_in(
+                        &mut streamed_registry,
+                        &mut b,
+                        &filler,
+                        descriptor(&filler),
+                        sector,
+                    )
+                    .unwrap();
+                    (
+                        staged_registry
+                            .install(&mut a, &words, linked(&words))
+                            .unwrap(),
+                        stream_in(
+                            &mut streamed_registry,
+                            &mut b,
+                            &words,
+                            linked(&words),
+                            sector,
+                        )
+                        .unwrap(),
+                    )
+                };
+                assert_eq!(
+                    staged_backing, streamed_backing,
+                    "image {image_words} sector {sector}"
+                );
+                assert_eq!(staged, streamed);
+                let first = streamed_registry.pool.try_run(streamed).unwrap().first_page;
+                let loaded = base + first;
+                assert_eq!(loaded, 0x801d_7ff0);
+                let image = &streamed_backing[first as usize / 4..][..image_words];
+                let formed = |h: usize, l: usize| {
+                    (image[h] << 16).wrapping_add_signed(image[l] as i16 as i32)
+                };
+                // Each pair forms its linked target moved with the image, across the window.
+                for (h, l, offset) in [(1, 2, 0x10), (1, 3, 0x13), (4, 2, 0x10)] {
+                    assert_eq!(formed(h, l), loaded + offset);
+                }
+                assert_eq!(image[image_words - 1], loaded + 8);
+            }
+        }
+    }
+    #[test]
+    fn an_anywhere_group_that_disagrees_installs_nothing() {
+        // Two LO16s of one `lui`, 4 bytes apart at 0x...7ff8 and 0x...7ffc; installed 4
+        // bytes higher than the link residue, they need different high halves.
+        let mut words = std::vec![overlay::MAGIC_ANYWHERE, 5, 4, 3, 16];
+        words.extend_from_slice(&[0x3c01_8041, 0x8c22_7ff8, 0x8c23_7ffc, 0]);
+        words.extend_from_slice(&[0x5000_0000, 0x3000_0004, 0x3000_0008]);
+        let mut backing = [0u32; 8];
+        for (address, result) in [
+            (0x801d_8000, true),
+            (0x801d_8004, false),
+            (0x801d_8008, true),
+        ] {
+            let mut arena = CallerArena::new(&mut backing, address).unwrap();
+            let mut fresh = Registry::<4>::new(0, 32);
+            let staged = fresh.install(&mut arena, &words, linked(&words));
+            assert_eq!(staged.is_ok(), result, "{address:#x}");
+            let mut registry = Registry::<4>::new(0, 32);
+            let streamed = stream_in(&mut registry, &mut arena, &words, linked(&words), 6);
+            assert_eq!(streamed.is_ok(), result, "{address:#x}");
+            if !result {
+                assert_eq!(staged, Err(Error::Format(overlay::Error::Window)));
+                assert_eq!(fresh.pool.used_pages(), 0);
+                assert_eq!(registry.pool.used_pages(), 0);
+            }
+        }
+    }
+    #[test]
+    fn anywhere_code_may_exceed_one_window() {
+        let mut backing = std::vec![0u32; 0x4010];
+        let arena = CallerArena::new(&mut backing, 0x801d_7ff0).unwrap();
+        let mut registry = Registry::<2>::new(0, 0x10040);
+        assert_eq!(
+            registry.place(&arena, 0x10004, true, false),
+            Err(Error::Space)
+        );
+        let handle = registry.place(&arena, 0x10004, true, true).unwrap();
+        assert_eq!(registry.pool.try_run(handle).unwrap().first_page, 0);
     }
     #[test]
     fn a_streamed_package_that_fails_its_checks_publishes_nothing_and_frees_its_place() {

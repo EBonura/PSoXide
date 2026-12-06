@@ -70,6 +70,15 @@ overlay-compose game.elf raw --header .ps_exe_head \
 ```
 
 Add further images to the same command; never merge game-local EXE patches.
+
+By default every image is a window package: `Registry` installs its code inside one
+signed-low 64 KiB window, because each self `lui` is rewritten to that window. Add
+`--placement anywhere` and the packages (`overlay::MAGIC_ANYWHERE`) install at any
+word address, straddling windows: each self `lui` is relocated with the carry of the
+LO16s it serves (`overlay::Relocator`), so a workspace holds the sum of its images
+rather than a window-by-window fill. The composer refuses an image in which one `lui`
+serves LO16s on different words; a loader that applies fixups itself must use
+`overlay::Relocator` (and `overlay::next_place`) for these packages.
 Run hazard-patch and hazard-scan against `raw/guard.exe`, passing **all**
 generated `--module` and `--code` ranges from `raw/guard-args`. Run stack-guard
 with every generated `--module` range and the exact map; it does not accept
