@@ -659,18 +659,30 @@ pub fn decompress_hlzc_in_place(buf: &mut [u8], loaded: usize) -> Option<usize> 
 /// Decode one raw LZ4 block that has been staged at `buf[src_start..]`,
 /// writing the output from `buf[0]`. Returns the decoded length, which must
 /// equal `raw_len`.
+///
+/// Every check is made once per sequence, before its copies, with the same
+/// conditions in the same order as a byte-at-a-time decode, so a stream fails
+/// exactly where it would there. The copies then run unchecked: literals and
+/// matches move a word at a time (a match whose offset is under 4 overlaps
+/// its own output and goes byte by byte, which replicates the window).
 fn lz4_block_decode_in_place(buf: &mut [u8], src_start: usize, raw_len: usize) -> Option<usize> {
     let cap = buf.len();
+    let base = buf.as_mut_ptr();
+    // SAFETY (every read below): each index is checked `< cap` first.
+    let at = |i: usize| unsafe { *base.add(i) };
     let mut si = src_start;
     let mut di = 0usize;
     while si < cap {
-        let token = buf[si];
+        let token = at(si);
         si += 1;
         // Literal run (token high nibble, 15 = extended).
         let mut lit = (token >> 4) as usize;
         if lit == 15 {
             loop {
-                let b = *buf.get(si)?;
+                if si >= cap {
+                    return None;
+                }
+                let b = at(si);
                 si += 1;
                 lit += b as usize;
                 if b != 255 {
@@ -683,7 +695,10 @@ fn lz4_block_decode_in_place(buf: &mut [u8], src_start: usize, raw_len: usize) -
             if si.checked_add(lit)? > cap || di + lit > raw_len || di > si {
                 return None;
             }
-            buf.copy_within(si..si + lit, di);
+            // SAFETY: both ranges are inside `buf` (checked above) and the
+            // destination starts at or before the source, so a forward copy
+            // reads every byte before it is overwritten.
+            unsafe { copy_forward(base.add(di), base.add(si), lit) };
             si += lit;
             di += lit;
         }
@@ -695,7 +710,7 @@ fn lz4_block_decode_in_place(buf: &mut [u8], src_start: usize, raw_len: usize) -
         if si + 2 > cap {
             return None;
         }
-        let off = buf[si] as usize | ((buf[si + 1] as usize) << 8);
+        let off = at(si) as usize | ((at(si + 1) as usize) << 8);
         si += 2;
         if off == 0 || off > di {
             return None;
@@ -703,7 +718,10 @@ fn lz4_block_decode_in_place(buf: &mut [u8], src_start: usize, raw_len: usize) -
         let mut mlen = (token & 15) as usize;
         if mlen == 15 {
             loop {
-                let b = *buf.get(si)?;
+                if si >= cap {
+                    return None;
+                }
+                let b = at(si);
                 si += 1;
                 mlen += b as usize;
                 if b != 255 {
@@ -716,17 +734,80 @@ fn lz4_block_decode_in_place(buf: &mut [u8], src_start: usize, raw_len: usize) -
         if di + mlen > raw_len || di + mlen > si {
             return None;
         }
-        // Byte-at-a-time forward copy: replicates the window when
-        // off < mlen, exactly LZ4's overlap semantics.
-        for k in 0..mlen {
-            buf[di + k] = buf[di + k - off];
-        }
+        // SAFETY: `di - off .. di + mlen` is inside `buf` (off <= di, and
+        // di + mlen <= si <= cap); the source starts before the destination.
+        unsafe { copy_match(base.add(di), off, mlen) };
         di += mlen;
     }
     if di == raw_len {
         Some(di)
     } else {
         None
+    }
+}
+
+/// Forward copy of `n` bytes from `src` to `dst` with `dst <= src`: the
+/// ranges may overlap, as a literal run read from in front of the output can.
+///
+/// # Safety
+/// Both ranges must be valid for `n` bytes and `dst` must not lie after `src`.
+#[inline(always)]
+unsafe fn copy_forward(mut dst: *mut u8, mut src: *const u8, mut n: usize) {
+    // A word read at `src` covers bytes the copy has not written yet only if
+    // the source is at least four ahead; closer, copy bytes.
+    if (src as usize) - (dst as usize) >= 4 {
+        while n >= 4 {
+            // SAFETY: inside the caller's ranges; unaligned word access.
+            unsafe {
+                dst.cast::<u32>()
+                    .write_unaligned(src.cast::<u32>().read_unaligned());
+                dst = dst.add(4);
+                src = src.add(4);
+            }
+            n -= 4;
+        }
+    }
+    while n > 0 {
+        // SAFETY: inside the caller's ranges.
+        unsafe {
+            *dst = *src;
+            dst = dst.add(1);
+            src = src.add(1);
+        }
+        n -= 1;
+    }
+}
+
+/// LZ4 match copy: `n` bytes from `off` bytes back. With `off >= 4` each word
+/// read lies wholly in bytes already final, so word copies give the same
+/// bytes as a byte loop; a shorter offset replicates its window byte by byte.
+///
+/// # Safety
+/// `dst - off .. dst + n` must be valid.
+#[inline(always)]
+unsafe fn copy_match(mut dst: *mut u8, off: usize, mut n: usize) {
+    // SAFETY: the caller vouches for `dst - off`.
+    let mut src = unsafe { dst.sub(off) } as *const u8;
+    if off >= 4 {
+        while n >= 4 {
+            // SAFETY: inside the caller's range; unaligned word access.
+            unsafe {
+                dst.cast::<u32>()
+                    .write_unaligned(src.cast::<u32>().read_unaligned());
+                dst = dst.add(4);
+                src = src.add(4);
+            }
+            n -= 4;
+        }
+    }
+    while n > 0 {
+        // SAFETY: inside the caller's range.
+        unsafe {
+            *dst = *src;
+            dst = dst.add(1);
+            src = src.add(1);
+        }
+        n -= 1;
     }
 }
 
@@ -994,6 +1075,170 @@ mod tests {
     extern crate std;
     use std::vec;
     use std::vec::Vec;
+
+    /// The byte-at-a-time decoder this crate shipped before the word copies,
+    /// kept as the oracle: same result and same failures on every stream.
+    fn byte_decode_oracle(buf: &mut [u8], src_start: usize, raw_len: usize) -> Option<usize> {
+        let cap = buf.len();
+        let mut si = src_start;
+        let mut di = 0usize;
+        while si < cap {
+            let token = buf[si];
+            si += 1;
+            // Literal run (token high nibble, 15 = extended).
+            let mut lit = (token >> 4) as usize;
+            if lit == 15 {
+                loop {
+                    let b = *buf.get(si)?;
+                    si += 1;
+                    lit += b as usize;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            if lit > 0 {
+                // In-place safety: the write may not start past the read cursor.
+                if si.checked_add(lit)? > cap || di + lit > raw_len || di > si {
+                    return None;
+                }
+                buf.copy_within(si..si + lit, di);
+                si += lit;
+                di += lit;
+            }
+            if si >= cap {
+                break; // the final sequence is literals-only
+            }
+            // Match: 2-byte little-endian offset into the decoded history,
+            // then a 4-based extendable length (token low nibble).
+            if si + 2 > cap {
+                return None;
+            }
+            let off = buf[si] as usize | ((buf[si + 1] as usize) << 8);
+            si += 2;
+            if off == 0 || off > di {
+                return None;
+            }
+            let mut mlen = (token & 15) as usize;
+            if mlen == 15 {
+                loop {
+                    let b = *buf.get(si)?;
+                    si += 1;
+                    mlen += b as usize;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            mlen += 4;
+            // Writes must stay below the unread source.
+            if di + mlen > raw_len || di + mlen > si {
+                return None;
+            }
+            // Byte-at-a-time forward copy: replicates the window when
+            // off < mlen, exactly LZ4's overlap semantics.
+            for k in 0..mlen {
+                buf[di + k] = buf[di + k - off];
+            }
+            di += mlen;
+        }
+        if di == raw_len {
+            Some(di)
+        } else {
+            None
+        }
+    }
+
+    fn decode_both(framed: &[u8], cap: usize) -> (Option<std::vec::Vec<u8>>, Option<std::vec::Vec<u8>>) {
+        let run = |f: fn(&mut [u8], usize, usize) -> Option<usize>| {
+            let mut buf = vec![0u8; cap];
+            let loaded = framed.len().min(cap);
+            buf[..loaded].copy_from_slice(&framed[..loaded]);
+            if loaded < 8 {
+                return None;
+            }
+            let raw_len = u32::from_le_bytes([framed[4], framed[5], framed[6], framed[7]]) as usize;
+            if raw_len > cap {
+                return None;
+            }
+            let comp_len = loaded - 8;
+            let src_start = cap - comp_len;
+            buf.copy_within(8..loaded, src_start);
+            f(&mut buf, src_start, raw_len).map(|n| buf[..n].to_vec())
+        };
+        (run(lz4_block_decode_in_place), run(byte_decode_oracle))
+    }
+
+    #[test]
+    fn word_decoder_matches_the_byte_decoder_on_varied_and_corrupt_streams() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for case in 0..400u32 {
+            // Mixtures of runs, short-period repeats (offsets 1..8), text-like
+            // repeats and noise, at lengths around the word boundaries.
+            let len = (rnd() % 9000) as usize + (case as usize % 7);
+            let mut raw = Vec::with_capacity(len);
+            while raw.len() < len {
+                match rnd() % 5 {
+                    0 => {
+                        let b = rnd() as u8;
+                        let n = (rnd() % 300) as usize;
+                        raw.extend(core::iter::repeat_n(b, n));
+                    }
+                    1 => {
+                        let period = (rnd() % 8 + 1) as usize;
+                        let pat: Vec<u8> = (0..period).map(|_| rnd() as u8).collect();
+                        let n = (rnd() % 200) as usize;
+                        for i in 0..n {
+                            raw.push(pat[i % period]);
+                        }
+                    }
+                    2 if raw.len() > 16 => {
+                        let from = (rnd() as usize) % raw.len();
+                        let n = ((rnd() % 64) as usize).min(raw.len() - from);
+                        let copy: Vec<u8> = raw[from..from + n].to_vec();
+                        raw.extend_from_slice(&copy);
+                    }
+                    _ => {
+                        let n = (rnd() % 40) as usize;
+                        for _ in 0..n {
+                            raw.push(rnd() as u8);
+                        }
+                    }
+                }
+            }
+            raw.truncate(len);
+            let framed = frame_hlzc(&raw);
+            for margin in [0usize, 3, 64, 1024] {
+                let cap = raw.len().max(framed.len()) + margin;
+                let (new, old) = decode_both(&framed, cap);
+                assert_eq!(new, old, "case {case} margin {margin}");
+                if margin == 1024 {
+                    assert_eq!(new.as_deref(), Some(raw.as_slice()), "case {case}");
+                }
+            }
+            // Corruptions: truncation and flipped bytes must fail (or pass)
+            // exactly as the byte decoder does.
+            for _ in 0..6 {
+                let mut bad = framed.clone();
+                if rnd() % 2 == 0 && bad.len() > 9 {
+                    let cut = 8 + (rnd() as usize) % (bad.len() - 8);
+                    bad.truncate(cut);
+                } else if bad.len() > 8 {
+                    let i = 8 + (rnd() as usize) % (bad.len() - 8);
+                    bad[i] ^= (rnd() as u8) | 1;
+                }
+                let cap = raw.len() + (rnd() % 64) as usize;
+                let (new, old) = decode_both(&bad, cap);
+                assert_eq!(new, old, "case {case} corrupt");
+            }
+        }
+    }
 
     fn frame_hlzc(raw: &[u8]) -> Vec<u8> {
         let comp = lz4_flex::block::compress(raw);
