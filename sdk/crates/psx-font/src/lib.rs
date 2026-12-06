@@ -803,49 +803,50 @@ macro_rules! upload_atlas {
         let atlas_w = glyphs_per_row * cell_w;
         let atlas_h = glyph_rows * glyph_h;
 
-        // Pack 1bpp source → 4bpp VRAM texture into a stack buffer.
-        // Each 16-bit halfword holds 4 texels (nibble 0 = leftmost).
-        // The stride is rounded to an even number of halfwords because
-        // `upload_16bpp` moves whole words and rejects an odd pixel count;
-        // cell padding can otherwise leave an odd row (KENNEY_PIXEL lands
-        // on 63). The spare column stays zero.
+        // Pack 1bpp source → 4bpp VRAM texture one VRAM line at a time and upload each line
+        // as it is packed. Each 16-bit halfword holds 4 texels (nibble 0 = leftmost). The
+        // stride is rounded to an even number of halfwords because `upload_16bpp` moves whole
+        // words and rejects an odd pixel count; cell padding can otherwise leave an odd row
+        // (KENNEY_PIXEL lands on 63). The spare column stays zero. A line is at most
+        // `MAX_ATLAS_W_TEXELS / 4` halfwords, so the buffer is 128 bytes of stack where a
+        // whole-atlas buffer took up to 16 KiB and set the deepest stack of a program that
+        // uploads a font from a deep caller. The VRAM contents are the same.
         let halfwords_per_row = atlas_w.div_ceil(4).next_multiple_of(2);
         let total_halfwords = halfwords_per_row as usize * atlas_h as usize;
         assert!(
             total_halfwords <= Self::MAX_PACK_HALFWORDS,
-            "font atlas too large for stack buffer",
+            "font atlas too large",
         );
-        let mut packed = [0u16; Self::MAX_PACK_HALFWORDS];
-
-        for gi in 0..glyph_count {
-            let atlas_col = gi % glyphs_per_row;
-            let atlas_row = gi / glyphs_per_row;
-            let base_x = atlas_col * cell_w;
-            let base_y = atlas_row * glyph_h;
-            for row in 0..glyph_h as u8 {
+        let hpr = halfwords_per_row as usize;
+        let mut y: u16 = 0;
+        while y < atlas_h {
+            let mut line = [0u16; Self::LINE_HALFWORDS];
+            let atlas_row = y / glyph_h;
+            let row = (y % glyph_h) as u8;
+            let mut atlas_col: u16 = 0;
+            while atlas_col < glyphs_per_row {
+                let gi = atlas_row * glyphs_per_row + atlas_col;
+                if gi >= glyph_count {
+                    break;
+                }
                 let row_bits = font.glyph_row_packed(gi, row);
+                let base_x = atlas_col * cell_w;
                 for col in 0..glyph_w {
                     let bit = (row_bits >> col) & 1;
                     let x = base_x + col;
-                    let y = base_y + row as u16;
                     // 4 texels per halfword; pick nibble by x & 3.
-                    let hw_idx = y as usize * halfwords_per_row as usize + (x as usize / 4);
-                    let nibble_shift = (x & 3) * 4;
-                    packed[hw_idx] |= (bit as u16) << nibble_shift;
+                    line[x as usize / 4] |= (bit as u16) << ((x & 3) * 4);
                 }
+                atlas_col += 1;
             }
+            // A 4bpp texture uploads as a 16bpp rect: VRAM rect semantics expose the
+            // *halfword* footprint when depth is 4bpp, so the width is `halfwords_per_row`.
+            $upload_16bpp(
+                VramRect::new(tpage.x(), tpage.y() + y, halfwords_per_row, 1),
+                &line[..hpr],
+            );
+            y += 1;
         }
-
-        // upload_16bpp takes pixel count = w*h, which for a 4bpp
-        // texture uploaded as a 16bpp rect works out to
-        // halfwords_per_row × atlas_h halfwords = the 4bpp pixel
-        // count. Upload is by halfwords regardless of bit-depth;
-        // the GPU doesn't inspect bits inside words.
-        //
-        // VRAM rect semantics expose the *halfword* footprint when
-        // depth is 4bpp -- so width is `atlas_w / 4`, not `atlas_w`.
-        let vram_rect = VramRect::new(tpage.x(), tpage.y(), halfwords_per_row, atlas_h);
-        $upload_16bpp(vram_rect, &packed[..total_halfwords]);
 
         // Upload 2-entry CLUT: idx 0 = transparent, idx 1 = white.
         // The white texel will be tinted per-draw_call via the
@@ -869,21 +870,19 @@ impl FontAtlas {
     /// in 4bpp mode the effective horizontal texel range per page
     /// maps onto 64 VRAM halfwords = 64 × 4 = 256 texels).
     const MAX_ATLAS_W_TEXELS: u16 = 256;
-    /// Stack buffer for the packed 4bpp atlas. 8192 halfwords =
-    /// 16 KiB leaves real call-frame headroom inside the SDK's 32 KiB
-    /// minimum stack reserve while covering the common cases:
+    /// The largest atlas accepted, in halfwords: 8192 (16 KiB of VRAM), the bound the upload
+    /// had when it packed the whole atlas into a stack buffer of this size. It now packs one line
+    /// at a time ([`Self::LINE_HALFWORDS`]); the bound is kept so the accepted fonts are unchanged:
     /// - 128 glyphs at 8×8   (2048 hw)
     /// - 128 glyphs at 8×16  (4096 hw)
     /// - 64 glyphs  at 16×16 (4096 hw)
     /// - 128 glyphs at 12×16 (5040 hw)
     /// - 128 glyphs at 16×16 (8192 hw)
     /// - 64 glyphs  at 32×16 (8192 hw) -- the largest supported
-    ///
-    /// A full 32 KiB local is not safe: the linker guarantees 32 KiB for the
-    /// *whole* call stack, so the uploader's caller/interrupt frames would
-    /// cross into static RAM. Larger imports should use [`upload_fonts`] and
-    /// provide scratch storage with an explicitly audited lifetime.
     const MAX_PACK_HALFWORDS: usize = 8192;
+    /// Halfwords in one VRAM line of an atlas: [`Self::MAX_ATLAS_W_TEXELS`] at 4 texels a
+    /// halfword. The upload packs and sends one line at a time through a buffer of this size.
+    const LINE_HALFWORDS: usize = Self::MAX_ATLAS_W_TEXELS as usize / 4;
 
     /// Upload `font` as a 4bpp CLUT texture at `tpage`, with a
     /// 2-entry CLUT (transparent, white) at `clut`.
@@ -2297,5 +2296,100 @@ mod deferred_packet_tests {
             true
         }));
         assert_eq!(calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod line_upload_tests {
+    extern crate std;
+    use super::*;
+    use std::cell::RefCell;
+    use std::vec;
+    use std::vec::Vec;
+
+    std::thread_local! {
+        static VRAM: RefCell<Vec<u16>> = RefCell::new(vec![0; 1024 * 512]);
+    }
+
+    fn record(rect: VramRect, px: &[u16]) {
+        assert_eq!(px.len(), usize::from(rect.w) * usize::from(rect.h));
+        VRAM.with(|v| {
+            let mut v = v.borrow_mut();
+            for (i, p) in px.iter().enumerate() {
+                let x = usize::from(rect.x) + i % usize::from(rect.w);
+                let y = usize::from(rect.y) + i / usize::from(rect.w);
+                v[y * 1024 + x] = *p;
+            }
+        });
+    }
+
+    /// The atlas as the upload laid it out when it packed the whole atlas into one buffer.
+    fn whole_atlas(font: &BitmapFont) -> (u16, u16, Vec<u16>) {
+        let (glyphs_per_row, _, atlas_h, hpr) = font_atlas_dims(font);
+        let cell_w = cell_width(font);
+        let mut packed = vec![0u16; usize::from(hpr) * usize::from(atlas_h)];
+        for gi in 0..font.glyph_count {
+            let base_x = (gi % glyphs_per_row) * cell_w;
+            let base_y = (gi / glyphs_per_row) * font.glyph_h as u16;
+            for row in 0..font.glyph_h {
+                let bits = font.glyph_row_packed(gi, row);
+                for col in 0..font.glyph_w as u16 {
+                    let x = base_x + col;
+                    let y = base_y + u16::from(row);
+                    packed[usize::from(y) * usize::from(hpr) + usize::from(x / 4)] |=
+                        (((bits >> col) & 1) as u16) << ((x & 3) * 4);
+                }
+            }
+        }
+        (hpr, atlas_h, packed)
+    }
+
+    #[test]
+    fn line_by_line_upload_writes_the_whole_atlas_layout() {
+        let all: &[&BitmapFont] = &[
+            &fonts::BASIC_8X16,
+            &fonts::SPLEEN_5X8,
+            &fonts::SPLEEN_5X8_ITALIC,
+            &fonts::KENNEY_PIXEL,
+            &fonts::KENNEY_FUTURE,
+            &fonts::KENNEY_FUTURE_NARROW,
+            &fonts::ZEN_DOTS,
+            &fonts::ZEN_DOTS_DISPLAY,
+            &fonts::DRIPPY_SPACE,
+            &fonts::DRIPPY_SPACE_DISPLAY,
+            &fonts::BOXDRAW,
+            &fonts::EXT_LATIN,
+            &fonts::PRESS_START_2P,
+            &fonts::TINY5,
+            &fonts::SPACE_MONO,
+            &fonts::ORBITRON,
+            &fonts::BASIC,
+        ];
+        for font in all {
+            let (hpr, h, want) = whole_atlas(font);
+            if want.len() > FontAtlas::MAX_PACK_HALFWORDS {
+                continue;
+            }
+            VRAM.with(|v| v.borrow_mut().fill(0xffff));
+            let tpage = TexturePage::new(640, 0, TextureDepth::Bit4);
+            FontAtlas::upload_inline(font, tpage, Clut::new(960, 500), record);
+            VRAM.with(|v| {
+                let v = v.borrow();
+                for y in 0..usize::from(h) {
+                    let got = &v[y * 1024 + 640..y * 1024 + 640 + usize::from(hpr)];
+                    assert_eq!(got, &want[y * usize::from(hpr)..(y + 1) * usize::from(hpr)]);
+                    assert_eq!(
+                        v[y * 1024 + 640 + usize::from(hpr)],
+                        0xffff,
+                        "wrote past the atlas"
+                    );
+                }
+                assert_eq!(
+                    v[usize::from(h) * 1024 + 640],
+                    0xffff,
+                    "wrote below the atlas"
+                );
+            });
+        }
     }
 }
