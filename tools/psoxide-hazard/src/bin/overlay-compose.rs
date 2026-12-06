@@ -22,7 +22,7 @@ struct Spec<'a> {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.len() < 8 {
-        return Err("overlay-compose ELF NEW_DIRECTORY --header SECTION --resident SECTION --image NAME --id N --code SECTION --descriptor SYMBOL --sites SYMBOL --trap SYMBOL [--veneers SYMBOL] [--trampoline-words N] [--data SECTION] [--call WRAPPER:EXPORT] [--image ...] [--final-guard PATH]".into());
+        return Err("overlay-compose ELF NEW_DIRECTORY --header SECTION --resident SECTION --image NAME --id N --code SECTION --descriptor SYMBOL --sites SYMBOL --trap SYMBOL [--veneers SYMBOL] [--trampoline-words N] [--data SECTION] [--call WRAPPER:EXPORT] [--image ...] [--final-guard PATH] [--placement window|anywhere]".into());
     }
     let mut header = None;
     let mut resident = Vec::new();
@@ -30,6 +30,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut compact_sites = None;
     let mut compact_ranges = None;
     let mut compact_trap = None;
+    let mut placement = None;
     let mut specs: Vec<Spec<'_>> = Vec::new();
     let mut names = BTreeSet::new();
     let mut fields = args[2..].chunks_exact(2);
@@ -43,6 +44,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--compact-sites" if compact_sites.is_none() => compact_sites = Some(value),
             "--compact-ranges" if compact_ranges.is_none() => compact_ranges = Some(value),
             "--compact-trap" if compact_trap.is_none() => compact_trap = Some(value),
+            // Every image of one composition is placed the same way (the default window).
+            "--placement" if placement.is_none() => {
+                placement = Some(match value {
+                    "window" => overlay_pack::Placement::Window,
+                    "anywhere" => overlay_pack::Placement::Anywhere,
+                    _ => return Err("placement is window or anywhere".into()),
+                })
+            }
             "--image" => {
                 if value.is_empty()
                     || !value
@@ -107,7 +116,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut images = specs
         .iter()
         .map(|s| {
-            overlay_pack::pack_sized(
+            overlay_pack::pack_placed(
                 &elf,
                 s.id.ok_or("missing image id")?,
                 s.code.ok_or("missing image code")?,
@@ -116,7 +125,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &s.calls,
                 &s.pinned,
                 s.trampoline_words.unwrap_or(overlay_pack::TRAMPOLINE_WORDS),
+                placement.unwrap_or_default(),
             )
+            .map_err(|e| format!("{}: {e}", s.name))
         })
         .collect::<Result<Vec<_>, String>>()?;
     let compact = if compact_sites.is_some() || compact_ranges.is_some() || compact_trap.is_some() {
