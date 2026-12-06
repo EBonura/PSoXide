@@ -150,10 +150,9 @@ impl Packed {
         }
     }
 
-    /// The fields of key `k`, keys from `ks`.
+    /// The fields of the key that starts `bit` bits past `ks`.
     #[inline(always)]
-    unsafe fn key(&self, d: *const u8, ks: usize, k: usize) -> [u32; 4] {
-        let bit = k as u32 * self.stride;
+    unsafe fn at(&self, d: *const u8, ks: usize, bit: u32) -> [u32; 4] {
         // SAFETY: `tracks_fit` checked one word at every key's byte.
         let word = unsafe { u32_unaligned(d, ks + (bit >> 3) as usize) } >> (bit & 7);
         [
@@ -181,6 +180,97 @@ unsafe fn seg(d: *const u8, off: usize, r: usize, pos_q8: u32) -> (usize, i32, u
         } else {
             (i, (sp & 255) as i32, s + 1)
         }
+    }
+}
+
+/// The keys at segment `i` and `i + 1` of a packed track whose widths word is
+/// `widths` (4 bits a field) and keys start at `ks`, with `base` added and
+/// shifted left by `shift`, interpolated at `f`; and the byte after the track.
+#[inline(always)]
+unsafe fn packed_rot_keys(
+    d: *const u8,
+    base: [i32; 4],
+    shift: u32,
+    widths: u32,
+    ks: usize,
+    i: usize,
+    f: i32,
+    nk: usize,
+) -> ([i32; 4], usize) {
+    let packed = Packed::new([
+        widths & 15,
+        (widths >> 4) & 15,
+        (widths >> 8) & 15,
+        widths >> 12,
+    ]);
+    let ex = |k: [u32; 4]| -> [i32; 4] {
+        [
+            (base[0] + k[0] as i32) << shift,
+            (base[1] + k[1] as i32) << shift,
+            (base[2] + k[2] as i32) << shift,
+            (base[3] + k[3] as i32) << shift,
+        ]
+    };
+    let bit = i as u32 * packed.stride;
+    // SAFETY: `tracks_fit` checked one word at every key's byte.
+    let (a, c) = unsafe {
+        (
+            ex(packed.at(d, ks, bit)),
+            ex(packed.at(d, ks, bit + packed.stride)),
+        )
+    };
+    (lerp4(a, c, f), ks + packed_key_bytes(nk, packed.stride))
+}
+
+/// A packed keyed rotation of 8-bit keys at `p` (base, widths, keys) at
+/// segment `i`, fraction `f`, `nk` keys: the rotation and the byte after the
+/// track. Kept out of line so `decode_with` keeps its small frame.
+#[inline(never)]
+unsafe fn packed_rot8(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([i32; 4], usize) {
+    // SAFETY: `tracks_fit` checked the header and every key word.
+    unsafe {
+        let base = [
+            i8_at(d, p),
+            i8_at(d, p + 1),
+            i8_at(d, p + 2),
+            i8_at(d, p + 3),
+        ];
+        packed_rot_keys(d, base, 5, u16_at(d, p + 4), p + 6, i, f, nk)
+    }
+}
+
+/// [`packed_rot8`] for 12-bit keys.
+#[inline(never)]
+unsafe fn packed_rot12(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([i32; 4], usize) {
+    // SAFETY: `tracks_fit` checked the header and every key word.
+    unsafe {
+        let b = read12(d, p);
+        let base = [b[0] >> 1, b[1] >> 1, b[2] >> 1, b[3] >> 1];
+        packed_rot_keys(d, base, 1, u16_at(d, p + 6), p + 8, i, f, nk)
+    }
+}
+
+/// A packed keyed translation whose base is at `p`: the translation and the
+/// byte after the track. Out of line like [`packed_rot8`].
+#[inline(never)]
+unsafe fn packed_pos(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([i32; 3], usize) {
+    // SAFETY: `tracks_fit` checked the header and every key word.
+    unsafe {
+        let base = [i16_at(d, p), i16_at(d, p + 2), i16_at(d, p + 4)];
+        let widths = u16_at(d, p + 6);
+        let ks = p + 8;
+        let packed = Packed::new([widths & 31, (widths >> 5) & 31, (widths >> 10) & 31, 0]);
+        let bit = i as u32 * packed.stride;
+        let a = packed.at(d, ks, bit);
+        let c = packed.at(d, ks, bit + packed.stride);
+        (
+            [
+                base[0] + a[0] as i32 + (((c[0] as i32 - a[0] as i32) * f) >> 8),
+                base[1] + a[1] as i32 + (((c[1] as i32 - a[1] as i32) * f) >> 8),
+                base[2] + a[2] as i32 + (((c[2] as i32 - a[2] as i32) * f) >> 8),
+            ],
+            ks + packed_key_bytes(nk, packed.stride),
+        )
     }
 }
 
@@ -579,19 +669,6 @@ impl Model {
             let modes = off + CLIP_HEADER;
             let mut p = (modes + nb + 1) & !1;
             let mut loaded = usize::MAX;
-            // Each rate's segment position, computed the first time a track
-            // of that rate needs it (a key count of 0 marks "not yet").
-            let mut rates = [(0usize, 0i32, 0usize); RATE_COUNT];
-            let mut rate = |r: usize| {
-                let cached = *rates.get_unchecked(r);
-                if cached.2 != 0 {
-                    cached
-                } else {
-                    let fresh = seg(d, off, r, pos_q8);
-                    *rates.get_unchecked_mut(r) = fresh;
-                    fresh
-                }
-            };
             for b in 0..nb {
                 let mode = u8_at(d, modes + b);
                 let rc = (mode & 7) as usize;
@@ -608,44 +685,16 @@ impl Model {
                         q
                     }
                 } else if mode & 0x80 != 0 {
-                    let (i, f, nk) = rate(rc);
-                    let (base, widths, ks, shift) = if hi {
-                        let b = read12(d, p);
-                        (
-                            [b[0] >> 1, b[1] >> 1, b[2] >> 1, b[3] >> 1],
-                            u16_at(d, p + 6),
-                            p + 8,
-                            1,
-                        )
+                    let (i, f, nk) = seg(d, off, rc, pos_q8);
+                    let (q, next) = if hi {
+                        packed_rot12(d, p, i, f, nk)
                     } else {
-                        let b = [
-                            i8_at(d, p),
-                            i8_at(d, p + 1),
-                            i8_at(d, p + 2),
-                            i8_at(d, p + 3),
-                        ];
-                        (b, u16_at(d, p + 4), p + 6, 5)
+                        packed_rot8(d, p, i, f, nk)
                     };
-                    let packed = Packed::new([
-                        widths & 15,
-                        (widths >> 4) & 15,
-                        (widths >> 8) & 15,
-                        widths >> 12,
-                    ]);
-                    let ex = |k: [u32; 4]| -> [i32; 4] {
-                        [
-                            (base[0] + k[0] as i32) << shift,
-                            (base[1] + k[1] as i32) << shift,
-                            (base[2] + k[2] as i32) << shift,
-                            (base[3] + k[3] as i32) << shift,
-                        ]
-                    };
-                    let a = ex(packed.key(d, ks, i));
-                    let c = ex(packed.key(d, ks, i + 1));
-                    p = ks + packed_key_bytes(nk, packed.stride);
-                    lerp4(a, c, f)
+                    p = next;
+                    q
                 } else if !hi {
-                    let (i, f, nk) = rate(rc);
+                    let (i, f, nk) = seg(d, off, rc, pos_q8);
                     let kb = u8_at(d, p + 4) as usize;
                     // `tracks_fit` rejects `kb > 4`, so a model that got this far
                     // has `w <= 8` and the field shifts below cannot overflow.
@@ -672,7 +721,7 @@ impl Model {
                     p = ks + nk * kb;
                     lerp4(ex(wa), ex(wb), f)
                 } else {
-                    let (i, f, nk) = rate(rc);
+                    let (i, f, nk) = seg(d, off, rc, pos_q8);
                     let q = lerp4(read12(d, p + i * 6), read12(d, p + i * 6 + 6), f);
                     p += nk * 6;
                     q
@@ -689,18 +738,11 @@ impl Model {
                     let widths = u16_at(d, p + 6);
                     let kb = (widths & 0xff) as usize;
                     let ks = p + 8;
-                    let (i, f, nk) = rate(pc);
+                    let (i, f, nk) = seg(d, off, pc, pos_q8);
                     if widths & 0x8000 != 0 {
-                        let packed =
-                            Packed::new([widths & 31, (widths >> 5) & 31, (widths >> 10) & 31, 0]);
-                        let a = packed.key(d, ks, i);
-                        let c = packed.key(d, ks, i + 1);
-                        p = ks + packed_key_bytes(nk, packed.stride);
-                        [
-                            base[0] + a[0] as i32 + (((c[0] as i32 - a[0] as i32) * f) >> 8),
-                            base[1] + a[1] as i32 + (((c[1] as i32 - a[1] as i32) * f) >> 8),
-                            base[2] + a[2] as i32 + (((c[2] as i32 - a[2] as i32) * f) >> 8),
-                        ]
+                        let (v, next) = packed_pos(d, p, i, f, nk);
+                        p = next;
+                        v
                     } else if kb == 6 {
                         p = ks + nk * 6;
                         let a = [
