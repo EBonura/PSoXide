@@ -299,6 +299,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(crate) fn disable_channel(&mut self, p: usize, c: usize) {
         for l in 0..LAYERS {
             self.free_layer(p, c, l);
@@ -712,6 +713,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(crate) fn free_layer(&mut self, p: usize, c: usize, l: usize) {
         if self.players[p].channels[c].layers[l].alloc {
             self.layer_disable(owner(p, c, l));
@@ -720,6 +722,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(crate) fn layer_disable(&mut self, o: u16) {
         let (p, c, l) = unpack(o);
         if self.players[p].finished {

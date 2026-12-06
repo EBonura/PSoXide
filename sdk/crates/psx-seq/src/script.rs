@@ -26,6 +26,7 @@ pub(crate) const ARGS: [u8; 80] = [
 
 /// Read one byte (reads past the end give `0xFF`, which ends a script).
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn rd8(code: &[u8], s: &mut Script) -> u8 {
     let v = code.get(s.pc as usize).copied().unwrap_or(OP_END);
     s.pc = s.pc.wrapping_add(1);
