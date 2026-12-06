@@ -23,8 +23,9 @@
 //!
 //! Layout (little endian): u16 n_bones, u16 n_clips, u8 parent[n] (0xff
 //! root), pad to 2, i16 bind_t[n][3] (Q2), pad to 4, u32 clip_off[clip_count];
-//! clip: u16 n_int, u8 flags, u8 qfmt(=3), u16 seg[7], u16 factor_q15[7],
-//! u8 mode[n], pad to 2, then byte-packed tracks.
+//! clip (at an even offset when [`CLIP_PACKED`]): u16 n_int, u8 flags,
+//! u8 qfmt(=3), u16 seg[7], u16 factor_q15[7], u8 mode[n], pad to 2, then
+//! byte-packed tracks.
 
 #![allow(missing_docs, clippy::needless_range_loop)]
 
@@ -32,6 +33,9 @@ use core::ptr;
 
 pub const RATE_COUNT: usize = 7;
 const CLIP_HEADER: usize = 4 + 2 * RATE_COUNT * 2;
+/// Clip flags bit: some track of the clip is packed. A clip without it holds
+/// only the forms from before packed keys and decodes exactly as before.
+pub const CLIP_PACKED: u8 = 0x80;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -78,6 +82,20 @@ unsafe fn i16_at(d: *const u8, o: usize) -> i32 {
 unsafe fn u32_unaligned(d: *const u8, o: usize) -> u32 {
     // SAFETY: the caller guarantees the bytes read are inside the blob.
     unsafe { ptr::read_unaligned(d.add(o).cast::<u32>()) }
+}
+
+/// The `u16` at even offset `o` of a blob at an even address.
+#[inline(always)]
+unsafe fn u16_even(d: *const u8, o: usize) -> u32 {
+    // SAFETY: the caller guarantees the read is inside the blob and that
+    // `d + o` is even.
+    unsafe { u16::from_le(d.add(o).cast::<u16>().read()) as u32 }
+}
+/// [`u16_even`] as `i16`.
+#[inline(always)]
+unsafe fn i16_even(d: *const u8, o: usize) -> i32 {
+    // SAFETY: as `u16_even`.
+    unsafe { i16::from_le(d.add(o).cast::<i16>().read()) as i32 }
 }
 
 #[inline(always)]
@@ -183,6 +201,17 @@ unsafe fn seg(d: *const u8, off: usize, r: usize, pos_q8: u32) -> (usize, i32, u
     }
 }
 
+/// Packed key fields `k` added to `base` and shifted left by `shift`.
+#[inline(always)]
+fn rebase(k: [u32; 4], base: [i32; 4], shift: u32) -> [i32; 4] {
+    [
+        (base[0] + k[0] as i32) << shift,
+        (base[1] + k[1] as i32) << shift,
+        (base[2] + k[2] as i32) << shift,
+        (base[3] + k[3] as i32) << shift,
+    ]
+}
+
 /// The keys at segment `i` and `i + 1` of a packed track whose widths word is
 /// `widths` (4 bits a field) and keys start at `ks`, with `base` added and
 /// shifted left by `shift`, interpolated at `f`; and the byte after the track.
@@ -203,20 +232,12 @@ unsafe fn packed_rot_keys(
         (widths >> 8) & 15,
         widths >> 12,
     ]);
-    let ex = |k: [u32; 4]| -> [i32; 4] {
-        [
-            (base[0] + k[0] as i32) << shift,
-            (base[1] + k[1] as i32) << shift,
-            (base[2] + k[2] as i32) << shift,
-            (base[3] + k[3] as i32) << shift,
-        ]
-    };
     let bit = i as u32 * packed.stride;
     // SAFETY: `tracks_fit` checked one word at every key's byte.
     let (a, c) = unsafe {
         (
-            ex(packed.at(d, ks, bit)),
-            ex(packed.at(d, ks, bit + packed.stride)),
+            rebase(packed.at(d, ks, bit), base, shift),
+            rebase(packed.at(d, ks, bit + packed.stride), base, shift),
         )
     };
     (lerp4(a, c, f), ks + packed_key_bytes(nk, packed.stride))
@@ -224,8 +245,8 @@ unsafe fn packed_rot_keys(
 
 /// A packed keyed rotation of 8-bit keys at `p` (base, widths, keys) at
 /// segment `i`, fraction `f`, `nk` keys: the rotation and the byte after the
-/// track. Kept out of line so `decode_with` keeps its small frame.
-#[inline(never)]
+/// track.
+#[inline(always)]
 unsafe fn packed_rot8(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([i32; 4], usize) {
     // SAFETY: `tracks_fit` checked the header and every key word.
     unsafe {
@@ -240,7 +261,7 @@ unsafe fn packed_rot8(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([
 }
 
 /// [`packed_rot8`] for 12-bit keys.
-#[inline(never)]
+#[inline(always)]
 unsafe fn packed_rot12(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([i32; 4], usize) {
     // SAFETY: `tracks_fit` checked the header and every key word.
     unsafe {
@@ -250,28 +271,45 @@ unsafe fn packed_rot12(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> (
     }
 }
 
-/// A packed keyed translation whose base is at `p`: the translation and the
-/// byte after the track. Out of line like [`packed_rot8`].
-#[inline(never)]
-unsafe fn packed_pos(d: *const u8, p: usize, i: usize, f: i32, nk: usize) -> ([i32; 3], usize) {
-    // SAFETY: `tracks_fit` checked the header and every key word.
+/// [`seg`] forced in line, with halfword loads, for [`Model::decode_packed`].
+/// `seg` stays as it was for [`Model::decode_unpacked`].
+#[inline(always)]
+unsafe fn seg_inline(d: *const u8, off: usize, r: usize, pos_q8: u32) -> (usize, i32, usize) {
+    // SAFETY: as in `seg`; a packed clip's header is at an even address
+    // (`tracks_fit`).
     unsafe {
-        let base = [i16_at(d, p), i16_at(d, p + 2), i16_at(d, p + 4)];
-        let widths = u16_at(d, p + 6);
-        let ks = p + 8;
-        let packed = Packed::new([widths & 31, (widths >> 5) & 31, (widths >> 10) & 31, 0]);
-        let bit = i as u32 * packed.stride;
-        let a = packed.at(d, ks, bit);
-        let c = packed.at(d, ks, bit + packed.stride);
-        (
-            [
-                base[0] + a[0] as i32 + (((c[0] as i32 - a[0] as i32) * f) >> 8),
-                base[1] + a[1] as i32 + (((c[1] as i32 - a[1] as i32) * f) >> 8),
-                base[2] + a[2] as i32 + (((c[2] as i32 - a[2] as i32) * f) >> 8),
-            ],
-            ks + packed_key_bytes(nk, packed.stride),
-        )
+        let s = u16_even(d, off + 4 + r * 2) as usize;
+        let factor = u16_even(d, off + 4 + RATE_COUNT * 2 + r * 2);
+        let sp = (pos_q8 * factor) >> 15;
+        let i = (sp >> 8) as usize;
+        if i >= s {
+            (s.saturating_sub(1), 256, s + 1)
+        } else {
+            (i, (sp & 255) as i32, s + 1)
+        }
     }
+}
+
+/// A range-reduced 8-bit rotation key: fields of `w` bits in `word` added to
+/// `base`, shifted to the 12-bit scale.
+#[inline(always)]
+fn rot8_key(word: u32, base: [i32; 4], w: u32, mask: u32) -> [i32; 4] {
+    [
+        (base[0] + (word & mask) as i32) << 5,
+        (base[1] + ((word >> w) & mask) as i32) << 5,
+        (base[2] + ((word >> (2 * w)) & mask) as i32) << 5,
+        (base[3] + ((word >> (3 * w)) & mask) as i32) << 5,
+    ]
+}
+
+/// A range-reduced translation key: three fields of `w` bits in `word`.
+#[inline(always)]
+fn pos_key(word: u32, w: u32, mask: u32) -> [i32; 3] {
+    [
+        (word & mask) as i32,
+        ((word >> w) & mask) as i32,
+        ((word >> (2 * w)) & mask) as i32,
+    ]
 }
 
 #[inline(always)]
@@ -472,6 +510,14 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
             return false;
         }
         let segments = |rate: usize| u16_at(off + 4 + rate * 2);
+        // Only a flagged clip may hold packed tracks: the other body does not
+        // know them.
+        let packed_clip = d[off + 2] & CLIP_PACKED != 0;
+        // Its decoder reads the header and the bind table with halfword
+        // loads: the blob and the clip must start at even addresses.
+        if packed_clip && (d.as_ptr() as usize | off) & 1 != 0 {
+            return false;
+        }
         let mut p = (modes + n_bones + 1) & !1;
         for b in 0..n_bones {
             let mode = d[modes + b] as usize;
@@ -481,6 +527,9 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                 p = p.saturating_add(if hi { 6 } else { 4 });
                 p
             } else if mode & 0x80 != 0 {
+                if !packed_clip {
+                    return false;
+                }
                 // Packed: base (4 or 6 bytes), u16 widths, keys.
                 let header = if hi { 8 } else { 6 };
                 if p.saturating_add(header) > len {
@@ -531,6 +580,9 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                 p = p.saturating_add(6);
                 p
             } else if p.saturating_add(8) <= len && u16_at(p + 6) & 0x8000 != 0 {
+                if !packed_clip {
+                    return false;
+                }
                 let widths = u16_at(p + 6) as u32;
                 let w = [widths & 31, (widths >> 5) & 31, (widths >> 10) & 31];
                 if w.iter().any(|&x| x > 16) || w.iter().sum::<u32>() > 32 {
@@ -651,9 +703,24 @@ impl Model {
     }
 
     /// [`Model::decode`] with a local controller rotation on one bone.
-    /// `out` must hold at least `n_bones` entries.
-    #[inline(never)]
+    /// `out` must hold at least `n_bones` entries. The clip's header says
+    /// once whether any of its tracks is packed; a clip without runs
+    /// [`Model::decode_unpacked`], the decoder from before packed keys, and
+    /// only a clip with them pays for reading them.
+    #[inline(always)]
     pub fn decode_with(&self, clip: usize, pos_q8: u32, jaw: &Jaw, out: &mut [Affine]) {
+        // SAFETY: `tracks_fit` checked every clip's header is in the blob.
+        if unsafe { u8_at(self.d, self.clip_off(clip) + 2) } & CLIP_PACKED as u32 != 0 {
+            self.decode_packed(clip, pos_q8, jaw, out)
+        } else {
+            self.decode_unpacked(clip, pos_q8, jaw, out)
+        }
+    }
+
+    /// [`Model::decode_with`] for a clip whose [`CLIP_PACKED`] flag is clear:
+    /// no track in it is packed (`tracks_fit` rejects one that is).
+    #[inline(never)]
+    fn decode_unpacked(&self, clip: usize, pos_q8: u32, jaw: &Jaw, out: &mut [Affine]) {
         let off = self.clip_off(clip);
         // SAFETY: `Model::new` ran `tracks_fit`, which follows this same walk
         // for every clip and bounds each read below for any `pos_q8` (`seg`
@@ -684,15 +751,6 @@ impl Model {
                         p += 4;
                         q
                     }
-                } else if mode & 0x80 != 0 {
-                    let (i, f, nk) = seg(d, off, rc, pos_q8);
-                    let (q, next) = if hi {
-                        packed_rot12(d, p, i, f, nk)
-                    } else {
-                        packed_rot8(d, p, i, f, nk)
-                    };
-                    p = next;
-                    q
                 } else if !hi {
                     let (i, f, nk) = seg(d, off, rc, pos_q8);
                     let kb = u8_at(d, p + 4) as usize;
@@ -735,16 +793,10 @@ impl Model {
                     v
                 } else {
                     let base = [i16_at(d, p), i16_at(d, p + 2), i16_at(d, p + 4)];
-                    let widths = u16_at(d, p + 6);
-                    let kb = (widths & 0xff) as usize;
+                    let kb = u8_at(d, p + 6) as usize;
                     let ks = p + 8;
                     let (i, f, nk) = seg(d, off, pc, pos_q8);
-                    if widths & 0x8000 != 0 {
-                        let (v, next) = packed_pos(d, p, i, f, nk);
-                        p = next;
-                        v
-                    } else if kb == 6 {
-                        p = ks + nk * 6;
+                    let v = if kb == 6 {
                         let a = [
                             i16_at(d, ks + i * 6) & 0xffff,
                             i16_at(d, ks + i * 6 + 2) & 0xffff,
@@ -771,7 +823,6 @@ impl Model {
                         let mask = (1u32 << w) - 1;
                         let wa = u32_unaligned(d, ks + i * kb);
                         let wb = u32_unaligned(d, ks + (i + 1) * kb);
-                        p = ks + nk * kb;
                         let ex = |word: u32| {
                             [
                                 (word & mask) as i32,
@@ -785,7 +836,9 @@ impl Model {
                             base[1] + a[1] + (((c[1] - a[1]) * f) >> 8),
                             base[2] + a[2] + (((c[2] - a[2]) * f) >> 8),
                         ]
-                    }
+                    };
+                    p = ks + nk * kb;
+                    v
                 };
                 let q = if b == jaw.bone {
                     if jaw.post {
@@ -800,6 +853,159 @@ impl Model {
                 let parent = u8_at(d, 4 + b) as usize;
                 // Parents precede children (checked when the HMD8 loads) and
                 // `out` holds `nb` bones (checked above).
+                if parent == 0xff {
+                    *out.get_unchecked_mut(b) = Affine { r, _pad: 0, t };
+                } else {
+                    let pa = *out.get_unchecked(parent);
+                    if loaded != parent {
+                        load_rot(&pa.r);
+                        loaded = parent;
+                    }
+                    compose_loaded(&pa, &r, t, out.get_unchecked_mut(b));
+                }
+            }
+        }
+    }
+
+    /// [`Model::decode_with`] for a clip whose [`CLIP_PACKED`] flag is set:
+    /// every track form, packed ones read in place.
+    #[inline(never)]
+    fn decode_packed(&self, clip: usize, pos_q8: u32, jaw: &Jaw, out: &mut [Affine]) {
+        let off = self.clip_off(clip);
+        // SAFETY: `Model::new` ran `tracks_fit`, which follows this same walk
+        // for every clip and bounds each read below for any `pos_q8` (`seg`
+        // clamps the key index to the segment count it checked). Parents
+        // precede children (checked by `new`) and `out` holds `nb` bones
+        // (checked below), so the unchecked `out` accesses are in bounds.
+        // Everything below is forced in line (no closures, no calls but the
+        // GTE ones), so the frame does not hang on what the optimiser picks.
+        unsafe {
+            let d = self.d;
+            let nb = self.n_bones;
+            if out.len() < nb {
+                return;
+            }
+            let modes = off + CLIP_HEADER;
+            let mut p = (modes + nb + 1) & !1;
+            let mut loaded = usize::MAX;
+            for b in 0..nb {
+                let mode = u8_at(d, modes + b);
+                let rc = (mode & 7) as usize;
+                let pc = ((mode >> 3) & 7) as usize;
+                let hi = mode & 0x40 != 0;
+                let q = if rc == 7 {
+                    if hi {
+                        let q = read12(d, p);
+                        p += 6;
+                        q
+                    } else {
+                        let q = read8(d, p);
+                        p += 4;
+                        q
+                    }
+                } else {
+                    let (i, f, nk) = seg_inline(d, off, rc, pos_q8);
+                    if mode & 0x80 != 0 {
+                        let (q, next) = if hi {
+                            packed_rot12(d, p, i, f, nk)
+                        } else {
+                            packed_rot8(d, p, i, f, nk)
+                        };
+                        p = next;
+                        q
+                    } else if !hi {
+                        // `tracks_fit` rejects `kb > 4`, so `w <= 8`.
+                        let kb = u8_at(d, p + 4) as usize;
+                        let w = (kb as u32) << 1;
+                        let mask = (1u32 << w) - 1;
+                        let base = [
+                            i8_at(d, p),
+                            i8_at(d, p + 1),
+                            i8_at(d, p + 2),
+                            i8_at(d, p + 3),
+                        ];
+                        let ks = p + 6;
+                        let a = rot8_key(u32_unaligned(d, ks + i * kb), base, w, mask);
+                        let c = rot8_key(u32_unaligned(d, ks + (i + 1) * kb), base, w, mask);
+                        p = ks + nk * kb;
+                        lerp4(a, c, f)
+                    } else {
+                        let q = lerp4(read12(d, p + i * 6), read12(d, p + i * 6 + 6), f);
+                        p += nk * 6;
+                        q
+                    }
+                };
+                let t = if pc == 7 {
+                    // The bind table is at an even offset (`layout`) of a
+                    // blob at an even address (`tracks_fit`, packed clip).
+                    let o = self.bind_off + b * 6;
+                    [i16_even(d, o), i16_even(d, o + 2), i16_even(d, o + 4)]
+                } else if pc == 6 {
+                    let v = [i16_at(d, p), i16_at(d, p + 2), i16_at(d, p + 4)];
+                    p += 6;
+                    v
+                } else {
+                    let base = [i16_at(d, p), i16_at(d, p + 2), i16_at(d, p + 4)];
+                    let widths = u16_at(d, p + 6);
+                    let kb = (widths & 0xff) as usize;
+                    let ks = p + 8;
+                    let (i, f, nk) = seg_inline(d, off, pc, pos_q8);
+                    let (a, c) = if widths & 0x8000 != 0 {
+                        let packed =
+                            Packed::new([widths & 31, (widths >> 5) & 31, (widths >> 10) & 31, 0]);
+                        let bit = i as u32 * packed.stride;
+                        let a = packed.at(d, ks, bit);
+                        let c = packed.at(d, ks, bit + packed.stride);
+                        p = ks + packed_key_bytes(nk, packed.stride);
+                        (
+                            [a[0] as i32, a[1] as i32, a[2] as i32],
+                            [c[0] as i32, c[1] as i32, c[2] as i32],
+                        )
+                    } else if kb == 6 {
+                        p = ks + nk * 6;
+                        (
+                            [
+                                i16_at(d, ks + i * 6) & 0xffff,
+                                i16_at(d, ks + i * 6 + 2) & 0xffff,
+                                i16_at(d, ks + i * 6 + 4) & 0xffff,
+                            ],
+                            [
+                                i16_at(d, ks + i * 6 + 6) & 0xffff,
+                                i16_at(d, ks + i * 6 + 8) & 0xffff,
+                                i16_at(d, ks + i * 6 + 10) & 0xffff,
+                            ],
+                        )
+                    } else {
+                        let w: u32 = if kb == 2 {
+                            5
+                        } else if kb == 3 {
+                            8
+                        } else {
+                            10
+                        };
+                        let mask = (1u32 << w) - 1;
+                        let a = pos_key(u32_unaligned(d, ks + i * kb), w, mask);
+                        let c = pos_key(u32_unaligned(d, ks + (i + 1) * kb), w, mask);
+                        p = ks + nk * kb;
+                        (a, c)
+                    };
+                    [
+                        base[0] + a[0] + (((c[0] - a[0]) * f) >> 8),
+                        base[1] + a[1] + (((c[1] - a[1]) * f) >> 8),
+                        base[2] + a[2] + (((c[2] - a[2]) * f) >> 8),
+                    ]
+                };
+                // In line: a call here, even one a decode, makes the
+                // loop save its registers around it on every bone.
+                let q = if b == jaw.bone {
+                    // One product for both orders.
+                    let (a, c) = if jaw.post { (q, jaw.q) } else { (jaw.q, q) };
+                    quat_mul(a, c)
+                } else {
+                    q
+                };
+                let r = crate::quat::to_matrix(q, true);
+                let parent = u8_at(d, 4 + b) as usize;
                 if parent == 0xff {
                     *out.get_unchecked_mut(b) = Affine { r, _pad: 0, t };
                 } else {

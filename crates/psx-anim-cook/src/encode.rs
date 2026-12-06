@@ -484,9 +484,9 @@ fn packed_pos(t: &Track) -> Option<Vec<u8>> {
 }
 
 /// One bone's serialized tracks for a qfmt 3 clip with packed keys: the
-/// smaller of the packed and range-reduced form for each keyed track, and
-/// whether the rotation is packed (mode bit 7).
-fn write_track_packed(o: &mut Vec<u8>, t: &Track) -> bool {
+/// smaller of the packed and range-reduced form for each keyed track; whether
+/// the rotation is packed (mode bit 7) and whether the translation is.
+fn write_track_packed(o: &mut Vec<u8>, t: &Track) -> (bool, bool) {
     let mut rot = Vec::new();
     write_rot(&mut rot, t);
     let mut rot_packed = false;
@@ -499,13 +499,15 @@ fn write_track_packed(o: &mut Vec<u8>, t: &Track) -> bool {
     o.extend_from_slice(&rot);
     let mut pos = Vec::new();
     write_pos(&mut pos, t);
+    let mut pos_packed = false;
     if (t.pc as usize) < N_RATES {
         if let Some(p) = packed_pos(t).filter(|p| p.len() < pos.len()) {
             pos = p;
+            pos_packed = true;
         }
     }
     o.extend_from_slice(&pos);
-    rot_packed
+    (rot_packed, pos_packed)
 }
 
 const CLIP_HEADER_BYTES: usize = hma_dec::CLIP_HEADER;
@@ -1013,6 +1015,7 @@ pub fn encode(sk: &Skeleton, clips: &[&dyn ClipSource], bones: &[usize], o: Opts
         }
         // serialize clip
         blob.extend_from_slice(&(n_int as u16).to_le_bytes());
+        let flags_at = blob.len();
         blob.push(if clip.looping() { 1 } else { 0 } | if o.cubic { 2 } else { 0 });
         blob.push(o.qfmt);
         for r in 0..N_RATES {
@@ -1025,12 +1028,15 @@ pub fn encode(sk: &Skeleton, clips: &[&dyn ClipSource], bones: &[usize], o: Opts
         let mut track_data = Vec::new();
         let mut legacy_tracks = 0usize;
         for t in &tracks {
-            let rot_packed = if packed {
+            let (rot_packed, pos_packed) = if packed {
                 write_track_packed(&mut track_data, t)
             } else {
                 write_track(&mut track_data, t, o.qfmt);
-                false
+                (false, false)
             };
+            if rot_packed || pos_packed {
+                blob[flags_at] |= hma_dec::CLIP_PACKED;
+            }
             legacy_tracks += track_bytes(t, o.qfmt);
             blob.push(
                 t.rc | (t.pc << 3)

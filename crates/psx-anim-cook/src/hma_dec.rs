@@ -9,7 +9,7 @@
 //!
 //!   model:  u16 n_bones, u16 n_clips, u8 parent[n_bones] (0xff root), pad,
 //!           i16 bind_t[n_bones][3], u32 clip_off[n_clips] (from model start)
-//!   clip:   u16 n_int, u8 flags (bit0 loop), u8 qfmt (0 i8x4, 1 12-bit x4, 2 i16x4),
+//!   clip:   u16 n_int, u8 flags (bit0 loop, bit1 cubic, bit7 packed tracks), u8 qfmt (0 i8x4, 1 12-bit x4, 2 i16x4),
 //!           u16 seg[7], u16 factor_q15[7], u8 mode[n_bones], pad,
 //!           then per bone: rotation keys, then translation keys (i16x3)
 //!   mode:   bits0-2 rotation rate (0..6 keyed, 7 = one key),
@@ -100,6 +100,10 @@ pub fn read_quat(d: &[u8], o: usize, qfmt: u8) -> [i32; 4] {
     }
 }
 
+/// Clip flags bit: some track of the clip is packed. The PS1 decoder takes
+/// its packed-aware body only for these clips and rejects packed tracks
+/// elsewhere.
+pub const CLIP_PACKED: u8 = 0x80;
 /// Mode bit of a packed keyed rotation.
 pub const MODE_PACKED: u8 = 0x80;
 /// Bit of a keyed translation's width word that marks the packed form.
