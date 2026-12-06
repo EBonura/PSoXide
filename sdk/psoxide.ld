@@ -203,8 +203,10 @@ SECTIONS {
        over the stored copies; its load address (which nothing reads) follows them, so no two
        sections share load addresses and the link keeps its section checks. A program whose
        overlays run over a host buffer (psoxide-overlay.ld, `.bss.overlay_host`) has the host
-       and its overlays there instead, and .bss after them. */
-    .bss (DEFINED(__overlay_host_bytes) && __overlay_host_bytes ? __overlay_end : __data_end) (NOLOAD) : AT(__load_end) {
+       and its overlays there instead, and .bss after them; a further host a later script lays
+       at `__overlay_end` moves .bss past itself through `__overlay_tail_end` (psoxide-overlay.ld). */
+    .bss (DEFINED(__overlay_tail_end) ? __overlay_tail_end
+          : DEFINED(__overlay_host_bytes) && __overlay_host_bytes ? __overlay_end : __data_end) (NOLOAD) : AT(__load_end) {
         __bss_start = .;
         *(.bss .bss.*);
         *(COMMON);

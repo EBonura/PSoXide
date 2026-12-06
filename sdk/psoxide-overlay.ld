@@ -56,6 +56,14 @@
  * (OVERLAY_VMA when set); mkisopsx accepts an overlay from the owner's stored core on, where a
  * switch loads only dead bytes. sdk/examples/hello-core-overlay builds both ways.
  *
+ * A second host: a program with code that runs over another of its buffers (a load-time
+ * overlay over a scratch nothing uses during the load) can lay one more OVERLAY right after
+ * these, in a script INSERTed before .bss after this one: the buffer in a section of its own as
+ * one member, the code as another, at `__overlay_end`, then `__overlay_tail_end = .;`. psoxide.ld
+ * starts .bss there instead of at `__overlay_end` (redefining `__overlay_end` would not
+ * converge), and `_start` zeroes it with the rest, from `__overlay_vma`. The same rules apply to
+ * that code as to the overlays here: written out with `psx-exe --overlay`, scanned for hazards.
+ *
  * The overlay's code is not in the EXE, so psoxide-pgo's hazard patcher never sees it, and the
  * SDK's delay-slot flags can leave a load-delay hazard in it as anywhere else (Half-Life's menu
  * had two). Detection is the rule: run `hazard-scan --raw <OVERLAY_VMA> <file>` and `check-mfc0
