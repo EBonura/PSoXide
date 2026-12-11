@@ -755,6 +755,19 @@ fn build() -> BTreeMap<u32, V2Entry> {
             b.put(id + 1, format!("cd_seek_{place}_{method}_detail"), ["shift_plus_128", "failures", "hblanks_div16"]);
         }
     }
+    // v2.25: background chunk read, cancel, error path (cd_prefetch.rs).
+    for (k, ms) in [0u32, 5, 20, 50].into_iter().enumerate() {
+        b.put(0xAC0 + 2 * k as u32, format!("cd_prefetch_busy_{ms}ms"), ["right", "hblanks_div16", "end"]);
+        b.put(0xAC1 + 2 * k as u32, format!("cd_prefetch_busy_{ms}ms_cost"), ["begin_hblanks", "polls", "longest_poll_hblanks"]);
+    }
+    b.put(0xAC8, "cd_prefetch_masked", ["right", "hblanks_div16", "end"]);
+    b.put(0xAC9, "cd_prefetch_masked_cost", ["begin_hblanks", "polls", "longest_poll_hblanks"]);
+    for (k, when) in ["read", "seek"].into_iter().enumerate() {
+        b.put(0xACA + 2 * k as u32, format!("cd_prefetch_cancel_{when}"), ["flags", "cancel_hblanks", "landed"]);
+        b.put(0xACB + 2 * k as u32, format!("cd_prefetch_cancel_{when}_after"), ["landed_right", "read_right", "read_hblanks"]);
+    }
+    b.put(0xACE, "cd_prefetch_error", ["end", "hblanks_div16", "transfers"]);
+    b.put(0xACF, "cd_prefetch_error_after", ["read_right", "read_hblanks", "zero"]);
     // v2.25: Stop then read at once, Pause during SeekL (cd_idle.rs).
     for k in 0..3u32 {
         b.put(0xA50 + k, format!("cd_stop_read_at_once_{k}"), ["hblanks_low", "hblanks_high", "outcome"]);

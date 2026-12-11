@@ -154,6 +154,12 @@
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
+// The control paths (once per command, per transfer or per foreground call: commands, failures, the
+// Setloc location, the console fronts and the prefetch) are `#[optimize(size)]`, because a game
+// keeps them resident and they run far too rarely for their speed to show. The interrupt handler's
+// per-sector path (`on_*_interrupt`, `take_sector`, `CdHw::pop_sector`, `finish_response`,
+// `sync_source`) stays at full speed.
+#![feature(optimize_attribute)]
 
 mod engine;
 mod hw;
@@ -165,6 +171,7 @@ mod console;
 pub use console::*;
 #[cfg(any(target_arch = "mips", doc))]
 pub mod drain;
+pub mod prefetch;
 
 pub use engine::*;
 pub use hw::CdHw;

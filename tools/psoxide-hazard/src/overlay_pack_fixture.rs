@@ -44,6 +44,16 @@ fn fixture_mode(escaped: bool, call_capacity: usize, second: bool) -> Vec<u8> {
     fixture_modes(escaped, call_capacity, second, false)
 }
 fn fixture_modes(escaped: bool, call_capacity: usize, second: bool, pinned: bool) -> Vec<u8> {
+    fixture_all(escaped, call_capacity, second, pinned, false)
+}
+// `self_pair`: `intro` also loads a word of `run` through a `lui`/`lw` pair.
+fn fixture_all(
+    escaped: bool,
+    call_capacity: usize,
+    second: bool,
+    pinned: bool,
+    self_pair: bool,
+) -> Vec<u8> {
     let cold = 0x80408000;
     let mut strings = vec![0];
     let mut symbols = vec![0; 16];
@@ -125,6 +135,13 @@ fn fixture_modes(escaped: bool, call_capacity: usize, second: bool, pinned: bool
         part(".strtab", 3, 0, 0, strings),
         part(".shstrtab", 3, 0, 0, Vec::new()),
     ];
+    if self_pair {
+        put32(&mut parts[1].bytes, 4, 0x3c01_8041); // lui $1, 0x8041 (delay slot)
+        put32(&mut parts[1].bytes, 12, 0x8c22_8010); // lw $2, -0x7ff0($1): run
+        parts[8]
+            .bytes
+            .extend(words(&[cold + 4, 0x205, cold + 12, 0x206]));
+    }
     for (index, target) in [(6, 2), (7, 3), (8, 1)] {
         parts[index].link = 9;
         parts[index].info = target;
@@ -1094,4 +1111,116 @@ fn a_smaller_trampoline_reservation_shrinks_the_image_and_is_recorded() {
     )
     .unwrap();
     assert_eq!(final_package.trampoline_words, 32);
+}
+
+#[test]
+fn an_anywhere_package_keeps_its_lui_group_through_hardening_and_installs_anywhere() {
+    use super::{pack_placed, Placement};
+    use psx_residency::overlay;
+    let source = fixture_all(false, 8, false, false, true);
+    let elf = Elf::parse(&source).unwrap();
+    let resident = [".text", ".data"];
+    let calls = [("call_intro", "intro"), ("call_run", "run")];
+    let packed = |placement| {
+        pack_placed(
+            &elf,
+            3006,
+            ".cold.text",
+            &[".cold.rodata"],
+            &resident,
+            &calls,
+            &[],
+            TRAMPOLINE_WORDS,
+            placement,
+        )
+        .unwrap()
+    };
+    let window = packed(Placement::Window);
+    let original = packed(Placement::Anywhere);
+    let fixups = |words: &[u32]| words[5 + words[2] as usize..].to_vec();
+    assert_eq!(window.words[0], overlay::MAGIC);
+    assert_eq!(original.words[0], overlay::MAGIC_ANYWHERE);
+    // The same image; the window form's HI16 becomes the group's head, last in order.
+    let image = 5 + window.words[2] as usize;
+    assert_eq!(window.words[1..image], original.words[1..image]);
+    let mut heads = fixups(&original.words)
+        .iter()
+        .map(|&f| {
+            if f >> 28 == 5 {
+                0x2000_0000 | (f & 0x0fff_ffff)
+            } else {
+                f
+            }
+        })
+        .collect::<Vec<_>>();
+    heads.sort_unstable();
+    assert_eq!(heads, fixups(&window.words));
+    assert!(fixups(&original.words).ends_with(&[0x5000_0004, 0x3000_000c]));
+    let initial = executable_images(
+        &elf,
+        &original,
+        &resident,
+        ".ps_exe_head",
+        "descriptor",
+        "sites",
+        "trap",
+        None,
+    )
+    .unwrap();
+    let mut hardened = initial.guard.clone();
+    let at = initial.resident.len();
+    // The hardener routes `run`'s first word through a trampoline.
+    put32(
+        &mut hardened,
+        at + 16,
+        0x08000000 | (((original.linked + 40) >> 2) & 0x03ffffff),
+    );
+    put32(
+        &mut hardened,
+        at + 40,
+        0x08000000 | (((original.linked + 20) >> 2) & 0x03ffffff),
+    );
+    let (final_package, _) = finalize_guard(
+        &elf,
+        &original,
+        &initial,
+        &hardened,
+        &resident,
+        "descriptor",
+        "sites",
+        "trap",
+        None,
+    )
+    .unwrap();
+    let final_fixups = fixups(&final_package.words);
+    assert_eq!(final_package.words[0], overlay::MAGIC_ANYWHERE);
+    assert!(final_fixups.ends_with(&[0x5000_0004, 0x3000_000c]));
+    assert!(final_fixups.contains(&0x1000_0010) && final_fixups.contains(&0x1000_0028));
+    // Installed across a window boundary, the pair forms `run`'s new address.
+    let (package, _) = overlay::Package::parse(&final_package.words).unwrap();
+    for loaded in [0x801d_7ff8, 0x801d_7ffc, 0x801d_8000] {
+        let mut image = package.image.to_vec();
+        let mut relocator = overlay::Relocator::new(original.linked, loaded, true);
+        for &fixup in package.fixups {
+            relocator.apply(&mut image, fixup).unwrap();
+        }
+        relocator.finish().unwrap();
+        let formed = (image[1] << 16).wrapping_add_signed(image[3] as i16 as i32);
+        assert_eq!(formed, loaded + 16);
+    }
+    // A hardener that moves the `lui` is refused, as in a window package.
+    let mut moved = hardened.clone();
+    put32(&mut moved, at + 4, 0);
+    assert!(finalize_guard(
+        &elf,
+        &original,
+        &initial,
+        &moved,
+        &resident,
+        "descriptor",
+        "sites",
+        "trap",
+        None,
+    )
+    .is_err());
 }

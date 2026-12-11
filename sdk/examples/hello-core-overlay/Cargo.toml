@@ -19,6 +19,7 @@ lto = true
 [dependencies]
 psx-core = { path = "../../crates/psx-core", features = ["link"] }
 psx-rt   = { path = "../../crates/psx-rt", features = ["host-tty"] }
+psx-cdstream = { path = "../../crates/psx-cdstream", features = ["core-cd"], optional = true }
 
 [features]
 # The overlay runs over a static host buffer (`.bss.overlay_host`) instead of at OVERLAY_VMA:
@@ -28,3 +29,6 @@ host = []
 # a `.boot` section and a host (Counter-Strike). The host must start at `.data`'s end, over the
 # boot-only store and the stored core, and the link must converge without BOOT_VMA_OVERRIDE.
 boot = ["host"]
+# After the overlay steps: a background read (psx_cdstream::prefetch on the core) checked against
+# the core's blocking read, cancels, and the core's refusal while it runs.
+prefetch = ["dep:psx-cdstream"]

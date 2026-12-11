@@ -13,7 +13,8 @@
 # header comes with the overlay). OUT_DIR/host gets the same files for the host build (feature
 # `host`: the overlay runs over a static buffer in `.bss.overlay_host`) and host.bin (volatile,
 # before WORLD.PAK, tail=1); OUT_DIR/hostboot the host build with boot-only memory too (feature
-# `boot`, psoxide-boot.ld) and hostboot.bin. Every disc but swap ends with `hello-core-overlay: PASS`.
+# `boot`, psoxide-boot.ld) and hostboot.bin; OUT_DIR/prefetch the background-read build (feature
+# `prefetch`) and prefetch.bin. Every disc but swap ends with `hello-core-overlay: PASS`.
 set -eu
 OUT="${1:?usage: build.sh OUT_DIR}"
 ROOT="$(pwd)"
@@ -78,6 +79,10 @@ disc "$OUT" swap swap
 disc "$OUT" before volatile place=before-world
 # ... and carried as its tail, in the same read.
 disc "$OUT" tail volatile "place=before-world tail=1"
+
+# The background read on the core (feature prefetch): the TTY reports the prefetch checks, then PASS.
+build "$OUT/prefetch" ram.ld --features prefetch
+disc "$OUT/prefetch" prefetch volatile
 
 # The overlay over a static: no OVERLAY_VMA in ram-host.ld.
 build "$OUT/host" ram-host.ld --features host
