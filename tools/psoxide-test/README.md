@@ -263,9 +263,11 @@ The fields it reads besides `layout_files`, `map`, `exe`, `order` and `disc` (ea
 only on a build with `layout_files`): `unordered_env` (needed), `link_script` (the script the
 ship link places with, default `.psoxide/sdk/psoxide.ld`; a game with its own, a menus region,
 names it), `place_map` and `place_exe` (inside `out`: the link `place` sees when it is not
-`map`/`exe`, a scene core's resident link), and `weight` on a window (default 1). A wrong script
-or image shows as placed functions away from their scored address, and the command fails naming
-the fields. It commits nothing: commit the layout, then `bless` and the tiers.
+`map`/`exe`, a scene core's resident link), `overlays` (inside `out`: the overlay manifest
+of a program with code overlays, psoxide-pgo README "Code overlays"; passed to `layout` with each
+window's counts named by the window, and to `search`), and `weight` on a window (default 1).
+A wrong script or image shows as placed functions away from their scored address, and the
+command fails naming the fields. It commits nothing: commit the layout, then `bless` and the tiers.
 
 ## Receipts and the SDK pin
 

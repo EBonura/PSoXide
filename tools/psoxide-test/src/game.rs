@@ -186,6 +186,12 @@ pub struct Build {
     pub place_map: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place_exe: Option<String>,
+    /// The overlay manifest inside `out` of a program with code overlays (psoxide-pgo README,
+    /// "Code overlays"): the overlays each traced window runs with, by window name. The layout
+    /// search hands it to `psoxide-pgo layout` and `search`, so overlay code is attributed to its
+    /// overlay and scored at the address it ran at. Not written into the receipt key when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlays: Option<String>,
     /// The link map inside `out` (size and symbols read it).
     #[serde(default)]
     pub map: Option<String>,
@@ -1098,6 +1104,7 @@ impl Game {
                 (b.link_script.is_some(), "link_script"),
                 (b.place_map.is_some(), "place_map"),
                 (b.place_exe.is_some(), "place_exe"),
+                (b.overlays.is_some(), "overlays"),
             ];
             if let Some((_, field)) = set.iter().find(|(on, _)| *on) {
                 if b.layout_files.is_empty() {

@@ -90,6 +90,8 @@ pub struct Plan {
     pub place_exe: String,
     pub map: String,
     pub exe: String,
+    /// Inside `out`: the overlay manifest, for a program with code overlays.
+    pub overlays: Option<String>,
     /// The traced windows' names, in order.
     pub windows: Vec<String>,
 }
@@ -149,6 +151,7 @@ pub fn plan(game: &crate::game::Game, build: &Build) -> Result<Plan, String> {
         place_exe: build.place_exe.clone().unwrap_or_else(|| exe.clone()),
         map,
         exe,
+        overlays: build.overlays.clone(),
         windows,
     })
 }
@@ -159,6 +162,7 @@ struct Link {
     place_exe: PathBuf,
     map: PathBuf,
     exe: PathBuf,
+    overlays: Option<PathBuf>,
     cue: PathBuf,
     disc_digest: String,
 }
@@ -180,6 +184,11 @@ fn keep(build: &Build, plan: &Plan, repo: &Path, dir: &Path) -> Result<Link, Str
         place_exe: copy(Path::new(&plan.place_exe), "place.exe")?,
         map: copy(Path::new(&plan.map), "image.map")?,
         exe: copy(Path::new(&plan.exe), "image.exe")?,
+        overlays: plan
+            .overlays
+            .as_ref()
+            .map(|o| copy(Path::new(o), "image.overlays"))
+            .transpose()?,
         cue: copy(Path::new(&build.disc), &build.disc)?,
         disc_digest: util::sha256_file(&bin)?,
     })
@@ -304,15 +313,19 @@ fn one(
             trace: traced.trace,
             weight: w.weight.unwrap_or(1),
         });
-        words.extend(traced.words);
+        words.extend(traced.words.map(|counts| (w.name.clone(), counts)));
     }
     let seed = dir.join("seed.layout");
     if places {
         std::fs::copy(&layout, &seed).map_err(|e| fail("seed", format!("copy layout: {e}")))?;
     } else {
-        let mut args = vec!["layout".to_string(), path(&first.map), path(&first.exe)];
-        args.extend(words.iter().map(|w| path(w)));
-        args.push(path(&seed));
+        let args = greedy_argv(
+            &first.map,
+            &first.exe,
+            &words,
+            first.overlays.as_deref(),
+            &seed,
+        );
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         if !pgo_ok(ctx, &pgo, &refs, &dir.join("seed-greedy.log")).map_err(|e| fail("seed", e))? {
             return Err(fail(
@@ -333,6 +346,7 @@ fn one(
         &script,
         &layout,
         &traces,
+        first.overlays.as_deref(),
         ctx.config.budget.jobs.max(1),
     );
     let log = dir.join("search.log");
@@ -524,8 +538,34 @@ pub struct TraceArg {
     pub weight: u32,
 }
 
+/// The `psoxide-pgo layout` arguments for the greedy seed: the traced link, each window's
+/// per-word counts and the seed it writes. With an overlay manifest every log is named by its
+/// window, so its overlay code goes to the overlays that window loads.
+pub fn greedy_argv(
+    map: &Path,
+    exe: &Path,
+    words: &[(String, PathBuf)],
+    overlays: Option<&Path>,
+    out: &Path,
+) -> Vec<String> {
+    let mut args = vec!["layout".to_string(), path(map), path(exe)];
+    match overlays {
+        None => args.extend(words.iter().map(|(_, w)| path(w))),
+        Some(manifest) => {
+            for (name, w) in words {
+                args.extend(["--window".into(), name.clone(), path(w)]);
+            }
+            args.extend(["--overlays".into(), path(manifest)]);
+        }
+    }
+    args.push(path(out));
+    args
+}
+
 /// The `psoxide-pgo search` command line: the seed, the first link `place` sees, the script,
-/// the layout it writes, every trace and every weight other than 1, and the thread count.
+/// the layout it writes, every trace and every weight other than 1, the overlay manifest when
+/// the program has one, and the thread count.
+#[allow(clippy::too_many_arguments)]
 pub fn search_argv(
     pgo: &Path,
     seed: &Path,
@@ -533,6 +573,7 @@ pub fn search_argv(
     script: &Path,
     out: &Path,
     traces: &[TraceArg],
+    overlays: Option<&Path>,
     threads: usize,
 ) -> Vec<String> {
     let mut argv = vec![
@@ -555,6 +596,9 @@ pub fn search_argv(
     }
     for t in traces.iter().filter(|t| t.weight != 1) {
         argv.extend(["--weight".into(), format!("{}={}", t.name, t.weight)]);
+    }
+    if let Some(manifest) = overlays {
+        argv.extend(["--overlays".into(), path(manifest)]);
     }
     argv.extend(["--threads".into(), threads.to_string()]);
     argv
@@ -857,6 +901,12 @@ launch_args = ["--pad-pulses", "0x4000@100+4"]
         );
         let e = crate::game::Game::parse(&text).expect_err("link_script without layout_files");
         assert!(e.contains("link_script"), "{e}");
+        let text = GAME.replace(
+            "map = \"game.map\"\n\n[[speed]]",
+            "map = \"game.map\"\noverlays = \"game.overlays\"\n\n[[speed]]",
+        );
+        let e = crate::game::Game::parse(&text).expect_err("overlays without layout_files");
+        assert!(e.contains("overlays"), "{e}");
     }
 
     #[test]
@@ -894,6 +944,7 @@ launch_args = ["--pad-pulses", "0x4000@100+4"]
             Path::new("x.ld"),
             Path::new("pgo/game.layout"),
             &[t("train", 1), t("menu", 2)],
+            None,
             3,
         );
         assert_eq!(
@@ -905,6 +956,41 @@ launch_args = ["--pad-pulses", "0x4000@100+4"]
         assert!(!argv
             .iter()
             .any(|a| a == "--rounds" || a == "--seed" || a == "--method"));
+        let with = search_argv(
+            Path::new("pgo"),
+            Path::new("seed.layout"),
+            (Path::new("f/place.map"), Path::new("f/place.exe")),
+            Path::new("x.ld"),
+            Path::new("pgo/game.layout"),
+            &[t("train", 1)],
+            Some(Path::new("f/image.overlays")),
+            3,
+        );
+        assert!(with
+            .join(" ")
+            .ends_with("--overlays f/image.overlays --threads 3"));
+    }
+
+    #[test]
+    fn greedy_seed_names_each_window_when_the_program_has_overlays() {
+        let words = vec![
+            ("level1".to_string(), PathBuf::from("t/level1.words")),
+            ("level2".to_string(), PathBuf::from("t/level2.words")),
+        ];
+        let (map, exe, out) = (
+            Path::new("f/image.map"),
+            Path::new("f/image.exe"),
+            Path::new("s"),
+        );
+        assert_eq!(
+            greedy_argv(map, exe, &words, None, out).join(" "),
+            "layout f/image.map f/image.exe t/level1.words t/level2.words s"
+        );
+        assert_eq!(
+            greedy_argv(map, exe, &words, Some(Path::new("f/o")), out).join(" "),
+            "layout f/image.map f/image.exe --window level1 t/level1.words \
+             --window level2 t/level2.words --overlays f/o s"
+        );
     }
 
     #[test]

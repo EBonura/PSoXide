@@ -44,6 +44,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use crate::layout::{self, Image, Section};
+use crate::overlays::{Manifest, Overlays, Place};
 use crate::Result;
 
 mod conflict;
@@ -154,6 +155,9 @@ pub struct Link {
     fixed: Vec<bool>,
     /// Where the catch-all's sections start.
     start: u32,
+    /// The program's code overlays, when an overlay manifest was given: their code is not in
+    /// `sections` (nothing can move it) and a trace's runs there replay at the address they ran.
+    pub overlays: Option<Overlays>,
 }
 
 /// Every input section's alignment from an ld.lld map, by start address.
@@ -182,10 +186,15 @@ fn alignments(map: &str) -> HashMap<(u32, u32), u32> {
 }
 
 impl Link {
-    /// A link from its map, its image and the linker script's fixed
-    /// patterns ([`layout::fixed_patterns`]).
-    pub fn new(map: &str, image: Image, patterns: &[String]) -> Self {
-        let sections = layout::read_map(map);
+    /// A link from its map, its image, the linker script's fixed patterns
+    /// ([`layout::fixed_patterns`]) and the program's code overlays when it has a manifest
+    /// (bound to this map): their sections leave the link, so no placement lists, moves or fills
+    /// a gap with them.
+    pub fn new(map: &str, image: Image, patterns: &[String], overlays: Option<Overlays>) -> Self {
+        let mut sections = layout::read_map(map);
+        if let Some(overlays) = &overlays {
+            sections.retain(|section| !overlays.covers(section.start));
+        }
         let keys = layout::keys(&sections);
         let aligns = alignments(map);
         let align = sections
@@ -213,6 +222,7 @@ impl Link {
             align,
             fixed,
             start,
+            overlays,
         }
     }
 
@@ -292,6 +302,12 @@ pub struct Window {
     /// Instructions in the scene core's window ([`layout::in_core_window`]):
     /// prebuilt code at fixed addresses, simulated there and never unbound.
     pub core: u64,
+    /// Instructions in the code overlays the window loads (overlays.rs): fixed-address code,
+    /// simulated where it ran and never unbound.
+    pub overlay: u64,
+    /// Instructions in declared overlays the window does not load: code the manifest says was
+    /// not there, counted with `unbound`.
+    pub stray: u64,
     pub uncached: u64,
     pub ticks: u64,
     /// Instructions per section of the link.
@@ -300,14 +316,25 @@ pub struct Window {
 
 impl Window {
     /// Refuse a window with more than 1% of its instructions in functions
-    /// that did not bind to the link. The scene core's window is not counted:
-    /// its code is not the link's.
+    /// that did not bind to the link, or in overlays its manifest line does
+    /// not load. The scene core's window and the loaded overlays are not
+    /// counted: their code is not the link's to place.
     pub fn check_bound(&self) -> Result<()> {
-        if self.unbound * 100 > self.instructions {
+        if (self.unbound + self.stray) * 100 > self.instructions {
+            let stray = if self.stray > 0 {
+                format!(
+                    " ({} of them in overlays the manifest's `window {}` line does not load)",
+                    self.stray, self.name
+                )
+            } else {
+                String::new()
+            };
             return Err(format!(
                 "{}: {} of {} instructions ran in functions that are not in this link with \
-                 the same code; trace the build being placed",
-                self.name, self.unbound, self.instructions
+                 the same code{stray}; trace the build being placed",
+                self.name,
+                self.unbound + self.stray,
+                self.instructions
             )
             .into());
         }
@@ -438,6 +465,12 @@ impl Traces {
         link: &Link,
     ) -> Result<()> {
         let bound = bind_sections(traced, link);
+        // The overlays this window ran with, when the traced build has a manifest.
+        let loaded = traced
+            .overlays
+            .as_ref()
+            .map(|overlays| overlays.window(Some(name)))
+            .transpose()?;
         let mut window = Window {
             name: name.to_string(),
             weight,
@@ -445,6 +478,8 @@ impl Traces {
             instructions: 0,
             unbound: 0,
             core: 0,
+            overlay: 0,
+            stray: 0,
             uncached: 0,
             ticks: 0,
             executed: HashMap::new(),
@@ -499,6 +534,10 @@ impl Traces {
                             .sections
                             .get(traced.sections.partition_point(|s| s.start <= address))
                             .map_or(u32::MAX, |s| s.start);
+                        // Split at an overlay's edge, so each word is counted with its place.
+                        let next = loaded
+                            .as_ref()
+                            .map_or(next, |w| next.min(w.extent(address)));
                         (FIXED, address, (next.saturating_sub(address) / 4).max(1))
                     }
                 };
@@ -506,6 +545,13 @@ impl Traces {
                 let n = left.min(room).min(in_chunk);
                 if unit == FIXED && layout::in_core_window(address) {
                     window.core += u64::from(n);
+                }
+                if let (None, Some(loaded)) = (section, &loaded) {
+                    match loaded.place(address) {
+                        Place::Resident => {}
+                        Place::Loaded(..) => window.overlay += u64::from(n),
+                        Place::Stray(_) => window.stray += u64::from(n),
+                    }
                 }
                 let from = ((offset & ((1 << CHUNK_SHIFT) - 1)) / 4) as u16;
                 reducer.touch(
@@ -999,9 +1045,10 @@ pub const USAGE: &str = "\
        psoxide-pgo search <in.layout> <link.map> <image.exe> <linker-script> <out.layout>
                           (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--threads N]
                           [--start greedy|link|recorded] [--share F] [--passes N] [--top N]
-                          [--offsets N]
+                          [--offsets N] [--overlays MANIFEST]
        psoxide-pgo icache <link.map> <image.exe> <linker-script> (--trace NAME MAP EXE TRACE)...
-                          [--order FILE]... [--at MAP EXE]... [--layout FILE]... [--functions]";
+                          [--order FILE]... [--at MAP EXE]... [--layout FILE]... [--functions]
+                          [--overlays MANIFEST]";
 
 /// One `--trace`: a window's name, the build it was recorded on and the log.
 struct TraceArg {
@@ -1018,6 +1065,8 @@ struct Args {
     orders: Vec<String>,
     ats: Vec<(String, String)>,
     layouts: Vec<String>,
+    /// The overlay manifest (overlays.rs) every traced and placed link is read with.
+    overlays: Option<String>,
     threads: usize,
     start: String,
     functions: bool,
@@ -1034,6 +1083,7 @@ fn parse(args: &[String]) -> Result<Args> {
         orders: Vec::new(),
         ats: Vec::new(),
         layouts: Vec::new(),
+        overlays: None,
         threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
         start: "greedy".to_string(),
         functions: false,
@@ -1080,6 +1130,7 @@ fn parse(args: &[String]) -> Result<Args> {
             }
             "--order" => parsed.orders.push(take(&mut at, 1, flag)?.remove(0)),
             "--layout" => parsed.layouts.push(take(&mut at, 1, flag)?.remove(0)),
+            "--overlays" => parsed.overlays = Some(take(&mut at, 1, flag)?.remove(0)),
             "--at" => {
                 let values = take(&mut at, 2, flag)?;
                 parsed.ats.push((values[0].clone(), values[1].clone()));
@@ -1128,20 +1179,45 @@ fn removed(flag: &str) -> String {
     )
 }
 
-fn load_link(map: &str, exe: &str, patterns: &[String]) -> Result<Link> {
+/// The `--overlays` manifest, read once.
+fn load_manifest(args: &Args) -> Result<Option<Manifest>> {
+    args.overlays
+        .as_deref()
+        .map(|path| Manifest::read(std::path::Path::new(path)))
+        .transpose()
+}
+
+fn load_link(
+    map: &str,
+    exe: &str,
+    patterns: &[String],
+    manifest: Option<&Manifest>,
+) -> Result<Link> {
     let text = std::fs::read_to_string(map).map_err(|error| format!("{map}: {error}"))?;
     let image = Image::parse(&std::fs::read(exe).map_err(|error| format!("{exe}: {error}"))?)?;
-    Ok(Link::new(&text, image, patterns))
+    let overlays = manifest
+        .map(|manifest| Overlays::resolve(manifest.clone(), &text))
+        .transpose()
+        .map_err(|error| format!("{map}: {error}"))?;
+    Ok(Link::new(&text, image, patterns, overlays))
 }
 
 /// Read every `--trace` and bind it to `link`.
-fn load_traces(args: &Args, link: &Link, patterns: &[String]) -> Result<Traces> {
+fn load_traces(
+    args: &Args,
+    link: &Link,
+    patterns: &[String],
+    manifest: Option<&Manifest>,
+) -> Result<Traces> {
     let mut traces = Traces::default();
     let mut builds: HashMap<(String, String), Link> = HashMap::new();
     for spec in &args.traces {
         let key = (spec.map.clone(), spec.exe.clone());
         if !builds.contains_key(&key) {
-            builds.insert(key.clone(), load_link(&spec.map, &spec.exe, patterns)?);
+            builds.insert(
+                key.clone(),
+                load_link(&spec.map, &spec.exe, patterns, manifest)?,
+            );
         }
         let traced = &builds[&key];
         let bytes =
@@ -1149,11 +1225,18 @@ fn load_traces(args: &Args, link: &Link, patterns: &[String]) -> Result<Traces> 
         let weight = args.weights.get(&spec.name).copied().unwrap_or(1.0);
         traces.read(&spec.name, weight, &bytes, traced, link)?;
         let window = traces.windows.last().expect("read adds a window");
-        let core = if window.core > 0 {
+        let mut core = if window.core > 0 {
             format!(", {} in the scene core's window", window.core)
         } else {
             String::new()
         };
+        if traced.overlays.is_some() {
+            let _ = write!(
+                core,
+                ", {} in its loaded overlays, {} in overlays it does not load",
+                window.overlay, window.stray
+            );
+        }
         println!(
             "trace {}: {} instructions ({} uncached, {} in code that did not bind{core}), {} \
              route ticks; {} segment ids so far, {} distinct",
@@ -1189,8 +1272,9 @@ fn icache(args: &Args) -> Result<()> {
         return Err(format!("usage:\n{USAGE}").into());
     };
     let patterns = layout::fixed_patterns(&std::fs::read_to_string(script)?);
-    let link = load_link(map, exe, &patterns)?;
-    let traces = load_traces(args, &link, &patterns)?;
+    let manifest = load_manifest(args)?;
+    let link = load_link(map, exe, &patterns, manifest.as_ref())?;
+    let traces = load_traces(args, &link, &patterns, manifest.as_ref())?;
     if args.functions {
         // Instructions per function and window, tab-separated, hottest first.
         let mut rows: Vec<(u64, usize)> = (0..link.sections.len())
@@ -1222,7 +1306,7 @@ fn icache(args: &Args) -> Result<()> {
         println!("order {order}: {}", stalls_line(&traces, &address));
     }
     for (other_map, other_exe) in &args.ats {
-        let other = load_link(other_map, other_exe, &patterns)?;
+        let other = load_link(other_map, other_exe, &patterns, manifest.as_ref())?;
         let found = addresses_of_link(&link, &other);
         let missing = found.iter().filter(|at| at.is_none()).count();
         let address: Vec<u32> = found
@@ -1266,8 +1350,9 @@ fn run_search(args: &Args) -> Result<()> {
         println!("{input} was searched before ({was}); its stamp is replaced");
     }
     let patterns = layout::fixed_patterns(&std::fs::read_to_string(script)?);
-    let link = load_link(map, exe, &patterns)?;
-    let traces = load_traces(args, &link, &patterns)?;
+    let manifest = load_manifest(args)?;
+    let link = load_link(map, exe, &patterns, manifest.as_ref())?;
+    let traces = load_traces(args, &link, &patterns, manifest.as_ref())?;
     let bound = layout::bind(&profile, &link.sections, &link.image);
     println!("layout profile: {}", bound.coverage);
     bound.coverage.gate()?;
@@ -1538,7 +1623,7 @@ mod tests {
             }
             at += size;
         }
-        Link::new(&map, Image::parse(&body).unwrap(), &[])
+        Link::new(&map, Image::parse(&body).unwrap(), &[], None)
     }
 
     pub(super) fn traces_for(link: &Link, events: &[Event]) -> Traces {
@@ -1845,11 +1930,129 @@ mod tests {
             instructions: 1_000,
             unbound,
             core: 900,
+            overlay: 0,
+            stray: 0,
             uncached: 0,
             ticks: 0,
             executed: HashMap::new(),
         };
         assert!(window(10).check_bound().is_ok());
         assert!(window(11).check_bound().is_err());
+    }
+
+    /// A program with code overlays: hot `f0` (16 B) at 0x80010000, cold `f1` (16 B) and
+    /// `f2` (4064 B) after it, and a kit linked as an overlay at 0x80021000, the same I-cache set
+    /// as `f0`, outside the EXE as overlays are. The kit's section has a mangled name, so an
+    /// ordering file could name it. Returns the link (with `manifest`, if given) and a trace of
+    /// `f0` and the kit alternating.
+    fn overlay_program(manifest: Option<&str>) -> (Link, Vec<u8>) {
+        let mut map = String::from("     VMA      LMA     Size Align Out     In      Symbol\n");
+        let _ = writeln!(map, "80010000 80010000     1000     4 .text");
+        let mut body = vec![0u8; 0x800];
+        body[..8].copy_from_slice(b"PS-X EXE");
+        body[0x18..0x1c].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+        let mut at = 0x8001_0000u32;
+        for (index, size) in [16u32, 16, 4064].into_iter().enumerate() {
+            let _ = writeln!(
+                map,
+                "{at:08x} {at:08x} {size:8x}     4         a.o:(.text.f{index})"
+            );
+            let _ = writeln!(
+                map,
+                "{at:08x} {at:08x}        0     1                 f{index}"
+            );
+            for word in 0..size / 4 {
+                body.extend_from_slice(
+                    &(0x2400_0000u32 | (index as u32) << 8 | word).to_le_bytes(),
+                );
+            }
+            at += size;
+        }
+        let _ = writeln!(map, "80021000   600000       10     4 .overlay.kit.a");
+        let _ = writeln!(
+            map,
+            "80021000   600000       10     4         a.o:(.text._RNvCs1a_4game4kita)"
+        );
+        let _ = writeln!(
+            map,
+            "80021000   600000       10     1                 game::kita"
+        );
+        let overlays =
+            manifest.map(|text| Overlays::resolve(Manifest::parse(text).unwrap(), &map).unwrap());
+        let link = Link::new(&map, Image::parse(&body).unwrap(), &[], overlays);
+        let call = [
+            Event::Run {
+                pc: 0x8001_0000,
+                words: 4,
+            },
+            Event::Run {
+                pc: 0x8002_1000,
+                words: 4,
+            },
+        ];
+        let events: Vec<Event> = call.iter().copied().cycle().take(200).collect();
+        (link, encode(&events))
+    }
+
+    const KIT_MANIFEST: &str = "# psoxide-pgo overlays 1\n\
+        overlay kit.a .overlay.kit.a\n\
+        window t kit.a\n\
+        window other\n";
+
+    #[test]
+    fn overlay_code_is_a_fixed_occupant_the_construction_places_around() {
+        let (link, trace) = overlay_program(Some(KIT_MANIFEST));
+        // The kit is not the link's to move, list or fill a gap with.
+        assert_eq!(link.sections.len(), 3);
+        let mut traces = Traces::default();
+        traces.read("t", 1.0, &trace, &link, &link).unwrap();
+        let window = &traces.windows[0];
+        assert_eq!(
+            (
+                window.instructions,
+                window.overlay,
+                window.stray,
+                window.unbound
+            ),
+            (800, 400, 0, 0)
+        );
+        window.check_bound().unwrap();
+        // As linked, f0 and the kit share a set and refill each other on every run.
+        assert_eq!(traces.simulate(0, &link.realize(&[])).stalls, 200 * 5);
+        let lines = conflict::Lines::new(&traces);
+        let built = conflict::construct(&link, &traces, &lines, &[1.0], 1.0, 1, false);
+        assert_eq!(built.plan.hot, vec![0]);
+        let (listed, _) = built.plan.listing(&link, &built.pool);
+        // f0 moved off the kit's set: one fill each.
+        assert_eq!(traces.simulate(0, &link.realize(&listed)).stalls, 2 * 5);
+    }
+
+    #[test]
+    fn without_a_manifest_overlay_code_is_unbound_as_before() {
+        let (link, trace) = overlay_program(None);
+        assert_eq!(link.sections.len(), 4);
+        assert!(link.movable(3), "the kit's mangled section looks movable");
+        let mut traces = Traces::default();
+        traces.read("t", 1.0, &trace, &link, &link).unwrap();
+        let window = &traces.windows[0];
+        assert_eq!((window.overlay, window.stray, window.unbound), (0, 0, 400));
+        assert!(window.check_bound().is_err());
+    }
+
+    #[test]
+    fn overlay_code_a_window_does_not_load_is_refused() {
+        let (link, trace) = overlay_program(Some(KIT_MANIFEST));
+        let mut traces = Traces::default();
+        traces.read("other", 1.0, &trace, &link, &link).unwrap();
+        let window = &traces.windows[0];
+        assert_eq!((window.overlay, window.stray), (0, 400));
+        let error = window.check_bound().unwrap_err().to_string();
+        assert!(
+            error.contains("`window other` line does not load"),
+            "{error}"
+        );
+        // A window the manifest does not name at all is an error, not an empty one.
+        let mut traces = Traces::default();
+        assert!(traces.read("unnamed", 1.0, &trace, &link, &link).is_err());
     }
 }

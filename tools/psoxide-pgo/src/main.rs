@@ -48,6 +48,7 @@ mod bind;
 mod coverage;
 mod ladder;
 mod layout;
+mod overlays;
 mod pipeline;
 mod ram;
 mod remap;
@@ -1210,7 +1211,7 @@ const USAGE: &str = "usage: psoxide-pgo <elf-with-dwarf> <pc.csv>... <out.prof>
        psoxide-pgo hottest <in.prof> <out.prof> --coverage PERMILLE [--cold NAME]...
        psoxide-pgo stamp <profile> --elf <twin-elf-with-dwarf> [--crate DIR]
        psoxide-pgo bind <profile> <target-elf-with-dwarf> [--exact] [--min-bound PERCENT] [--allow-unbound]
-       psoxide-pgo layout <link.map> <image.exe> <words.csv>... <out.layout>
+       psoxide-pgo layout <link.map> <image.exe> (<words.csv> | --window NAME <words.csv>)... [--overlays MANIFEST] <out.layout>
        psoxide-pgo place <in.layout> <link.map> <image.exe> <linker-script> <out.order>
        psoxide-pgo followed <in.order> <relinked.map>
        psoxide-pgo ram <link.map> [--floor BYTES]";
@@ -1220,20 +1221,132 @@ const MODES: [&str; 17] = [
     "apply", "choose", "measure", "ram", "ladder", "stamp", "search", "icache",
 ];
 
+/// One per-word log `layout` reads, and the window it counts when named (`--window NAME LOG`).
+#[derive(Debug, PartialEq)]
+struct WindowLog<'a> {
+    name: Option<&'a str>,
+    path: &'a str,
+}
+
+/// What `layout` was given: the link, the logs, the overlay manifest and the output.
+#[derive(Debug, PartialEq)]
+struct LayoutArgs<'a> {
+    map: &'a str,
+    exe: &'a str,
+    logs: Vec<WindowLog<'a>>,
+    overlays: Option<&'a str>,
+    out: &'a str,
+}
+
+/// `layout MAP EXE (LOG | --window NAME LOG)... [--overlays MANIFEST] OUT`.
+fn layout_args<'a>(args: &[&'a str]) -> Result<LayoutArgs<'a>> {
+    let mut positional = Vec::new();
+    let mut logs = Vec::new();
+    let mut overlays = None;
+    let mut at = 0;
+    while at < args.len() {
+        match args[at] {
+            "--window" => {
+                let (Some(&name), Some(&path)) = (args.get(at + 1), args.get(at + 2)) else {
+                    return Err("--window wants NAME LOG".into());
+                };
+                logs.push(WindowLog {
+                    name: Some(name),
+                    path,
+                });
+                at += 3;
+            }
+            "--overlays" => {
+                overlays = Some(*args.get(at + 1).ok_or("--overlays wants a manifest")?);
+                at += 2;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("layout: unknown option {flag}").into())
+            }
+            plain => {
+                positional.push(plain);
+                at += 1;
+            }
+        }
+    }
+    let [map, exe, plain @ .., out] = positional.as_slice() else {
+        return Err(format!("usage:\n{USAGE}").into());
+    };
+    logs.extend(plain.iter().map(|&path| WindowLog { name: None, path }));
+    if logs.is_empty() {
+        return Err(format!("usage:\n{USAGE}").into());
+    }
+    if overlays.is_none() && logs.iter().any(|log| log.name.is_some()) {
+        return Err("--window names a window of an overlay manifest: give --overlays".into());
+    }
+    if let (Some(_), Some(log)) = (overlays, logs.iter().find(|log| log.name.is_none())) {
+        // A window is named, as in `search`: an unnamed log could have loaded anything.
+        return Err(format!(
+            "{}: with --overlays every log is `--window NAME LOG`, named by a `window` line",
+            log.path
+        )
+        .into());
+    }
+    Ok(LayoutArgs {
+        map,
+        exe,
+        logs,
+        overlays,
+        out,
+    })
+}
+
 /// A layout profile from one link and per-word logs (`--pc-log-words
-/// --pc-line-log`) of replays of its image.
-fn layout_profile(map: &Path, exe: &Path, logs: &[&str], out: &Path) -> Result<()> {
+/// --pc-line-log`) of replays of its image. With an overlay manifest
+/// (overlays.rs), each window's counts in the overlays it loads go to their
+/// functions, the overlays' code leaves the resident sections, and the
+/// unplaced check sees only the rest.
+fn layout_profile(
+    map: &Path,
+    exe: &Path,
+    logs: &[WindowLog<'_>],
+    overlays: Option<&Path>,
+    out: &Path,
+) -> Result<()> {
     let map_text = fs::read_to_string(map)?;
-    let sections = layout::read_map(&map_text);
+    let mut sections = layout::read_map(&map_text);
     let image = layout::Image::parse(&fs::read(exe)?)?;
     let mut counts: HashMap<u32, u64> = HashMap::new();
-    for log in logs {
-        for (pc, count) in pipeline::read_line_log(Path::new(log))? {
-            *counts.entry(pc).or_default() += count;
+    let mut attribution = None;
+    match overlays {
+        None => {
+            for log in logs {
+                for (pc, count) in pipeline::read_line_log(Path::new(log.path))? {
+                    *counts.entry(pc).or_default() += count;
+                }
+            }
+        }
+        Some(manifest) => {
+            let resolved =
+                overlays::Overlays::resolve(overlays::Manifest::read(manifest)?, &map_text)?;
+            sections.retain(|section| !resolved.covers(section.start));
+            let mut split = overlays::Attribution::default();
+            for log in logs {
+                let name = log.name.ok_or("--overlays: an unnamed log")?;
+                let window = resolved.window(Some(name))?;
+                split.add(
+                    &window,
+                    name,
+                    &pipeline::read_line_log(Path::new(log.path))?,
+                );
+            }
+            counts = std::mem::take(&mut split.resident);
+            attribution = Some(split);
         }
     }
     let collected = layout::collect(&sections, &image, &counts);
-    layout::check_unplaced(&map_text, &counts, collected.instructions)?;
+    let instructions = attribution
+        .as_ref()
+        .map_or(collected.instructions, |split| split.instructions);
+    if let Some(split) = &attribution {
+        split.check_stray(layout::MAX_UNPLACED)?;
+    }
+    layout::check_unplaced(&map_text, &counts, instructions)?;
     fs::write(out, collected.layout.to_text())?;
     println!(
         "functions {}  instructions {}  outside them {}  indirect calls {}",
@@ -1244,6 +1357,19 @@ fn layout_profile(map: &Path, exe: &Path, logs: &[&str], out: &Path) -> Result<(
     );
     if collected.core > 0 {
         println!("in the scene core's window {}", collected.core);
+    }
+    if let Some(split) = &attribution {
+        let per: Vec<String> = split
+            .per_overlay()
+            .iter()
+            .map(|(overlay, count)| format!("{overlay} {count}"))
+            .collect();
+        println!(
+            "in overlays {} (fixed-address code, not laid out){}{}",
+            split.in_overlays(),
+            if per.is_empty() { "" } else { ": " },
+            per.join(", ")
+        );
     }
     Ok(())
 }
@@ -1384,8 +1510,28 @@ fn main() -> ExitCode {
             &args[4..],
         ),
         ["bind", input, elf, ..] => bind_check(Path::new(input), Path::new(elf), &args[3..]),
+        ["layout", rest @ ..] if rest.iter().any(|arg| arg.starts_with("--")) => layout_args(rest)
+            .and_then(|parsed| {
+                layout_profile(
+                    Path::new(parsed.map),
+                    Path::new(parsed.exe),
+                    &parsed.logs,
+                    parsed.overlays.map(Path::new),
+                    Path::new(parsed.out),
+                )
+            }),
         ["layout", map, exe, logs @ .., output] if !logs.is_empty() => {
-            layout_profile(Path::new(map), Path::new(exe), logs, Path::new(output))
+            let logs: Vec<WindowLog<'_>> = logs
+                .iter()
+                .map(|&path| WindowLog { name: None, path })
+                .collect();
+            layout_profile(
+                Path::new(map),
+                Path::new(exe),
+                &logs,
+                None,
+                Path::new(output),
+            )
         }
         ["place", input, map, exe, script, output] => place_order(
             Path::new(input),
@@ -1415,6 +1561,60 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_takes_named_windows_and_an_overlay_manifest() {
+        let parsed = layout_args(&[
+            "m.map",
+            "e.exe",
+            "--window",
+            "level1",
+            "a.csv",
+            "--window",
+            "title",
+            "b.csv",
+            "--overlays",
+            "o.txt",
+            "out",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            LayoutArgs {
+                map: "m.map",
+                exe: "e.exe",
+                logs: vec![
+                    WindowLog {
+                        name: Some("level1"),
+                        path: "a.csv"
+                    },
+                    WindowLog {
+                        name: Some("title"),
+                        path: "b.csv"
+                    },
+                ],
+                overlays: Some("o.txt"),
+                out: "out",
+            }
+        );
+        let refused = |args: &[&str]| layout_args(args).unwrap_err().to_string();
+        assert!(refused(&["m", "e", "--window", "w", "a.csv", "out"]).contains("--overlays"));
+        assert!(refused(&["m", "e", "--overlays", "o.txt", "out"]).contains("usage"));
+        assert!(refused(&["m", "e", "a.csv", "out", "--window", "w"]).contains("NAME LOG"));
+        assert!(refused(&[
+            "m",
+            "e",
+            "--window",
+            "w",
+            "a.csv",
+            "b.csv",
+            "--overlays",
+            "o",
+            "out"
+        ])
+        .contains("b.csv: with --overlays"));
+        assert!(refused(&["m", "e", "a.csv", "--rounds", "3", "out"]).contains("unknown option"));
+    }
 
     #[test]
     fn duplication_factor_decodes_the_second_component() {

@@ -167,8 +167,10 @@ psoxide-pgo measure --frontend PATH --image PATH [--tape PATH] --polls A..B
 psoxide-pgo search  IN.layout LINK.map IMAGE.exe LINKER-SCRIPT OUT.layout
                     (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--threads N]
                     [--start greedy|link|recorded] [--share F] [--passes N] [--top N] [--offsets N]
+                    [--overlays MANIFEST]
 psoxide-pgo icache  LINK.map IMAGE.exe LINKER-SCRIPT (--trace NAME MAP EXE TRACE)...
                     [--order FILE]... [--at MAP EXE]... [--layout FILE]... [--functions]
+                    [--overlays MANIFEST]
 GUEST: [--crate DIR] [--work DIR] [--patcher PATH] [--scanner PATH] [--stack-guard PATH]
        [--linker-script PATH]
 ```
@@ -449,6 +451,70 @@ with little cold code gets less freedom, not a bigger image. The trace is
 also only as fixed as the workload: a journey whose legs end on video frames
 plays different gameplay on builds of different speed. Use poll-bound tapes
 and `sync = "poll"` steps for the windows you trace and gate on.
+
+### Code overlays
+
+A program with code overlays (`sdk/psoxide-overlay.ld`, or an OVERLAY of its
+own) links them with itself: the map lists each overlay as an output section
+at the address it runs at, with its functions as sized symbols. Overlays that
+are never loaded together share addresses, so one PC is different code in
+different windows, and the host buffer they run over is a data symbol whose
+range covers all of them. Without help, `layout` charges overlay code to that
+symbol (and refuses it as unplaced), and `search` counts it as code that did
+not bind, or binds it to whichever tenant the map lists first.
+
+The game's build writes an overlay manifest next to its map, naming every
+overlay by its output sections and, per profiled window, the overlays that
+window runs with:
+
+```text
+# psoxide-pgo overlays 1
+# overlay NAME OUTPUT-SECTION...
+overlay kit.a .overlay.kit.a
+overlay kit.b .overlay.kit.b
+overlay menu .overlay.1
+# window NAME OVERLAY...  (a bare `window NAME` loads none)
+window level1 kit.a
+window level2 kit.b
+window title
+```
+
+The overlays are named by output section rather than by image and load
+address because the map already holds every overlay function at its run
+address; a name cannot drift from the link. Every declared section must be in
+the map. Declare every overlay the program has, including the ones no window
+loads: declared code leaves the resident sections, so no placement lists it,
+moves it or fills a gap with it.
+
+- `layout ... --window NAME LOG ... --overlays MANIFEST`: each named log's
+  counts in an overlay its window loads go to that overlay's functions (the
+  summary line prints instructions per overlay); the unplaced check sees only
+  what is left, so the host buffer's symbol is charged only with code no
+  overlay explains. Every log is named by its window (a bare `window NAME`
+  line for one that loads none). Counts in a declared overlay a window does
+  not load are stray: named on stderr from 0.05% of that window's
+  instructions, and the window is refused when its stray counts reach 0.5%,
+  like unplaced code. The layout file's format is unchanged: it lists
+  resident functions only.
+- `search` and `icache` with `--overlays MANIFEST`: the manifest is bound to
+  the placed link and to every traced build's map, and each `--trace NAME`
+  looks up `window NAME` (a name the manifest lacks is an error). A traced run
+  in a loaded overlay replays at the address it ran at, a fixed occupant of
+  its cache sets that the construction and refinement place resident code
+  around, and is counted apart (`in its loaded overlays`); a run in an
+  overlay the window does not load joins the code that did not bind, under
+  the same 1% limit. Overlays a window does not load cost it nothing, and two
+  windows that load different overlays at one address each see their own.
+
+A window must not span a load that changes its overlays (keep it inside one
+map). Two overlays one window loads must not share an address. Overlays the
+program relocates at run time (loaded at an address chosen while it plays)
+are not covered: the manifest names fixed run addresses. Without
+`--overlays` every mode reads exactly as before.
+
+`psoxide-test layout` passes the manifest when the build names it
+(`overlays`, a file inside `out`), naming each window's counts by its
+`[[speed]]` or `[[trace]]` name.
 
 ### apply
 
@@ -1191,7 +1257,8 @@ psoxide-pgo portable <in.prof> <out.prof>                  strip disambiguators
 psoxide-pgo rebind <in.prof> <target-elf-with-dwarf> <out.prof>  [--min-bound PERCENT] [--allow-unbound]
 psoxide-pgo hottest <in.prof> <out.prof> --coverage PERMILLE [--cold NAME]...   keep the hottest functions
 psoxide-pgo bind <profile> <target-elf-with-dwarf> [--exact] [--min-bound PERCENT] [--allow-unbound]
-psoxide-pgo layout <link.map> <image.exe> <words.csv>... <out.layout>   layout profile from per-word logs
+psoxide-pgo layout <link.map> <image.exe> (<words.csv> | --window NAME <words.csv>)... [--overlays MANIFEST] <out.layout>
+                                                           layout profile from per-word logs
 psoxide-pgo place <in.layout> <link.map> <image.exe> <linker-script> <out.order>
 psoxide-pgo followed <in.order> <relinked.map>             prove a relink followed the order
 psoxide-pgo ram <link.map> [--floor BYTES]                  free RAM; fails under the floor
