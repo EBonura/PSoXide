@@ -969,8 +969,9 @@ fn references(
     .map(|(fixups, _)| fixups)
 }
 
-/// The image's fixups and the alignment its placement must keep (see
-/// [`overlay::Package::align`]): 0 for a window package, which carries none.
+/// The image's fixups and the alignment its self `lui` groups need: 0 for a window package.
+/// The package format has no alignment field, so the caller refuses an anywhere image that needs
+/// more than a word (each group must target one word).
 #[allow(clippy::too_many_arguments)]
 fn references_placed(
     linked: u32,
@@ -1122,7 +1123,7 @@ pub enum Placement {
     /// (`overlay::MAGIC` packages, the form every existing loader applies).
     #[default]
     Window,
-    /// Anywhere at the package's alignment: each self `lui` is relocated with the
+    /// Anywhere, at any word address: each self `lui` is relocated with the
     /// carry of the LO16s it serves (`overlay::MAGIC_ANYWHERE` packages).
     Anywhere,
 }

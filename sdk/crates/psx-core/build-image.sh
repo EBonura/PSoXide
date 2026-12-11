@@ -26,6 +26,8 @@ esac
 MAP="$TARGET_DIR/$(basename "${OUT%.bin}").map"
 # LLVM's delay-slot filler: every search on (the SDK examples' flags), which fills most slots. The
 # image has no hazard trampolines to be patched through, so the scan below must find it clean.
+# Deliberately not tools/sdk-examples.mk's PSX_DELAY_SLOT_FLAGS: the scheduler flags added there
+# would change this image, which must stay equal to prebuilt/psx-core.bin. Move both together.
 DELAY_FLAGS='"-Cllvm-args=-disable-mips-df-succbb-search=false","-Cllvm-args=-disable-mips-df-forward-search=false"'
 
 cd "$HERE/image"
