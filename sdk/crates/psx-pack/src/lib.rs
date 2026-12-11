@@ -1171,7 +1171,10 @@ mod tests {
         }
     }
 
-    fn decode_both(framed: &[u8], cap: usize) -> (Option<std::vec::Vec<u8>>, Option<std::vec::Vec<u8>>) {
+    fn decode_both(
+        framed: &[u8],
+        cap: usize,
+    ) -> (Option<std::vec::Vec<u8>>, Option<std::vec::Vec<u8>>) {
         let run = |f: fn(&mut [u8], usize, usize) -> Option<usize>| {
             let mut buf = vec![0u8; cap];
             let loaded = framed.len().min(cap);

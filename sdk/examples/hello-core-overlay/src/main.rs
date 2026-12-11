@@ -325,7 +325,7 @@ mod background {
                 &mut *core::ptr::addr_of_mut!(BUFFER),
             )
         };
-        fill(reference, 0xAAAA_AAAA);
+        fill(reference, 0xaaaa_aaaa);
         // SAFETY: SECTORS sectors of words.
         let r = unsafe { link::read(LBA, SECTORS, reference.as_mut_ptr(), None) };
         if r != 0 {
