@@ -459,6 +459,8 @@ impl<R: ChunkReader, A: PacketArena, const P: usize> CachedStreamer<R, A, P> {
     /// first. Returns where the payload starts in bytes and its size.
     pub fn load_chunk_at_end(&mut self, chunk_id: u32, dst: &mut [u32]) -> Option<(usize, usize)> {
         self.stream_abort();
+        // SAFETY: the reader and scratch are this stream's own fields, borrowed apart; the payload
+        // is written at `at..at + byte_size`, inside `dst` (checked before the pointer is formed).
         unsafe {
             let rd = &mut *core::ptr::addr_of_mut!(self.reader);
             let scratch = &mut *core::ptr::addr_of_mut!(self.scratch);

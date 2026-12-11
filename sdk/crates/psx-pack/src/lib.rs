@@ -690,7 +690,7 @@ pub fn decompress_hlzc_staged(buf: &mut [u8], at: usize, loaded: usize) -> Optio
 fn lz4_block_decode_in_place(buf: &mut [u8], src_start: usize, raw_len: usize) -> Option<usize> {
     let cap = buf.len();
     let base = buf.as_mut_ptr();
-    // SAFETY (every read below): each index is checked `< cap` first.
+    // SAFETY: every read below is at an index checked `< cap` first.
     let at = |i: usize| unsafe { *base.add(i) };
     let mut si = src_start;
     let mut di = 0usize;
