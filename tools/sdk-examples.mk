@@ -20,7 +20,7 @@ FRONTEND ?=
 # allowed to rename registers to break anti-dependences
 # (-break-anti-dependencies=all) and to reorder memory accesses alias
 # analysis proves independent (-enable-aa-sched-mi; volatile accesses keep
-# their order). hl-psx: 23% fewer load-use nops, .text -8.9 KB.
+# their order). Half-Life retail link: 23% fewer load-use nops, .text -8.9 KB.
 PSX_DELAY_SLOT_FLAGS := "-Cllvm-args=-disable-mips-df-succbb-search=false","-Cllvm-args=-disable-mips-df-forward-search=false","-Cllvm-args=-break-anti-dependencies=all","-Cllvm-args=-enable-aa-sched-mi"
 # Panics are a bare `break` at the faulting instruction (-Cpanic=immediate-abort),
 # the shared policy of tools/psoxide-size (policy.rs): core::fmt, the panic
