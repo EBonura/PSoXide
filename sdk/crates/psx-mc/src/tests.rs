@@ -396,12 +396,18 @@ fn cross_linked_card() -> Card<RamCard> {
     let mut c = fresh();
     c.write(NAME, "A", b"save A").unwrap();
     c.write(NAME2, "B", b"save B").unwrap();
-    let mut image = *c.into_inner().image();
-    // Entry 0 is frame 1; its link field is bytes 8..10, `FFFF` for "none".
-    assert_eq!(&image[FRAME_SIZE + 8..FRAME_SIZE + 10], &[0xff, 0xff]);
-    image[FRAME_SIZE + 8] = 1;
-    image[FRAME_SIZE + 9] = 0;
-    Card::new(RamCard::from_image(&image).unwrap())
+    set_first_link(&mut c, 0xffff, 1);
+    c
+}
+
+// Change only the link, preserving the original checksum. Working with a
+// single frame avoids stacking multiple 128 KiB card copies in debug builds.
+fn set_first_link(c: &mut Card<RamCard>, expected: u16, link: u16) {
+    let mut frame = [0; FRAME_SIZE];
+    c.device().read_frame(1, &mut frame).unwrap();
+    assert_eq!(&frame[8..10], &expected.to_le_bytes());
+    frame[8..10].copy_from_slice(&link.to_le_bytes());
+    c.device().write_frame(1, &frame).unwrap();
 }
 
 #[test]
@@ -420,10 +426,7 @@ fn deleting_through_a_cross_linked_entry_does_not_free_the_other_save() {
     let mut c = cross_linked_card();
     assert_eq!(c.delete(NAME), Err(Error::Corrupt));
     // B's entry is intact and still reads once the damaged entry is out of the way.
-    let mut image = *c.into_inner().image();
-    image[FRAME_SIZE + 8] = 0xff;
-    image[FRAME_SIZE + 9] = 0xff;
-    let mut c = Card::new(RamCard::from_image(&image).unwrap());
+    set_first_link(&mut c, 1, 0xffff);
     let mut buf = [0u8; 16];
     let n = c.read(NAME2, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"save B");
