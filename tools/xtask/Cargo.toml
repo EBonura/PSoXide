@@ -9,9 +9,12 @@ publish = false
 description = "Repository tasks for the PSoXide SDK and its website: `cargo run -p xtask -- <task>`."
 
 [dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
 psoxide-hazard = { path = "../psoxide-hazard" }
 psoxide-link = { path = "../psoxide-link" }
+quote = "1"
 regex = "1"
 serde_json = { workspace = true }
+syn = { version = "2", features = ["full"] }
 # Python's tomllib keeps document order, and the generated site data follows it.
 toml = { version = "1", features = ["preserve_order"] }
