@@ -52,7 +52,11 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a NUL-terminated path and `s` a valid out-parameter for the call.
     let rc = unsafe { libc::statvfs(c.as_ptr(), &raw mut s) };
-    (rc == 0).then(|| u64::from(s.f_bavail).saturating_mul(s.f_frsize as u64))
+    // statvfs field widths differ between macOS and Linux.
+    (rc == 0).then(|| {
+        let bytes = u128::from(s.f_bavail) * u128::from(s.f_frsize);
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    })
 }
 
 /// A clean stage running in its own process.
