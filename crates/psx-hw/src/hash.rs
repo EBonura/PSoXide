@@ -131,19 +131,17 @@ mod tests {
     fn crc32_matches_the_check_value_and_the_bitwise_form() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(b""), 0);
-        let bitwise = |data: &[u8]| {
-            let mut crc = !0u32;
-            for &byte in data {
-                crc ^= u32::from(byte);
-                for _ in 0..8 {
-                    crc = (crc >> 1) ^ (CRC32_POLY & 0u32.wrapping_sub(crc & 1));
-                }
-            }
-            !crc
-        };
         let data: [u8; 300] = core::array::from_fn(|i| (i as u32 * 61 + 9) as u8);
-        for len in 0..=data.len() {
-            assert_eq!(crc32(&data[..len]), bitwise(&data[..len]), "len {len}");
+        // Extend the independent oracle once per byte. Still run the one-shot
+        // implementation from scratch for every prefix, including empty above.
+        let mut crc = !0u32;
+        for (i, &byte) in data.iter().enumerate() {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (CRC32_POLY & 0u32.wrapping_sub(crc & 1));
+            }
+            let len = i + 1;
+            assert_eq!(crc32(&data[..len]), !crc, "len {len}");
         }
         let mut split = Crc32::default();
         split.update(&data[..100]);
