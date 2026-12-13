@@ -10,7 +10,8 @@
 //! counted in one pass over a window:
 //!
 //! - a fetch of `f`'s line `i` misses at offset `d` when a placed line of set
-//!   `d + i` ran since `i` last ran;
+//!   `d + i` ran since `i` last ran. A cold fetch or a conflict within
+//!   `f` already misses at every offset of this word phase;
 //! - a fetch of a placed line that hits without `f` misses at offset `d` when
 //!   a line `i` of `f` with `d + i` in its set ran since that line last ran.
 //!
@@ -188,7 +189,12 @@ fn offset_costs(
     // When each set last ran placed code (0: never).
     let mut ran = [0u32; SETS];
     let mut latest_placed = 0;
-    let mut own = Recency::new(f_lines);
+    // Lines one cache apart always occupy the same set. Track their
+    // latest tag separately so they can evict each other while charging
+    // at most one eviction to a placed line between two of its fetches.
+    let mut own = Recency::new(f_lines.min(SETS));
+    let mut own_tag = [NIL; SETS];
+    let mut unavoidable = 0u64;
     for (at, &id) in traces.windows[window].ids.iter().enumerate() {
         let now = at as u32 + 1;
         let segment = traces.segments[id as usize];
@@ -215,16 +221,21 @@ fn offset_costs(
             Role::Candidate(first) => {
                 for touch in lines.of(id, phase / 4) {
                     let i = first + u32::from(touch.line);
-                    let after = own.time[i as usize];
-                    if after != 0 && latest_placed > after {
+                    let set = i as usize & (SETS - 1);
+                    let after = own.time[set];
+                    if own_tag[set] != i {
+                        // Constant across line offsets but not across word phases.
+                        unavoidable += u64::from(touch.cost);
+                        own_tag[set] = i;
+                    } else if latest_placed > after {
                         charge_offsets(&mut cost, &ran, i, after, touch.cost);
                     }
-                    own.touch(i, now);
+                    own.touch(set as u32, now);
                 }
             }
         }
     }
-    cost.map(|cycles| cycles as f64)
+    cost.map(|cycles| (cycles + unavoidable) as f64)
 }
 
 /// Rotate the set times into offset order with two contiguous slices.
@@ -956,6 +967,107 @@ mod tests {
         }
         // Somewhere f1 overlaps f0 and costs more.
         assert!(cost[0] > cost[16]);
+    }
+
+    #[test]
+    fn self_evictions_do_not_reverse_the_preferred_offset() {
+        let link = link(&[32, CACHE + 16]);
+        let a = link.sections[0].start;
+        let f = link.sections[1].start;
+        let events =
+            [f, a + 16, f, f + CACHE, a, f, f + CACHE].map(|pc| Event::Run { pc, words: 4 });
+        let traces = traces_for(&link, &events);
+        let lines = Lines::new(&traces);
+        let roles: Vec<_> = traces
+            .chunks
+            .iter()
+            .map(|chunk| match chunk.unit {
+                0 => Role::Placed(a),
+                _ => Role::Candidate(chunk.index * CHUNK_LINES),
+            })
+            .collect();
+        let cost = offset_costs(&traces, &lines, 0, &roles, line_count(&link, 1, 0), 0);
+        let mut address = link.realize(&[]);
+        for (offset, expected) in [(0, 30), (1, 35)] {
+            address[1] = 0x8020_0000 + 16 * offset;
+            assert_eq!(traces.simulate(0, &address).stalls, expected);
+        }
+        assert_eq!(cost[1] - cost[0], 5.0);
+    }
+
+    #[test]
+    fn cache_sized_strides_charge_each_eviction_once_at_every_word_offset() {
+        let link = link(&[16, CACHE * 2 + 32]);
+        let a = link.sections[0].start;
+        let f = link.sections[1].start;
+        // Two candidate lines can evict a single resident line only once.
+        // A return to a displaced candidate line misses even without a resident.
+        let events: Vec<_> = [
+            a,
+            f,
+            f + CACHE,
+            a,
+            f,
+            f + CACHE,
+            a,
+            f,
+            f + CACHE * 2,
+            f,
+            f + 12,
+            f + 16,
+            a,
+        ]
+        .into_iter()
+        .map(|pc| Event::Run { pc, words: 1 })
+        .collect();
+        let traces = traces_for(&link, &events);
+        let lines = Lines::new(&traces);
+        let roles: Vec<_> = traces
+            .chunks
+            .iter()
+            .map(|chunk| match chunk.unit {
+                0 => Role::Placed(a),
+                _ => Role::Candidate(chunk.index * CHUNK_LINES),
+            })
+            .collect();
+        for phase in [0, 4, 8, 12] {
+            let cost = offset_costs(
+                &traces,
+                &lines,
+                0,
+                &roles,
+                line_count(&link, 1, phase),
+                phase,
+            );
+            for (d, actual) in cost.into_iter().enumerate() {
+                // Replay the first-touch model directly, with distinct physical
+                // addresses for the two functions, and subtract the placed run.
+                let mut tags = [NIL; SETS];
+                let mut stalls = 0;
+                for &id in &traces.windows[0].ids {
+                    let chunk = traces.segments[id as usize].chunk as usize;
+                    let base = match roles[chunk] {
+                        Role::Placed(pc) => pc,
+                        Role::Candidate(first) => 0x8020_0000 + 16 * (d as u32 + first) + phase,
+                        Role::Absent => unreachable!(),
+                    };
+                    for t in lines.of(id, (base >> 2) & 3) {
+                        let tag = (base >> 4) + u32::from(t.line);
+                        let slot = &mut tags[tag as usize % SETS];
+                        if *slot != tag {
+                            stalls += u64::from(t.cost);
+                            *slot = tag;
+                        }
+                    }
+                }
+                let initial = lines.of(traces.windows[0].ids[0], 0)[0].cost;
+                assert_eq!(
+                    actual,
+                    (stalls - u64::from(initial)) as f64,
+                    "phase {phase} offset {d}"
+                );
+            }
+        }
     }
 
     /// f0 and f2 alternate and share a set as linked; f1 and f3 are cold.
