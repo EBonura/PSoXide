@@ -1044,7 +1044,7 @@ pub fn recorded(link: &Link, listed: &[usize]) -> layout::Recorded {
 pub const USAGE: &str = "\
        psoxide-pgo search <in.layout> <link.map> <image.exe> <linker-script> <out.layout>
                           (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--threads N]
-                          [--start greedy|link|recorded] [--share F] [--passes N] [--top N]
+                          [--start greedy|link|recorded|resume] [--share F] [--passes N] [--top N]
                           [--offsets N] [--overlays MANIFEST]
        psoxide-pgo icache <link.map> <image.exe> <linker-script> (--trace NAME MAP EXE TRACE)...
                           [--order FILE]... [--at MAP EXE]... [--layout FILE]... [--functions]
@@ -1381,16 +1381,20 @@ fn run_search(args: &Args) -> Result<()> {
             placement.order
         }
         "link" => Vec::new(),
-        "recorded" => {
+        "recorded" | "resume" => {
             let recorded = profile
                 .placement
                 .as_ref()
-                .ok_or("--start recorded needs a layout with a recorded placement")?;
+                .ok_or("--start recorded or resume needs a layout with a recorded placement")?;
             let placement =
                 layout::recorded_order(recorded, &link.sections, &link.image, &patterns)?;
             placement.order
         }
-        other => return Err(format!("--start wants greedy, link or recorded, not {other}").into()),
+        other => {
+            return Err(
+                format!("--start wants greedy, link, recorded or resume, not {other}").into(),
+            )
+        }
     };
     run_conflict(args, &text, &link, &traces, &seed, output)
 }
@@ -1486,39 +1490,42 @@ fn run_conflict(
         );
     }
     let lines = conflict::Lines::new(traces);
-    let built = conflict::construct(link, traces, &lines, &scale, args.share, args.threads, true);
-    let (listed, gap) = built.plan.listing(link, &built.pool);
-    let address = link.realize(&listed);
-    let missed = built
-        .plan
-        .hot
-        .iter()
-        .zip(&built.plan.target)
-        .filter(|&(&f, &target)| address[f] % CACHE != target)
-        .count();
-    println!(
+    let initial = if args.start == "resume" {
+        let laid = conflict::Laid::restore(start, &pool, seed).ok_or(
+            "cannot resume this order with the current hot sections, use --start recorded to rebuild it",
+        )?;
+        println!("resuming refinement with the exact recorded gap fillers");
+        (laid, seed_stalls.clone())
+    } else {
+        let built =
+            conflict::construct(link, traces, &lines, &scale, args.share, args.threads, true);
+        let (listed, gap) = built.plan.listing(link, &built.pool);
+        let address = link.realize(&listed);
+        let stalls = window_stalls(traces, &address);
+        let missed = built
+            .plan
+            .hot
+            .iter()
+            .zip(&built.plan.target)
+            .filter(|&(&f, &target)| address[f] % CACHE != target)
+            .count();
+        println!(
         "constructed: {}; {} functions placed ({:.2}% of the weight), {} off their offset, {} B \
          of gap, {:.0} s",
-        stalls_line(traces, &address),
+        format_stalls(traces, &stalls),
         built.plan.hot.len(),
         100.0 * built.placed_weight / built.total_weight.max(f64::MIN_POSITIVE),
         missed,
         gap,
         began.elapsed().as_secs_f64()
     );
+        (conflict::Laid::new(built.plan, link, &built.pool), stalls)
+    };
     let refine = conflict::Refine {
         threads: args.threads,
         ..args.refine
     };
-    let refined = conflict::refine(
-        link,
-        traces,
-        &lines,
-        &built.pool,
-        built.plan,
-        &baseline,
-        &refine,
-    );
+    let refined = conflict::refine(link, traces, &lines, &pool, initial, &baseline, &refine);
     let selected = best_layout(
         link,
         traces,
@@ -1545,10 +1552,14 @@ fn run_conflict(
         "refined objective {:.6}, selected {}",
         refined.cost, selected.name
     );
+    let source = if args.start == "resume" {
+        "resume".to_string()
+    } else {
+        format!("share {}", args.share)
+    };
     let summary = format!(
-        "method conflict share {} passes {} top {} offsets {}: {} window replays, {} moves kept, \
+        "method conflict {source} passes {} top {} offsets {}: {} window replays, {} moves kept, \
          objective {:.4} -> {:.4}",
-        args.share,
         refine.passes,
         refine.top,
         refine.offsets,

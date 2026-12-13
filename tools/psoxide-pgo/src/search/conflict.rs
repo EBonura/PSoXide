@@ -556,7 +556,7 @@ pub struct Refine {
 /// the gaps beside the function it moves and the rest of the layout stays
 /// where it was (a replay of the sets it touched then scores it).
 #[derive(Clone, Debug)]
-struct Laid {
+pub(super) struct Laid {
     plan: Plan,
     /// Per entry of the plan: the pool slots in the gap in front of it.
     fills: Vec<Vec<usize>>,
@@ -565,7 +565,7 @@ struct Laid {
 
 impl Laid {
     /// `plan` as [`Plan::listing`] lays it out.
-    fn new(plan: Plan, link: &Link, pool: &Pool) -> Self {
+    pub(super) fn new(plan: Plan, link: &Link, pool: &Pool) -> Self {
         let mut laid = Self {
             fills: vec![Vec::new(); plan.hot.len()],
             used: vec![false; pool.0.len()],
@@ -576,6 +576,40 @@ impl Laid {
             at = laid.refill(link, pool, i, at);
         }
         laid
+    }
+
+    /// Restore the exact cold sections between successive hot entries.
+    /// A different hot set may make the saved order impossible to represent.
+    pub(super) fn restore(plan: Plan, pool: &Pool, seed: &[usize]) -> Option<Self> {
+        let slots: HashMap<_, _> = pool
+            .0
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect();
+        let mut used = vec![false; pool.0.len()];
+        let mut fills = Vec::with_capacity(plan.hot.len());
+        let mut order = seed.iter();
+        for &hot in &plan.hot {
+            let mut gap = Vec::new();
+            loop {
+                let &k = order.next()?;
+                if k == hot {
+                    break;
+                }
+                let &slot = slots.get(&k)?;
+                if std::mem::replace(&mut used[slot], true) {
+                    return None;
+                }
+                gap.push(slot);
+            }
+            fills.push(gap);
+        }
+        if order.next().is_some() || fills.is_empty() {
+            return None;
+        }
+        Some(Self { plan, fills, used })
     }
 
     /// Fill the gap in front of entry `i` from free slots, its function
@@ -688,12 +722,12 @@ fn score(
 /// against everything else as it lies; the `offsets` that it says gain most
 /// are replayed, and the best is kept when the replay says the objective
 /// falls.
-pub fn refine(
+pub(super) fn refine(
     link: &Link,
     traces: &Traces,
     lines: &Lines,
     pool: &Pool,
-    plan: Plan,
+    initial: (Laid, Vec<u64>),
     baseline: &[u64],
     settings: &Refine,
 ) -> Refined {
@@ -703,12 +737,10 @@ pub fn refine(
         .zip(baseline)
         .map(|(window, &base)| window.weight / base.max(1) as f64)
         .collect();
-    let mut laid = Laid::new(plan, link, pool);
+    let (mut laid, mut stalls) = initial;
     let mut listed = laid.listed(pool);
     let mut address = link.realize(&listed);
-    let mut stalls: Vec<u64> = (0..traces.windows.len())
-        .map(|w| traces.simulate(w, &address).stalls)
-        .collect();
+    debug_assert_eq!(stalls, super::window_stalls(traces, &address));
     let mut current = objective(traces, &stalls, baseline);
     let mut delta = Delta::new(traces, &address, stalls.clone());
     let mut evaluations = traces.windows.len();
@@ -988,6 +1020,20 @@ mod tests {
     }
 
     #[test]
+    fn resume_keeps_exact_fill_and_rejects_incompatible_orders() {
+        let (link, traces) = conflicting();
+        let pool = Pool::new(&link, &traces);
+        let seed = [3, 0, 1, 2];
+        let plan = plan_of(&link, &traces, &link.realize(&seed));
+        let restored = Laid::restore(plan.clone(), &pool, &seed).unwrap();
+        assert_eq!(restored.listed(&pool), seed);
+        assert!(restored.used.iter().all(|u| *u));
+        for invalid in [&[0][..], &[0, 2, 3], &[0, 1, 1, 2], &[2, 0]] {
+            assert!(Laid::restore(plan.clone(), &pool, invalid).is_none());
+        }
+    }
+
+    #[test]
     fn refinement_finds_the_separation_and_is_the_same_on_any_thread_count() {
         let (link, traces) = conflicting();
         let lines = Lines::new(&traces);
@@ -1006,7 +1052,7 @@ mod tests {
             &traces,
             &lines,
             &pool,
-            start.clone(),
+            (Laid::new(start.clone(), &link, &pool), baseline.clone()),
             &baseline,
             &settings,
         );
@@ -1016,7 +1062,7 @@ mod tests {
             &traces,
             &lines,
             &pool,
-            start,
+            (Laid::new(start, &link, &pool), baseline.clone()),
             &baseline,
             &Refine {
                 threads: 3,

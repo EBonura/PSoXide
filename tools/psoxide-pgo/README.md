@@ -362,6 +362,13 @@ placement (`--layout`) against the same traces, and `--functions` lists the
 instructions each function ran in each window, which says when two runs did
 different work.
 
+For a quick additional pass on the same linked code and traces, use
+`--start resume --passes 1`. This skips construction and refines the saved
+order directly, including its exact gap fillers. The construction setting
+`--share` has no effect here. If the traced sections no longer fit the saved
+order, use `--start recorded` to reconstruct it. After code changes that
+invalidate recorded hashes, start from a freshly bound greedy layout.
+
 The traces are working files (Half-Life: 105 to 125 MB each, 700 to 780
 million instructions per window): delete them once the layout is committed.
 
@@ -515,8 +522,10 @@ moves it or fills a gap with it.
   the same 1% limit. Overlays a window does not load cost it nothing, and two
   windows that load different overlays at one address each see their own.
 
-A window must not span a load that changes its overlays (keep it inside one
-map). Two overlays one window loads must not share an address. Overlays the
+Prefer a single map per window. A route crossing a load can use one window
+only if each executed overlay occupies a distinct fixed address range for
+the entire trace. Declare the union, including the loader if it executes.
+If two overlays reuse any address, split the trace at the change. Overlays the
 program relocates at run time (loaded at an address chosen while it plays)
 are not covered: the manifest names fixed run addresses. Without
 `--overlays` every mode reads exactly as before.
