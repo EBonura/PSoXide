@@ -34,6 +34,7 @@ use std::process::Command;
 use std::time::SystemTime;
 
 pub mod components;
+mod local;
 pub mod sha256;
 
 /// Boxed-error result, since every failure here ends a build.
@@ -215,18 +216,20 @@ pub fn pinned_source_root() -> PathBuf {
 
 /// Hydrate `source` into `destination`, skipping the copy when a marker shows
 /// it is already there. `id` records what it came from; pass `None` for a
-/// working tree, which is never reused because it can change underneath you.
+/// working tree. For a local source both trees must still match the last copy.
 pub fn hydrate(source: &Path, destination: &Path, id: Option<&str>, quiet: bool) -> Result<()> {
     verify_tree(source)?;
+    let local = id.is_none();
     let id = match id {
         Some(id) => id.to_string(),
         None => format!("local:{}", source.display()),
     };
     let reusable = id.starts_with("git:");
     let marker = destination.join(MARKER);
-    if reusable
+    if (reusable || local)
         && fs::read_to_string(&marker).ok().as_deref() == Some(id.as_str())
         && destination.join(SENTINEL).is_file()
+        && (reusable || local::matches(source, destination))
     {
         if !quiet {
             println!("psoxide-link: {} already at {id}", destination.display());
@@ -238,6 +241,9 @@ pub fn hydrate(source: &Path, destination: &Path, id: Option<&str>, quiet: bool)
     }
     fs::create_dir_all(destination)?;
     let files = copy_tree(source, destination, Path::new(""))?;
+    if local {
+        local::record(destination)?;
+    }
     // Written last, so an interrupted copy is not mistaken for a finished one.
     fs::write(&marker, &id)?;
     println!(
