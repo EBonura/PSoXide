@@ -155,6 +155,8 @@ pub fn run(ctx: &Ctx<'_>) -> StageResult {
 fn one(ctx: &Ctx<'_>, size: &crate::game::Size) -> Result<(Outcome, bool), String> {
     let map = size.map_path(ctx.game, &ctx.repo).ok_or("no map")?;
     let mut key = Key::new("size");
+    // Earlier receipts counted reserved module pools as free heap.
+    key.part("heap accounting", "linker-end-v2");
     key.file("map", &map)?;
     let base = ctx
         .baseline

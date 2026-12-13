@@ -76,24 +76,24 @@ impl LinkMap {
                 "+" => sign = 1,
                 "-" => sign = -1,
                 t => {
-                    let v = if let Some(h) = t.strip_prefix("0x") {
+                    let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
                         i64::from_str_radix(h, 16).ok()?
                     } else if let Some(k) = t.strip_suffix('K') {
-                        k.parse::<i64>().ok()? * 1024
+                        k.parse::<i64>().ok()?.checked_mul(1024)?
                     } else if let Some(m) = t.strip_suffix('M') {
-                        m.parse::<i64>().ok()? * 1024 * 1024
+                        m.parse::<i64>().ok()?.checked_mul(1024 * 1024)?
                     } else if let Ok(n) = t.parse::<i64>() {
                         n
                     } else {
                         let (_, e) = self.exprs.iter().rev().find(|(n, _)| n == t)?;
                         self.eval(e, depth + 1)? as i64
                     };
-                    acc += sign * v;
+                    acc = acc.checked_add(sign.checked_mul(v)?)?;
                     sign = 1;
                 }
             }
         }
-        Some(acc as u32)
+        u32::try_from(acc).ok()
     }
 
     /// `STACK_RESERVE`, the bytes the link keeps for the stack below `STACK_INIT`.
@@ -148,14 +148,41 @@ impl LinkMap {
         Ok(top)
     }
 
-    /// Bytes between the heap start and the stack reserve, the figure every
-    /// builder reports as `heap_free`.
+    fn heap_end_expr(&self) -> Option<&str> {
+        self.exprs
+            .iter()
+            .rev()
+            .find(|(n, _)| n == "__heap_end")
+            .map(|(_, expr)| expr.as_str())
+    }
+
+    /// Exclusive heap boundary. An explicit linker expression can reserve a
+    /// pool below the stack. lld prints the location counter in the address
+    /// column, so that column only gives the boundary for an assignment to `.`.
+    /// Old maps without the assignment use the stock SDK stack boundary.
+    #[must_use]
+    pub fn heap_end(&self) -> Option<u32> {
+        match self.heap_end_expr() {
+            Some(".") => self.script_value("__heap_end"),
+            Some(expr) => self.eval(expr, 0),
+            None => self.eval("STACK_INIT - STACK_RESERVE", 0),
+        }
+    }
+
+    /// Bytes in `__heap_start..__heap_end`, excluding reserved pools.
     pub fn heap_free(&self) -> Option<u32> {
         let start = self.script_value("__heap_start")?;
-        let end = self
-            .eval("STACK_INIT - STACK_RESERVE", 0)
-            .or_else(|| self.script_value("__heap_end"))?;
-        end.checked_sub(start)
+        match self.heap_end() {
+            Some(end) => end.checked_sub(start),
+            // Preserve the zero budget of older stock maps with an opaque
+            // RAM_SIZE. Never infer a positive span from assignment VMAs.
+            None if self.script_value("__heap_end") == Some(start)
+                && self.heap_end_expr() == Some("STACK_INIT - STACK_RESERVE") =>
+            {
+                Some(0)
+            }
+            None => None,
+        }
     }
 }
 
@@ -209,8 +236,8 @@ pub fn parse(text: &str) -> LinkMap {
                 current_out = Some(map.outputs.len() - 1);
             }
             8 => {
-                let Some(out) = current_out else { continue };
                 if let Some((object, section)) = split_input(body) {
+                    let Some(out) = current_out else { continue };
                     map.sections.push(Section {
                         out: map.outputs[out].name.clone(),
                         object: object.to_string(),
@@ -220,7 +247,10 @@ pub fn parse(text: &str) -> LinkMap {
                         align,
                         syms: Vec::new(),
                     });
-                } else if let Some((name, _)) = body.split_once(" = ") {
+                } else if let Some((name, expr)) = body.split_once(" = ") {
+                    if name == "__heap_end" {
+                        map.exprs.push((name.to_string(), expr.trim().to_string()));
+                    }
                     if name.starts_with("__") {
                         map.script.push((name.trim().to_string(), vma));
                     }
@@ -358,6 +388,26 @@ mod tests {
        0        0        0     1 RAM_SIZE = DEFINED(RAM_SIZE_OVERRIDE) ? RAM_SIZE_OVERRIDE : 2M
        0        0        0     1 STACK_INIT = RAM_BASE + RAM_SIZE - 0x100
 ";
+
+    #[test]
+    fn module_pool_is_not_free_heap() {
+        let map = format!(
+            "{RAM_LINES}
+       0        0        0     1 STACK_RESERVE = 0xc000
+       0        0        0     1 POOL_BYTES = 0x1b000
+       0        0        0     1 POOL_BASE = STACK_INIT - STACK_RESERVE - POOL_BYTES
+801d7b44 801d7b44        0     1 __heap_start = __bss_end
+801d7b44 801d7b44        0     1 __heap_end = POOL_BASE
+"
+        );
+        assert_eq!(parse(&map).heap_free(), Some(5052));
+        let inside = map.replace("1 __heap_end", "1         __heap_end");
+        assert_eq!(parse(&inside).heap_free(), Some(5052));
+        let unknown = map.replace("__heap_end = POOL_BASE", "__heap_end = UNKNOWN");
+        assert_eq!(parse(&unknown).heap_free(), None);
+        let over = map.replace("0x1b000", "0x20000");
+        assert_eq!(parse(&over).heap_free(), None);
+    }
 
     #[test]
     fn the_stack_top_is_read_from_the_link_not_a_constant() {

@@ -4,7 +4,7 @@
 //! psoxide-size audit  MAP [--exe EXE] [--top N] [--json] [--budget CLASS=BYTES]...
 //! psoxide-size diff   BEFORE.map AFTER.map
 //! psoxide-size faults MAP RAM.bin
-//! psoxide-size ram    MAP [--items] [--floor BYTES|FILE]
+//! psoxide-size ram    MAP [--items|--json] [--floor BYTES|FILE]
 //! psoxide-size block  EXE MAGIC:VERSION:LEN:NAME...
 //! ```
 //!
@@ -358,7 +358,7 @@ fn load(path: &str) -> Result<LinkMap, String> {
 
 fn run() -> Result<ExitCode, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: psoxide-size audit MAP [--exe EXE] [--top N] [--json] [--list CLASS] [--budget CLASS=BYTES]...\n       psoxide-size diff BEFORE.map AFTER.map\n       psoxide-size panic-flags [--toml]   (the shared panic policy; PSOXIDE_PANIC_MESSAGES=1 restores messages)\n       psoxide-size faults MAP RAM.bin   (exit 1 when psx-rt recorded a CPU exception)\n       psoxide-size ram MAP [--items] [--floor BYTES|FILE]   (free RAM and where the rest went; exit 1 under the floor)\n       psoxide-size block EXE MAGIC:VERSION:LEN:NAME...   (address of each versioned state block in a PS-X EXE)";
+    let usage = "usage: psoxide-size audit MAP [--exe EXE] [--top N] [--json] [--list CLASS] [--budget CLASS=BYTES]...\n       psoxide-size diff BEFORE.map AFTER.map\n       psoxide-size panic-flags [--toml]   (the shared panic policy; PSOXIDE_PANIC_MESSAGES=1 restores messages)\n       psoxide-size faults MAP RAM.bin   (exit 1 when psx-rt recorded a CPU exception)\n       psoxide-size ram MAP [--items|--json] [--floor BYTES|FILE]   (free RAM and where the rest went; exit 1 under the floor)\n       psoxide-size block EXE MAGIC:VERSION:LEN:NAME...   (address of each versioned state block in a PS-X EXE)";
     match args.first().map(String::as_str) {
         Some("audit") => {
             let mut map_path = None;
@@ -441,21 +441,27 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Some("ram") => {
-            let (mut map_path, mut items, mut floor) = (None, false, None);
+            let (mut map_path, mut items, mut json, mut floor) = (None, false, false, None);
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--items" => items = true,
+                    "--json" => json = true,
                     "--floor" => floor = Some(it.next().ok_or(usage)?.clone()),
                     other if map_path.is_none() => map_path = Some(other.to_string()),
                     _ => return Err(usage.into()),
                 }
             }
+            if items && json {
+                return Err("--items and --json are separate output formats".into());
+            }
             let parsed = ram::read(&load(&map_path.ok_or(usage)?)?);
-            let free = parsed
-                .free
-                .ok_or("the map has no __heap_start (not a psoxide.ld link)")?;
-            if items {
+            let missing = "the map has no usable __heap_start..__heap_end range";
+            if json {
+                println!("{}", ram::json_report(&parsed));
+            } else if parsed.free.is_none() {
+                return Err(missing.into());
+            } else if items {
                 print!("{}", ram::items(&parsed));
             } else {
                 print!("{}", ram::report(&parsed));
@@ -471,11 +477,23 @@ fn run() -> Result<ExitCode, String> {
                     ram::parse_floor(&text).ok_or(format!("{floor} holds no floor in bytes"))?
                 }
             };
+            let free = if json {
+                let headroom = parsed.headroom().ok_or(missing)?;
+                let Ok(bytes) = u32::try_from(headroom) else {
+                    eprintln!("RAM budget: {headroom} B headroom is under the {floor} B floor");
+                    return Ok(ExitCode::from(1));
+                };
+                bytes
+            } else {
+                parsed.free.ok_or(missing)?
+            };
             if ram::fits(free, floor) {
-                println!(
-                    "RAM budget: {free} B free, floor {floor} B ({} B of allowance)",
-                    free - floor
-                );
+                if !json {
+                    println!(
+                        "RAM budget: {free} B free, floor {floor} B ({} B of allowance)",
+                        free - floor
+                    );
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             eprintln!(

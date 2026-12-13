@@ -4,12 +4,11 @@
 //! (`.overlay.*`, linked above main RAM and stored on the disc) are listed
 //! apart because they do not occupy the image.
 //!
-//! Free RAM is `STACK_INIT - STACK_RESERVE - __heap_start`: the bytes the
-//! linker leaves for the heap, which is what the link asserts against (the
-//! reserve is the map's own `STACK_RESERVE`, so a game that links a smaller one
-//! is measured against that).
+//! Free RAM is the heap the linker leaves after all reservations, including
+//! any module pool below the stack.
 
 use crate::map::{LinkMap, Section};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -91,10 +90,24 @@ pub struct Ram {
     pub data_total: u32,
     /// Size of the `.bss` output section.
     pub bss_total: u32,
-    /// Bytes between `__heap_start` and the stack reserve.
+    /// First byte available after the image.
+    pub heap_start: Option<u32>,
+    /// Exclusive heap limit after the module pool and stack reservations.
+    pub heap_end: Option<u32>,
+    /// Bytes between `__heap_start` and `__heap_end`.
     pub free: Option<u32>,
     /// `STACK_RESERVE` from the map.
     pub stack_reserve: Option<u32>,
+    /// Initial stack pointer from the link.
+    pub stack_init: Option<u32>,
+}
+
+impl Ram {
+    /// Signed bytes left, including deficits in a map emitted by a failed link.
+    #[must_use]
+    pub fn headroom(&self) -> Option<i64> {
+        Some(i64::from(self.heap_end?) - i64::from(self.heap_start?))
+    }
 }
 
 /// The crate an object file belongs to: `deps/game-<hash>.rcgu.o` is `game`,
@@ -148,6 +161,9 @@ pub fn read(map: &LinkMap) -> Ram {
             name: item_name(sec),
         });
     }
+    ram.heap_start = map.script_value("__heap_start");
+    ram.heap_end = map.heap_end();
+    ram.stack_init = map.stack_init().ok();
     ram.stack_reserve = map.stack_reserve();
     ram.free = map.heap_free();
     ram
@@ -213,7 +229,7 @@ pub fn report(ram: &Ram) -> String {
     let free = ram.free.unwrap_or(0);
     let _ = writeln!(
         out,
-        "heap region {free} B (link time: STACK_INIT - STACK_RESERVE - __heap_start)"
+        "heap region {free} B (link time: __heap_end - __heap_start)"
     );
     let _ = writeln!(
         out,
@@ -260,6 +276,64 @@ pub fn report(ram: &Ram) -> String {
     out
 }
 
+/// Machine-readable link-time accounting. Output section totals already
+/// include the placed inputs. Owner totals and largest symbols describe the
+/// same inputs and never add to the resident total.
+#[must_use]
+pub fn json_report(ram: &Ram) -> Value {
+    let resident = u64::from(ram.text_total) + u64::from(ram.data_total) + u64::from(ram.bss_total);
+    let stack_bottom = ram
+        .stack_init
+        .zip(ram.stack_reserve)
+        .and_then(|(top, reserve)| top.checked_sub(reserve));
+    let pool = stack_bottom
+        .zip(ram.heap_end)
+        .and_then(|(bottom, end)| bottom.checked_sub(end));
+    let mut owners = BTreeMap::<String, u64>::new();
+    let mut placed = Vec::new();
+    for item in &ram.items {
+        if item.kind != Kind::Overlay {
+            *owners.entry(origin_of(item)).or_default() += u64::from(item.size);
+            placed.push(item);
+        }
+    }
+    let attributed = owners.values().sum::<u64>();
+    placed.sort_by(|a, b| b.size.cmp(&a.size).then(a.name.cmp(&b.name)));
+    let largest: Vec<Value> = placed
+        .into_iter()
+        .take(TOP)
+        .map(|item| {
+            json!({
+                "section": item.kind.short(),
+                "bytes": item.size,
+                "name": item.name,
+                "owner": origin_of(item),
+                "module": module_of(item),
+            })
+        })
+        .collect();
+    json!({
+        "schema": 1,
+        "resident": {
+            "text": ram.text_total,
+            "data": ram.data_total,
+            "bss": ram.bss_total,
+            "total": resident,
+            "unattributed": resident.checked_sub(attributed),
+        },
+        "heap_start": ram.heap_start,
+        "heap_end": ram.heap_end,
+        "headroom": ram.headroom(),
+        "heap_free": ram.headroom().and_then(|n| u32::try_from(n).ok()),
+        "pool_reserved": pool,
+        "stack_init": ram.stack_init,
+        "stack_reserve": ram.stack_reserve,
+        "stack_bottom": stack_bottom,
+        "by_owner": owners,
+        "largest_symbols": largest,
+    })
+}
+
 /// Every placed input section, one per line: `kind size crate name`, largest
 /// first, tab separated. For diffing two links or finding a symbol the report
 /// folded away.
@@ -282,9 +356,8 @@ pub fn items(ram: &Ram) -> String {
 }
 
 /// Free RAM of a link map's text: the figure `psoxide-size ram` prints and every
-/// gate compares with a floor. It is measured to `STACK_INIT - STACK_RESERVE`, the
-/// address the link itself asserts against. `None` when the map has no
-/// `__heap_start` (it is not a psoxide.ld link).
+/// gate compares with a floor. `None` when the link map does not specify a
+/// usable heap range.
 #[must_use]
 pub fn free_ram(map_text: &str) -> Option<u32> {
     crate::map::parse(map_text).heap_free()
@@ -364,6 +437,62 @@ mod tests {
         let ram = read(&parse(MAP));
         assert_eq!(ram.stack_reserve, Some(0xd000));
         assert_eq!(ram.free, Some(0x801f_ff00 - 0xd000 - 0x8001_0600));
+    }
+
+    #[test]
+    fn json_counts_each_resident_input_once_and_keeps_padding_separate() {
+        let alias = "80010200 80010200      300     1                 game::asset::ALIAS\n";
+        let text = MAP.replace(
+            "80010600 80010600        0     1         __bss_end",
+            &format!("{alias}80010600 80010600        0     1         __bss_end"),
+        );
+        let report = json_report(&read(&parse(&text)));
+        assert_eq!(
+            report["resident"],
+            json!({
+                "text": 0x100, "data": 0x20, "bss": 0x400, "total": 0x520, "unattributed": 0x110,
+            })
+        );
+        assert_eq!(report["by_owner"]["game"], 0x300 + 0x78);
+        assert_eq!(report["by_owner"]["game_core"], 0x88);
+        assert_eq!(report["largest_symbols"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            report["largest_symbols"][0]["name"],
+            "game::asset::BIG (.0)"
+        );
+        assert_eq!(report["largest_symbols"][0]["module"], "game::asset");
+        assert_eq!(report["pool_reserved"], 0);
+    }
+
+    #[test]
+    fn json_separates_module_pool_stack_headroom_and_unknowns() {
+        let text = MAP
+            .replace("STACK_RESERVE = 0xD000", "STACK_RESERVE = 0xc000")
+            .replace(
+                "__heap_end = STACK_INIT - STACK_RESERVE",
+                "__heap_end = POOL_BASE",
+            )
+            .replace("80010600", "801d7b44");
+        let pool = "       0        0        0     1 POOL_BYTES = 0x1b000\n       0        0        0     1 POOL_BASE = STACK_INIT - STACK_RESERVE - POOL_BYTES\n";
+        let report = json_report(&read(&parse(&format!("{pool}{text}"))));
+        assert_eq!(report["stack_init"], 0x801f_ff00u32);
+        assert_eq!(report["stack_reserve"], 0xc000);
+        assert_eq!(report["stack_bottom"], 0x801f_3f00u32);
+        assert_eq!(report["pool_reserved"], 110592);
+        assert_eq!(report["heap_start"], 0x801d_7b44u32);
+        assert_eq!(report["heap_end"], 0x801d_8f00u32);
+        assert_eq!(report["headroom"], 5052);
+        assert_eq!(report["heap_free"], 5052);
+
+        let overflow = format!("{pool}{text}").replace("801d7b44", "801d9000");
+        let report = json_report(&read(&parse(&overflow)));
+        assert_eq!(report["headroom"], -256);
+        assert_eq!(report["heap_free"], Value::Null);
+
+        let report = json_report(&read(&parse(&text)));
+        for key in ["headroom", "heap_free", "heap_end", "pool_reserved"] {
+            assert_eq!(report.get(key), Some(&Value::Null));
+        }
     }
 
     #[test]

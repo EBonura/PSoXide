@@ -7,6 +7,7 @@ description = "Classify the bytes of a PS1 guest image from its lld link map: pa
 
 [dependencies]
 rustc-demangle = "0.1"
+serde_json = { workspace = true }
 
 [lib]
 name = "psoxide_size"

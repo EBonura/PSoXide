@@ -385,11 +385,20 @@ dependencies = [
 name = "psoxide-hazard"
 version = "0.1.0"
 dependencies = [
+ "psoxide-size",
  "psx-disasm",
  "psx-gate",
  "psx-residency",
  "psx-scene-abi",
  "regex",
+ "serde_json",
+]
+
+[[package]]
+name = "psoxide-size"
+version = "0.1.0"
+dependencies = [
+ "rustc-demangle",
  "serde_json",
 ]
 
@@ -803,6 +812,12 @@ dependencies = [
  "serde",
  "serde_derive",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "serde"

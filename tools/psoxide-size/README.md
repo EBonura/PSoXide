@@ -7,7 +7,7 @@ psoxide-size audit MAP [--exe EXE] [--top N] [--json] [--list CLASS] [--budget C
 psoxide-size diff BEFORE.map AFTER.map
 psoxide-size panic-flags [--toml]
 psoxide-size faults MAP RAM.bin
-psoxide-size ram MAP [--items] [--floor BYTES|FILE]
+psoxide-size ram MAP [--items|--json] [--floor BYTES|FILE]
 psoxide-size block EXE MAGIC:VERSION:LEN:NAME...
 ```
 
@@ -25,7 +25,7 @@ psoxide-size block EXE MAGIC:VERSION:LEN:NAME...
 
 It also lists the largest input sections and statics, bytes per crate, alignment padding between input
 sections, generic functions that exist in 2 or more instantiations, duplicated read-only constants and
-all-zero `.data`. `heap_free` is `STACK_INIT - STACK_RESERVE - __heap_start`, the figure builders report.
+all-zero `.data`. `heap_free` is `__heap_end - __heap_start`, the figure builders report.
 `--budget panic_machinery=2048` (or any class name) exits 1 when the class is over, for a CI size line.
 The classifier works on a map alone; `--exe` only sharpens strings, locations and duplicates.
 
@@ -47,9 +47,9 @@ clean and be smaller than its message build.
 ## Free RAM and the budget gate
 
 `ram` is the number a game's RAM budget gate reads and the table that says where the rest went.
-The first line is `heap region N B`: `STACK_INIT - STACK_RESERVE - __heap_start`, with the
-`STACK_RESERVE` the map itself names, so a game that links a smaller reserve is measured against
-its own (`audit --json` carries the same `heap_free` and `stack_reserve`). Below it: stack reserve,
+The first line gives `heap region N B` using the map's own heap boundaries.
+An explicit `__heap_end = POOL_BASE` excludes the module pool below the stack.
+`audit --json` carries the same `heap_free` and `stack_reserve`. The report continues with stack reserve,
 the image split into `.text`, `.data` (with the read-only data) and `.bss`, and per output section
 the bytes by crate, by module (the first two path segments of the symbol; the link is fat-LTO, so
 the symbol path, not the object file, says where code came from) and the 30 largest symbols.
@@ -58,9 +58,31 @@ image. `--items` prints every placed input section as `kind size crate name`, la
 diffing two links. `--floor` takes a byte count or a file whose first number on its first
 non-comment line is the floor, prints the margin and exits 1 when the link is under it.
 
+### Machine-readable RAM report
+
+Run `psoxide-size ram game.map --json` to read a single schema 1 JSON object even
+when the linker wrote a map for an oversized image. Addresses are unsigned integers.
+Sizes are bytes. An unavailable boundary or measurement is `null`.
+
+* `resident.total` sums the `text`, `data` and `bss` output section sizes, including
+  padding. It excludes overlays, gaps between sections and reserved pools.
+  `by_owner` breaks down those same bytes by crate. `resident.unattributed`
+  is the remainder, including alignment within each section.
+* `largest_symbols` lists up to 30 resident input sections in descending size order.
+  Aliases of one input share a single row. An unnamed input uses its section name.
+* `headroom` is the signed difference `heap_end - heap_start`. A negative value
+  reports a link deficit. `heap_free` is available only for a known nonnegative span.
+* `stack_bottom` is `stack_init - stack_reserve`. `pool_reserved` counts the
+  bytes from `heap_end` to `stack_bottom`, including any other reservations in
+  this gap. The map measures capacity only, with no runtime usage data.
+
+Without a floor JSON output is diagnostic. Add `--floor BYTES|FILE` to enforce
+a minimum. Exit status is 0 for a fit, 1 below the floor, or 2 for an unresolved
+boundary or invalid input. Diagnostics go to stderr.
+
 `psoxide-size ram` is the measure of free RAM, and the only one: the floor a game commits is
 compared with this number, exactly at the floor fits and one byte under does not
-(`psoxide_size::ram::fits`). The figure stops at `STACK_INIT - STACK_RESERVE`, the lowest address
+(`psoxide_size::ram::fits`). The stock heap stops at `STACK_INIT - STACK_RESERVE`, the lowest address
 the stack may reach and the one the link asserts against. A RAM report a game wrote itself has
 over-reported by 256 B, because the linker script's `RAM` region ends 256 B above that address, so
 a build it called fine could be under the floor. A game's budget gate and its link hook for

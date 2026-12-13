@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Post-link guest checks for PS1 executables: the R3000 load-delay hazard patcher (which also pads the image to its sector-rounded size) and scanner, and the scratchpad stack guard."
 
 [dependencies]
+psoxide-size = { path = "../psoxide-size" }
 psx-disasm = { path = "../../crates/psx-disasm" }
 regex = "1"
 serde_json = { workspace = true }

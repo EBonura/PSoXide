@@ -23,43 +23,47 @@ fn hex(field: &str) -> Option<u64> {
     u64::from_str_radix(field, 16).ok()
 }
 
-/// A `NAME = value` assignment the link map records from a `-T` file passed before psoxide.ld
-/// (how `RAM_SIZE_OVERRIDE` and `STACK_RESERVE_OVERRIDE` are given). Hex, decimal, or a
-/// decimal with a `K` or `M` suffix, as the script itself writes sizes.
-fn assignment(map: &str, name: &str) -> Option<u64> {
-    map.lines().find_map(|line| {
-        let rest = line.split_once(&format!(" {name} = "))?.1.trim();
-        if let Some(digits) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-            return u64::from_str_radix(digits, 16).ok();
+/// Use the same expression evaluator as the RAM budget gate. Partial editor
+/// maps can omit the SDK's standard definitions, but any explicit assignment
+/// (especially a pool below the stack) must be resolved on its own terms.
+fn resolved_end(text: &str) -> Option<u64> {
+    let mut map = psoxide_size::map::parse(text);
+    for (name, expr) in [
+        ("RAM_BASE", "0x80000000"),
+        (
+            "RAM_SIZE",
+            "DEFINED(RAM_SIZE_OVERRIDE) ? RAM_SIZE_OVERRIDE : 2M",
+        ),
+        ("STACK_INIT", "RAM_BASE + RAM_SIZE - 0x100"),
+        (
+            "STACK_RESERVE",
+            "DEFINED(STACK_RESERVE_OVERRIDE) ? STACK_RESERVE_OVERRIDE : 0x8000",
+        ),
+    ] {
+        if !map.exprs.iter().any(|(n, _)| n == name) {
+            map.exprs.push((name.into(), expr.into()));
         }
-        let (digits, scale) = match rest.as_bytes().last()? {
-            b'K' => (&rest[..rest.len() - 1], 1024),
-            b'M' => (&rest[..rest.len() - 1], 1024 * 1024),
-            _ => (rest, 1),
-        };
-        digits.parse::<u64>().ok().map(|value| value * scale)
-    })
+    }
+    map.heap_end().map(u64::from)
 }
 
-/// `__heap_end` of the link `map`: `STACK_INIT - STACK_RESERVE` with the link's own
-/// `RAM_SIZE_OVERRIDE` and `STACK_RESERVE_OVERRIDE` when the map records them, so a program
-/// linked under the scene core's window (`psx_scene_abi::RAM_SIZE_OVERRIDE`) is judged against
-/// its own top of RAM. Without either, [`HEAP_END`].
+/// The link's exclusive heap boundary, or zero for an unresolved expression.
 #[must_use]
 pub fn heap_end(map: &str) -> u64 {
-    let ram_size = assignment(map, "RAM_SIZE_OVERRIDE").unwrap_or(2 * 1024 * 1024);
-    let stack_reserve = assignment(map, "STACK_RESERVE_OVERRIDE").unwrap_or(0x8000);
-    (0x8000_0000 + ram_size - 0x100).saturating_sub(stack_reserve)
+    resolved_end(map).unwrap_or(0)
 }
 
 /// `(heap_start, heap_end)`: the start from the link map, the end [`heap_end`].
 #[must_use]
 pub fn heap_range(map: &str) -> Option<(u64, u64)> {
-    let start = map.lines().find_map(|line| {
+    Some((heap_start(map)?, resolved_end(map)?))
+}
+
+fn heap_start(map: &str) -> Option<u64> {
+    map.lines().find_map(|line| {
         let address = hex(line.split_whitespace().next()?)?;
         line.contains(" __heap_start ").then_some(address)
-    })?;
-    Some((start, heap_end(map)))
+    })
 }
 
 /// Size of the largest input section whose symbol ends in `suffix`.
@@ -97,8 +101,7 @@ pub fn check(map: &str, budget: &str) -> Result<String, String> {
     if value(budget, "need").unwrap_or(0) == 0 {
         return Ok("heap guard: no cooked grid level, nothing to check".into());
     }
-    let (start, _) =
-        heap_range(map).ok_or("heap guard: the link map has no __heap_start/__heap_end")?;
+    let start = heap_start(map).ok_or("heap guard: the link map has no __heap_start")?;
     verdict(budget, start, Some(map), "")
 }
 
@@ -121,7 +124,11 @@ pub fn verdict(
     if need == 0 {
         return Ok("heap guard: no cooked grid level, nothing to check".into());
     }
-    let (start, end) = (heap_start, map.map_or(HEAP_END, heap_end));
+    let start = heap_start;
+    let end = match map {
+        Some(text) => resolved_end(text).ok_or("heap guard: cannot resolve __heap_end")?,
+        None => HEAP_END,
+    };
     let heap = end.saturating_sub(start);
     let required = need + MARGIN_BYTES;
     let level = budget
@@ -249,6 +256,17 @@ mod tests {
     #[test]
     fn a_map_without_the_symbols_has_no_range() {
         assert_eq!(heap_range("nothing"), None);
+    }
+
+    #[test]
+    fn a_pool_below_the_stack_is_excluded_from_the_budget() {
+        let map = MAP.replace("STACK_INIT - STACK_RESERVE", "POOL_BASE");
+        assert_eq!(heap_range(&map), None);
+        assert!(check(&map, "need=1").unwrap_err().contains("__heap_end"));
+        let map = format!("       0        0        0     1 POOL_BASE = STACK_INIT - STACK_RESERVE - 0xA000\n{map}");
+        assert_eq!(heap_end(&map), HEAP_END - 0xa000);
+        assert!(check(&map, "need=848").is_ok());
+        assert!(check(&map, "need=849").is_err());
     }
 
     #[test]
