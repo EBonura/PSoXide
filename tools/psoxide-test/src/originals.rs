@@ -60,6 +60,12 @@ impl Cache {
         let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
         let key = path.display().to_string();
+        // A same-size rewrite on a whole-second filesystem can still get this stamp.
+        // Do not persist it until that second is over, even across separate runs.
+        if meta.mtime_nsec() == 0 && util::now_seconds() < meta.mtime() as f64 + 1.0 {
+            self.changed |= self.entries.remove(&key).is_some();
+            return util::sha256_file(path);
+        }
         if let Some(s) = self.entries.get(&key) {
             if s.size == meta.len() && s.mtime_ns == mtime_ns && s.inode == meta.ino() {
                 return Ok(s.sha256.clone());
@@ -236,10 +242,35 @@ mod tests {
     }
 
     #[test]
+    fn a_coarse_timestamp_still_open_for_writes_cannot_seed_a_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("disc.bin");
+        let mut cache = Cache::load(&dir.path().join("cache.json"));
+        let stamp =
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(util::now_seconds() as u64 + 10);
+        for contents in ["one", "two"] {
+            std::fs::write(&file, contents).unwrap();
+            std::fs::File::open(&file)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            assert_eq!(
+                cache.digest(&file).unwrap(),
+                util::sha256_file(&file).unwrap()
+            );
+            assert!(cache.entries.is_empty());
+        }
+    }
+
+    #[test]
     fn the_cache_survives_a_reload_and_notices_a_rewrite() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("disc.bin");
         std::fs::write(&file, "one").unwrap();
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
         let store = dir.path().join("cache.json");
         let mut cache = Cache::load(&store);
         let first = cache.digest(&file).unwrap();
