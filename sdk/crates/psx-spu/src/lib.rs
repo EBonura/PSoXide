@@ -1260,21 +1260,13 @@ fn upload_adpcm_unguarded(
     dma_write(dma, dest, source, words)
 }
 
-/// Largest block size (in words) that divides `words`; the SPU transfer FIFO
-/// is 16 words, so cap there. ADPCM is whole 16-byte (4-word) blocks, so 4
-/// always divides.
-fn dma_block_size(words: u32) -> u32 {
-    if words.is_multiple_of(16) {
-        16
-    } else if words.is_multiple_of(8) {
-        8
-    } else if words.is_multiple_of(4) {
-        4
-    } else if words.is_multiple_of(2) {
-        2
-    } else {
-        1
-    }
+/// Largest power of two dividing the transfer, capped at the 16-word
+/// FIFO, and the corresponding block count. Only the low four bits
+/// matter. Shifting avoids a variable division on the R3000.
+fn dma_blocks(words: u32) -> (u32, u32) {
+    const SHIFT: [u8; 16] = [4, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0];
+    let shift = SHIFT[(words & 15) as usize];
+    (1 << shift, words >> shift)
 }
 
 // A DMA transfer session is the three steps below: `begin_dma_write`, any
@@ -1314,9 +1306,7 @@ fn dma_write(
     let spucnt = begin_dma_write(dest);
     enable_dma_channel();
     // A piece starts at `at` in `source` and runs to the end of `source`, the
-    // piece limit or the end of the transfer, whichever is first. The block size and
-    // count are worked out when the piece's length changes, not for every piece: the
-    // division is the slowest thing in a send, and a fill sends hundreds of pieces.
+    // piece limit or the end of the transfer, whichever is first.
     let len = source.len() as u32;
     let mut sent = 0u32;
     let mut at = 0u32;
@@ -1325,10 +1315,10 @@ fn dma_write(
     let mut result = Ok(());
     while sent < total_words {
         let now = (total_words - sent).min(UPLOAD_PIECE_WORDS).min(len - at);
+        // A bank or a reverb clear can repeat a piece size hundreds of times.
         if now != words {
             words = now;
-            block = dma_block_size(words);
-            count = words / block;
+            (block, count) = dma_blocks(words);
         }
         if !send_dma_words(
             dma,
@@ -1992,6 +1982,16 @@ mod tests {
                 0,
             )
             .expect("panics before any transfer");
+    }
+
+    #[test]
+    fn every_piece_uses_the_largest_exact_fifo_block() {
+        for words in 1..=UPLOAD_PIECE_WORDS {
+            let (block, count) = dma_blocks(words);
+            assert_eq!(block, 1 << words.trailing_zeros().min(4));
+            assert_eq!(block * count, words);
+            assert!(u16::try_from(count).is_ok());
+        }
     }
 
     /// The ordinary upload and the reverb clear are the same session: one
