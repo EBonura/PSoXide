@@ -1932,7 +1932,7 @@ fn apply(
     let followed = layout::check_order(
         &order.text,
         &order.placed,
-        &layout::read_map(&fs::read_to_string(map)?),
+        &layout::placement_sections(&fs::read_to_string(map)?),
     )?;
     println!(
         "psoxide-pgo: the relink put all {} ordered functions in order; {} of the {} placed \
@@ -2097,7 +2097,7 @@ fn order(guest: &Guest, options: &Options) -> Result<()> {
         .as_deref()
         .ok_or("order needs the link map, and the link wrote none")?;
     let map_text = fs::read_to_string(map)?;
-    let sections = layout::placement_sections(&map_text);
+    let (sections, code) = layout::placement_map(&map_text);
     let image_bytes = fs::read(&linked.exe)?;
     let work = guest.work_dir(&linked.exe)?;
     let disc = work.join("order.bin");
@@ -2123,7 +2123,9 @@ fn order(guest: &Guest, options: &Options) -> Result<()> {
             start.configure(&mut command, false, false);
             replay(command, "layout replay")?;
             start.resolve(&read_route_log(&route)?)?;
-            for (pc, count) in read_line_log(&words)? {
+            let samples = read_line_log(&words)?;
+            code.check(&words.display().to_string(), &samples, None)?;
+            for (pc, count) in samples {
                 *counts.entry(pc).or_default() += count;
             }
         }

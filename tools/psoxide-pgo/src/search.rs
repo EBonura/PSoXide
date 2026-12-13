@@ -159,6 +159,7 @@ pub struct Link {
     /// The program's code overlays, when an overlay manifest was given: their code is not in
     /// `sections` (nothing can move it) and a trace's runs there replay at the address they ran.
     pub overlays: Option<Overlays>,
+    overlay_code: layout::OverlayCode,
 }
 
 /// Every input section's alignment from an ld.lld map, by start address.
@@ -192,7 +193,7 @@ impl Link {
     /// (bound to this map): their sections leave the link, so no placement lists, moves or fills
     /// a gap with them.
     pub fn new(map: &str, image: Image, patterns: &[String], overlays: Option<Overlays>) -> Self {
-        let mut sections = layout::read_map(map);
+        let (mut sections, overlay_code) = layout::placement_map(map);
         if let Some(overlays) = &overlays {
             sections.retain(|section| !overlays.covers(section.start));
         }
@@ -224,6 +225,7 @@ impl Link {
             fixed,
             start,
             overlays,
+            overlay_code,
         }
     }
 
@@ -517,17 +519,14 @@ impl Traces {
                     }
                     _ => traced.find(address),
                 };
-                let (unit, offset, room) = match section {
+                let (unit, offset, room, overlay_code) = match section {
                     Some(k) => {
                         hint = k;
                         let section = &traced.sections[k];
                         let room = (section.start + section.size - address) / 4;
                         match bound[k] {
-                            Some(unit) => (unit, address - section.start, room),
-                            None => {
-                                window.unbound += u64::from(left.min(room));
-                                (FIXED, address, room)
-                            }
+                            Some(unit) => (unit, address - section.start, room, false),
+                            None => (FIXED, address, room, false),
                         }
                     }
                     None => {
@@ -539,7 +538,9 @@ impl Traces {
                         let next = loaded
                             .as_ref()
                             .map_or(next, |w| next.min(w.extent(address)));
-                        (FIXED, address, (next.saturating_sub(address) / 4).max(1))
+                        let (overlay, edge) = traced.overlay_code.span(address);
+                        let room = (next.min(edge).saturating_sub(address) / 4).max(1);
+                        (FIXED, address, room, overlay)
                     }
                 };
                 let in_chunk = ((1u32 << CHUNK_SHIFT) - (offset & ((1 << CHUNK_SHIFT) - 1))) / 4;
@@ -547,12 +548,20 @@ impl Traces {
                 if unit == FIXED && layout::in_core_window(address) {
                     window.core += u64::from(n);
                 }
-                if let (None, Some(loaded)) = (section, &loaded) {
-                    match loaded.place(address) {
+                // Charge only the words consumed in this chunk. A single
+                // unbound run can span more than one chunk.
+                if section.is_none() {
+                    match loaded
+                        .as_ref()
+                        .map_or(Place::Resident, |w| w.place(address))
+                    {
+                        Place::Resident if overlay_code => window.unbound += u64::from(n),
                         Place::Resident => {}
                         Place::Loaded(..) => window.overlay += u64::from(n),
                         Place::Stray(_) => window.stray += u64::from(n),
                     }
+                } else if unit == FIXED {
+                    window.unbound += u64::from(n);
                 }
                 let from = ((offset & ((1 << CHUNK_SHIFT) - 1)) / 4) as u16;
                 reducer.touch(
@@ -2208,13 +2217,39 @@ mod tests {
     #[test]
     fn without_a_manifest_overlay_code_is_unbound_as_before() {
         let (link, trace) = overlay_program(None);
-        assert_eq!(link.sections.len(), 4);
-        assert!(link.movable(3), "the kit's mangled section looks movable");
+        assert_eq!(link.sections.len(), 3);
         let mut traces = Traces::default();
         traces.read("t", 1.0, &trace, &link, &link).unwrap();
         let window = &traces.windows[0];
         assert_eq!((window.overlay, window.stray, window.unbound), (0, 0, 400));
         assert!(window.check_bound().is_err());
+    }
+
+    #[test]
+    fn unlisted_overlay_inside_exe_does_not_bind_to_its_storage_bytes() {
+        let map = "800107fc   600000       10     4 .overlay.1\n\
+                   800107fc   600000       10     4         a.o:(.text._RNvCs1a_4game4kita)\n";
+        let mut image = vec![0u8; 0x1800];
+        image[..8].copy_from_slice(b"PS-X EXE");
+        image[0x18..0x1c].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+        let manifest = Manifest::parse("# psoxide-pgo overlays 1\nwindow t\n").unwrap();
+        for overlays in [None, Some(Overlays::resolve(manifest, map).unwrap())] {
+            let link = Link::new(map, Image::parse(&image).unwrap(), &[], overlays);
+            assert!(link.sections.is_empty());
+            let mut traces = Traces::default();
+            // Cross the start, a chunk boundary, and the end in one run.
+            let trace = encode(&[Event::Run {
+                pc: 0x8001_07f8,
+                words: 6,
+            }]);
+            traces.read("t", 1.0, &trace, &link, &link).unwrap();
+            let w = &traces.windows[0];
+            assert_eq!(
+                (w.instructions, w.unbound, w.overlay, w.stray),
+                (6, 4, 0, 0)
+            );
+            assert!(w.check_bound().is_err());
+        }
     }
 
     #[test]

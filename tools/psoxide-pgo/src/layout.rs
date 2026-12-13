@@ -264,31 +264,64 @@ fn ordering_symbol(section: &str, symbols: &[String]) -> Option<String> {
     symbols.first().filter(|symbol| plain(symbol)).cloned()
 }
 
-/// The code input sections (`.text*`) of an ld.lld `-Map`, in address order,
-/// from every output section, not only `.text`: a game that links hot code
-/// into a region of its own (WipEout's `.race`, an overlay slot) must not
-/// fall out of the layout's view and call graph.
-///
-/// Two output sections can share addresses (an overlay's tenants at one
-/// VMA). Only the first input section to claim a range is kept, so a word
-/// still names one function; the map lists the resident tenant first.
-///
-/// Sections in the scene core's window ([`in_core_window`]) are left out:
-/// the core's code is prebuilt and not this program's to place.
-///
-/// ELF32 map columns: VMA, LMA, size, alignment, then the output section at
-/// column 33, an input section eight columns in and its symbols sixteen in.
-pub fn read_map(text: &str) -> Vec<Section> {
-    map_sections(text, false)
+/// Union of fixed SDK overlay code ranges, including tenants omitted from
+/// a manifest. The same VMAs can hold unrelated bytes in the resident EXE.
+#[derive(Debug, Default)]
+pub struct OverlayCode(Vec<std::ops::Range<u32>>);
+
+impl OverlayCode {
+    /// Whether pc is inside an overlay and where this answer can next change.
+    pub fn span(&self, pc: u32) -> (bool, u32) {
+        let i = self.0.partition_point(|r| r.end <= pc);
+        match self.0.get(i) {
+            Some(r) if pc >= r.start => (true, r.end),
+            Some(r) => (false, r.start),
+            None => (false, u32::MAX),
+        }
+    }
+
+    /// Keep unmanifested overlay execution visible even without a named
+    /// .bss host symbol. Declared ranges have their own per-window check.
+    pub fn check(
+        &self,
+        name: &str,
+        counts: &HashMap<u32, u64>,
+        declared: Option<&crate::overlays::Overlays>,
+    ) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let unknown: u64 = counts
+            .iter()
+            .filter_map(|(&pc, &n)| {
+                (self.span(pc).0 && !declared.is_some_and(|m| m.covers(pc))).then_some(n)
+            })
+            .sum();
+        if unknown > 0 {
+            let total: u64 = counts.values().sum();
+            let share = unknown as f64 / total as f64;
+            let message = format!("{name}: {unknown} instructions ({:.2}%) in undeclared overlay code; provide --overlays with its sections and windows", 100.0 * share);
+            if share >= MAX_UNPLACED {
+                return Err(message.into());
+            }
+            eprintln!("psoxide-pgo: {message}");
+        }
+        Ok(())
+    }
 }
 
-/// The linker cannot move .overlay.* inputs into resident text, even as cold
-/// gap fillers. Filter before resolving ranges shared by multiple tenants.
+/// Resident inputs for every placement, including the relink check.
 pub fn placement_sections(text: &str) -> Vec<Section> {
-    map_sections(text, true)
+    placement_map(text).0
 }
 
-fn map_sections(text: &str, resident_only: bool) -> Vec<Section> {
+/// Read all resident .text* inputs, including games' own output regions
+/// such as WipEout's .race. Separate fixed .overlay.* code before resolving
+/// shared VMAs and exclude the scene core. The map lists resident tenants first.
+/// ELF32 map columns: VMA, LMA, size, alignment, output section in column
+/// 33, input section eight columns in and its symbols sixteen in.
+pub fn placement_map(text: &str) -> (Vec<Section>, OverlayCode) {
+    let mut ranges = Vec::new();
     let mut overlay = false;
     let mut found: Vec<(Section, Vec<String>)> = Vec::new();
     let mut current = false;
@@ -305,11 +338,15 @@ fn map_sections(text: &str, resident_only: bool) -> Vec<Section> {
         let depth = rest.len() - body.len();
         let body = body.trim_end();
         if depth == 0 {
-            overlay = resident_only && body.starts_with(".overlay.");
+            overlay = body.starts_with(".overlay.");
             current = false;
-        } else if depth == 8 && !overlay {
+        } else if depth == 8 {
             current = false;
             if let Some(name) = input_section(body).filter(|_| size > 0) {
+                if overlay {
+                    ranges.push((start, start.saturating_add(size)));
+                    continue;
+                }
                 let section = Section {
                     start,
                     size,
@@ -343,7 +380,16 @@ fn map_sections(text: &str, resident_only: bool) -> Vec<Section> {
         }
         keep
     });
-    sections
+    ranges.sort_unstable();
+    let mut code = OverlayCode::default();
+    for (start, end) in ranges {
+        if let Some(prev) = code.0.last_mut().filter(|r| r.end >= start) {
+            prev.end = prev.end.max(end);
+        } else {
+            code.0.push(start..end);
+        }
+    }
+    (sections, code)
 }
 
 /// The sized symbols of an ld.lld `-Map` that lie in an input section nothing places
@@ -1816,7 +1862,7 @@ mod tests {
             8,
             &format!("{OBJ}:(.data.HAZARD_TRAMPOLINES)"),
         );
-        let sections = read_map(&text);
+        let sections = placement_sections(&text);
         let names: Vec<(u32, Option<&str>)> = sections
             .iter()
             .map(|s| (s.start, s.symbol.as_deref()))
@@ -1842,10 +1888,40 @@ mod tests {
         );
         text += &map_line(0x8001_0000, 0x10, 0, ".race_split");
         text += &map_line(0x8001_0000, 0x10, 8, &format!("{OBJ}:(.text.tick)"));
-        assert_eq!(read_map(&text).len(), 2);
+        assert_eq!(
+            placement_map(&text).1.span(0x801b_0000),
+            (true, 0x801b_0030)
+        );
         let sections = placement_sections(&text);
         assert_eq!(sections.len(), 1);
         assert_eq!(sections[0].name, ".text.tick");
+    }
+
+    #[test]
+    fn fixed_overlay_coverage_unions_overlapping_tenants_and_preserves_gaps() {
+        let mut map = String::new();
+        for (i, start) in [0x8001_0010, 0x8001_0000, 0x8001_0040]
+            .into_iter()
+            .enumerate()
+        {
+            map += &map_line(start, 0x20, 0, &format!(".overlay.kit.{i}"));
+            map += &map_line(start, 0x20, 8, &format!("{OBJ}:(.text.{TICK_A})"));
+        }
+        let (sections, code) = placement_map(&map);
+        assert!(sections.is_empty());
+        assert_eq!(code.span(0x8001_0014), (true, 0x8001_0030));
+        assert_eq!(code.span(0x8001_0030), (false, 0x8001_0040));
+        let counts = HashMap::from([(0x8001_0014, 5), (0x8001_0030, 995)]);
+        assert!(code.check("t", &counts, None).is_err());
+        let manifest = crate::overlays::Manifest::parse(
+            "# psoxide-pgo overlays 1\noverlay kit .overlay.kit.0\nwindow t kit\n",
+        )
+        .unwrap();
+        let declared = crate::overlays::Overlays::resolve(manifest, &map).unwrap();
+        code.check("t", &counts, Some(&declared)).unwrap();
+        assert!(code
+            .check("t", &HashMap::from([(0x8001_0040, 1)]), Some(&declared))
+            .is_err());
     }
 
     #[test]
@@ -1855,7 +1931,7 @@ mod tests {
             (".text", "memcpy", 0x10),
             (".text.anon", "<game::X as core::Trait>::f", 0x8),
         ]);
-        let sections = read_map(&text);
+        let sections = placement_sections(&text);
         let names: Vec<(u32, Option<&str>)> = sections
             .iter()
             .map(|s| (s.start, s.symbol.as_deref()))
@@ -1874,12 +1950,12 @@ mod tests {
 
     #[test]
     fn keys_translate_across_checkouts_and_drop_shared_names() {
-        let a = read_map(&map(&[(&format!(".text.{TICK_A}"), "game::tick", 8)]));
-        let b = read_map(&map(&[(&format!(".text.{TICK_B}"), "game::tick", 8)]));
+        let a = placement_sections(&map(&[(&format!(".text.{TICK_A}"), "game::tick", 8)]));
+        let b = placement_sections(&map(&[(&format!(".text.{TICK_B}"), "game::tick", 8)]));
         assert_eq!(keys(&a), keys(&b));
         assert_eq!(keys(&a)[1].as_deref(), Some("game::tick"));
         // Two sections one name: neither can carry counts.
-        let twice = read_map(&map(&[
+        let twice = placement_sections(&map(&[
             (&format!(".text.{TICK_A}"), "game::tick", 8),
             (&format!(".text.{TICK_B}"), "game::tick", 8),
         ]));
@@ -2000,7 +2076,7 @@ mod tests {
             (".text.b", "b", 0x40),
             (".text.c", "c", 0x100),
         ]);
-        let sections = read_map(&text);
+        let sections = placement_sections(&text);
         let main = 0x8001_0010;
         let (a, b) = (0x8001_0050, 0x8001_0090);
         // Loop: jal a; nop; jal b; nop; bne ... back to the first jal.
@@ -2189,7 +2265,7 @@ mod tests {
             (".text_entry.__core_boot_rs", "__core_boot_rs", 0x140),
             (".text_entry.__boot_entry_rs", "__boot_entry_rs", 0x80),
         ]);
-        let sections = read_map(&text);
+        let sections = placement_sections(&text);
         let is_entry = |k: usize| sections[k].name.starts_with(".text_entry");
         // The ordered code starts after `_start`, not after the entry code at the end.
         assert_eq!(ordered_start(&sections, &fixed), 0x8001_0010);
@@ -2240,7 +2316,7 @@ mod tests {
             (".text.pad", "pad", 0x1000 - 0x40),
             (".text.a", "a", 0x40),
         ]);
-        let sections = read_map(&text);
+        let sections = placement_sections(&text);
         let (main, a) = (0x8001_0010, 0x8001_1010);
         let image = image(&[(main + 8, jal(a)), (main + 16, 0x1500_fffd)]);
         let mut counts = HashMap::new();
@@ -2511,7 +2587,7 @@ c 100 2 a\nc 100 4 b\n";
         let text = map_with_core();
         let (plain, image, mut counts) = game();
         // The core's sections are neither laid out nor unplaced.
-        assert_eq!(read_map(&text), plain);
+        assert_eq!(placement_sections(&text), plain);
         assert!(read_unplaced(&text)
             .iter()
             .all(|&(start, _, _)| !in_core_window(start)));
@@ -2521,11 +2597,11 @@ c 100 2 a\nc 100 4 b\n";
         for word in 0..16 {
             counts.insert(core + 4 * word, 100);
         }
-        let collected = collect(&read_map(&text), &image, &counts);
+        let collected = collect(&placement_sections(&text), &image, &counts);
         assert_eq!(collected.core, 1_600);
         assert!(collected.core * 5 > collected.instructions);
         assert!(check_unplaced(&text, &counts, collected.instructions).is_ok());
-        let bound = bind(&collected.layout, &read_map(&text), &image);
+        let bound = bind(&collected.layout, &placement_sections(&text), &image);
         assert!(bound.coverage.gate().is_ok());
         // The same counts outside both the text and the window are still
         // refused when a section nothing places holds them.
@@ -2556,7 +2632,7 @@ c 100 2 a\nc 100 4 b\n";
             [(1, 0x8001_0010), (2, 0x8001_0050), (3, 0x8001_0090)]
         );
         // A map that also links a core changes neither.
-        let with_core = read_map(&map_with_core());
+        let with_core = placement_sections(&map_with_core());
         let collected = collect(&with_core, &image, &counts);
         assert_eq!(collected.layout.to_text(), GAME_LAYOUT);
         let bound = bind(&collected.layout, &with_core, &image);

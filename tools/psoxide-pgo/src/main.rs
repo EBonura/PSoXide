@@ -1309,14 +1309,16 @@ fn layout_profile(
     out: &Path,
 ) -> Result<()> {
     let map_text = fs::read_to_string(map)?;
-    let mut sections = layout::read_map(&map_text);
+    let (mut sections, code) = layout::placement_map(&map_text);
     let image = layout::Image::parse(&fs::read(exe)?)?;
     let mut counts: HashMap<u32, u64> = HashMap::new();
     let mut attribution = None;
     match overlays {
         None => {
             for log in logs {
-                for (pc, count) in pipeline::read_line_log(Path::new(log.path))? {
+                let words = pipeline::read_line_log(Path::new(log.path))?;
+                code.check(log.path, &words, None)?;
+                for (pc, count) in words {
                     *counts.entry(pc).or_default() += count;
                 }
             }
@@ -1329,11 +1331,9 @@ fn layout_profile(
             for log in logs {
                 let name = log.name.ok_or("--overlays: an unnamed log")?;
                 let window = resolved.window(Some(name))?;
-                split.add(
-                    &window,
-                    name,
-                    &pipeline::read_line_log(Path::new(log.path))?,
-                );
+                let words = pipeline::read_line_log(Path::new(log.path))?;
+                code.check(name, &words, Some(&resolved))?;
+                split.add(&window, name, &words);
             }
             counts = std::mem::take(&mut split.resident);
             attribution = Some(split);
@@ -1448,7 +1448,7 @@ fn followed(order_path: &Path, map: &Path) -> Result<()> {
     let followed = layout::check_order(
         &order,
         &placed,
-        &layout::read_map(&fs::read_to_string(map)?),
+        &layout::placement_sections(&fs::read_to_string(map)?),
     )?;
     println!(
         "followed: all {} ordered functions in order; {} of the {} placed start where the model \

@@ -28,7 +28,7 @@
 //! resident placement is scored against it: a fixed-address occupant of the cache in the windows
 //! that load it. A sample in a declared overlay its window does not load is stray (the manifest
 //! is wrong for that window) and refused like unplaced code. A window spanning loads must declare all executed overlays
-//! and their address ranges must be disjoint across the whole window. A run without a manifest reads exactly as before.
+//! and their address ranges must be disjoint across the whole window.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

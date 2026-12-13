@@ -534,8 +534,15 @@ only if each executed overlay occupies a distinct fixed address range for
 the entire trace. Declare the union, including the loader if it executes.
 If two overlays reuse any address, split the trace at the change. Overlays the
 program relocates at run time (loaded at an address chosen while it plays)
-are not covered: the manifest names fixed run addresses. Without
-`--overlays` every mode reads exactly as before.
+are not covered: the manifest names fixed run addresses.
+
+The SDK's `.overlay.*` output sections are always fixed, even without a
+manifest. Placement, search and relink checks exclude their code from the
+resident ordering. This also covers an overlay whose run address overlaps
+unrelated bytes stored in the EXE. Execution in an undeclared overlay range
+counts as unbound in a trace. Word-count collection warns and refuses a
+log if at least 0.5% of its instructions are in those ranges. Use
+`layout --overlays` with named logs to identify the loaded code.
 
 `psoxide-test layout` passes the manifest when the build names it
 (`overlays`, a file inside `out`), naming each window's counts by its
