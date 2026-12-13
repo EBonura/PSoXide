@@ -250,9 +250,27 @@ pub fn content_key(
     Ok(key.finish())
 }
 
-/// The receipts root of a game: `<work>/<game>/journey-receipts`.
-pub fn root(ctx: &Ctx<'_>) -> PathBuf {
-    ctx.work.join("journey-receipts")
+/// A gate revision can be compiled for different RAM layouts or GPU experiments.
+/// Separate these before the exact-revision lookup, which bypasses area checks.
+/// Keep the existing directory for numeric retail versions and legacy gates.
+pub fn root(work: &Path, versions: Option<&BTreeMap<String, String>>) -> PathBuf {
+    let base = work.join("journey-receipts");
+    let Some(versions) = versions else {
+        return base;
+    };
+    let mut mode = Key::new("gate-build");
+    let mut diagnostic = false;
+    for area in ["cpu", "gpu"] {
+        if let Some(version) = versions.get(area).filter(|v| v.parse::<u32>().is_err()) {
+            mode.part(area, version);
+            diagnostic = true;
+        }
+    }
+    if diagnostic {
+        base.join("diagnostic").join(mode.finish())
+    } else {
+        base
+    }
 }
 
 /// The digest the build stage recorded for `file`, when a build of this run wrote it.
@@ -412,6 +430,27 @@ mod tests {
             areas: BTreeMap::new(),
             digest: None,
             signals: None,
+        }
+    }
+
+    #[test]
+    fn same_revision_cannot_reuse_a_different_build_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let at = |s: &str| root(work, parse_versions(s).as_ref());
+        let retail = at("VERSIONS cpu=1 gpu=3");
+        assert_eq!(retail, work.join("journey-receipts"));
+        assert_eq!(retail, root(work, None));
+        assert_eq!(retail, at("VERSIONS cpu=2 gpu=4"));
+        let dev = at("VERSIONS cpu=1-ram8388608 gpu=3");
+        let upload = at("VERSIONS cpu=1 gpu=3-upload-ready");
+        let both = at("VERSIONS gpu=3-upload-ready cpu=1-ram8388608");
+        let item = |base: &Path| path(base, "disc", "same", "real");
+        for (n, base) in [retail, dev, upload, both].iter().enumerate() {
+            let file = item(base);
+            assert!(load(&file).is_none());
+            store(&file, &record("same", n as u64 + 1));
+            assert_eq!(load(&file).unwrap().ticks, n as u64 + 1);
         }
     }
 

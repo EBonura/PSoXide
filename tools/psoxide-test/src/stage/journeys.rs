@@ -575,10 +575,10 @@ pub fn run(ctx: &Ctx<'_>, mode: Mode) -> StageResult {
         Ok(s) => s,
         Err(e) => return result(Source::Run, Outcome::error("journeys", e)),
     };
-    let root = jreceipt::root(ctx);
     let runner = crate::config::GATE_REVISION;
     // The pinned gate's behaviour versions, once per stage (a gate without them: None).
     let versions = gate_versions(ctx, &gate);
+    let root = jreceipt::root(&ctx.work, versions.as_ref());
     let play = |job: &Job| {
         ctx.timed(&format!("journey:{}@{}", job.info.id, job.label()), || {
             let render = if spec.hw && !spec.hw_off.contains_key(&job.info.id) {
