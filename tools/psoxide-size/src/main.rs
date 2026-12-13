@@ -39,6 +39,9 @@ fn audit<'a>(map: &'a LinkMap, image: Option<&Image>) -> Audit<'a> {
             continue;
         }
         let item = classify(sec, image);
+        if psoxide_size::map::is_overlay_host(&sec.out) {
+            continue;
+        }
         if is_overlay(&sec.out) {
             overlay_bytes += sec.size as u64;
         } else if item.kind != Kind::Other {
@@ -125,7 +128,7 @@ fn report(map: &LinkMap, image: Option<&Image>, top: usize, json: bool) -> (Stri
         }
         let _ = writeln!(
             s,
-            "{{\"heap_free\":{},\"stack_reserve\":{},\"text\":{},\"rodata\":{},\"data\":{},\"bss\":{},\"overlay\":{},\"panic_machinery\":{},\"padding\":{},\"classes\":{{{}}}}}",
+            "{{\"heap_free\":{},\"stack_reserve\":{},\"text\":{},\"rodata\":{},\"data\":{},\"bss\":{},\"overlay\":{},\"overlay_host\":{},\"panic_machinery\":{},\"padding\":{},\"classes\":{{{}}}}}",
             map.heap_free().map(|v| v.to_string()).unwrap_or("null".into()),
             map.stack_reserve().map(|v| v.to_string()).unwrap_or("null".into()),
             sum_kind(0),
@@ -133,6 +136,7 @@ fn report(map: &LinkMap, image: Option<&Image>, top: usize, json: bool) -> (Stri
             sum_kind(2),
             sum_kind(3),
             a.overlay_bytes,
+            map.overlay_host_bytes(),
             machinery_total(&m),
             pad.values().map(|p| p.0).sum::<u64>(),
             classes.join(",")
@@ -145,6 +149,13 @@ fn report(map: &LinkMap, image: Option<&Image>, top: usize, json: bool) -> (Stri
     }
     for (name, col) in [("text", 0), ("rodata", 1), ("data", 2), ("bss", 3)] {
         let _ = writeln!(s, "{name:<14} {}", kib(sum_kind(col)));
+    }
+    if map.overlay_host_bytes() > 0 {
+        let _ = writeln!(
+            s,
+            "overlay_host   {} (shared RAM)",
+            kib(map.overlay_host_bytes())
+        );
     }
     if a.overlay_bytes > 0 {
         let _ = writeln!(s, "overlay        {} (not resident)", kib(a.overlay_bytes));
@@ -570,6 +581,29 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_buffers_are_counted_once_even_when_code_overlays_them() {
+        let map = parse(
+            "80010000 80010000       40     4 .overlay.host
+80010000 80010000       3c     4         game.o:(.bss.overlay_host)
+80010000 80010000       10     4 .overlay.1
+80010000 80010000       10     4         game.o:(.text.menu)
+80010040 80010040       20     4 .overlay.loadhost
+80010040 80010040       20     4         game.o:(.bss.load_host)
+",
+        );
+        let (json, _) = report(&map, None, 0, true);
+        let audit: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(audit["overlay"], 16);
+        assert_eq!(audit["overlay_host"], 96);
+        assert_eq!(audit["bss"], 0);
+        let ram = ram::read(&map);
+        let details = ram::json_report(&ram);
+        assert_eq!(details["overlay_host"], 96);
+        assert_eq!(details["resident"]["total"], 0);
+        assert!(ram::items(&ram).contains("overlay_host\t60"));
+    }
 
     #[test]
     fn module_code_data_and_padding_stay_out_of_resident_budgets() {

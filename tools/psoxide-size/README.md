@@ -36,6 +36,11 @@ even when input sections have ordinary names like `.text.tick` and `.rodata.tabl
 from resident `padding`. A reserved module pool counts separately in `ram --json`,
 since multiple modules can reuse the same memory.
 
+Both JSON reports put shared `.overlay.host` and `.overlay.loadhost` reservations
+in `overlay_host`, including padding. These buffers occupy RAM in addition to
+the three ordinary resident sections. The overlays reuse that space.
+The linker already accounts for the buffers in reported heap headroom.
+
 ## Panic policy
 
 A shipping guest has nowhere to print a panic message, so it is built with `-Cpanic=immediate-abort`:

@@ -7,7 +7,7 @@
 //! Free RAM is the heap the linker leaves after all reservations, including
 //! any module pool below the stack.
 
-use crate::map::{is_overlay, LinkMap, Section};
+use crate::map::{is_overlay, is_overlay_host, LinkMap, Section};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -28,18 +28,27 @@ pub enum Kind {
     Data,
     /// `.bss`.
     Bss,
+    /// A shared RAM buffer which hosts overlays.
+    OverlayHost,
     /// An overlay or loadable module.
     Overlay,
 }
 
 impl Kind {
-    const ALL: [Kind; 4] = [Kind::Text, Kind::Data, Kind::Bss, Kind::Overlay];
+    const ALL: [Kind; 5] = [
+        Kind::Text,
+        Kind::Data,
+        Kind::Bss,
+        Kind::OverlayHost,
+        Kind::Overlay,
+    ];
 
     fn of(out: &str) -> Option<Kind> {
         match out {
             ".text" => Some(Kind::Text),
             ".data" => Some(Kind::Data),
             ".bss" => Some(Kind::Bss),
+            name if is_overlay_host(name) => Some(Kind::OverlayHost),
             name if is_overlay(name) => Some(Kind::Overlay),
             _ => None,
         }
@@ -50,6 +59,7 @@ impl Kind {
             Kind::Text => ".text (code)",
             Kind::Data => ".data (data + rodata)",
             Kind::Bss => ".bss (zeroed statics)",
+            Kind::OverlayHost => "shared overlay buffers (RAM inputs)",
             Kind::Overlay => ".overlay (disc-resident code, not in the image)",
         }
     }
@@ -59,6 +69,7 @@ impl Kind {
             Kind::Text => "text",
             Kind::Data => "data",
             Kind::Bss => "bss",
+            Kind::OverlayHost => "overlay_host",
             Kind::Overlay => "overlay",
         }
     }
@@ -90,6 +101,8 @@ pub struct Ram {
     pub data_total: u32,
     /// Size of the `.bss` output section.
     pub bss_total: u32,
+    /// Reserved overlay host bytes including internal padding.
+    pub overlay_host: u64,
     /// First byte available after the image.
     pub heap_start: Option<u32>,
     /// Exclusive heap limit after the module pool and stack reservations.
@@ -163,6 +176,7 @@ pub fn read(map: &LinkMap) -> Ram {
             name: item_name(sec),
         });
     }
+    ram.overlay_host = map.overlay_host_bytes();
     ram.heap_start = map.script_value("__heap_start");
     ram.heap_end = map.heap_end();
     ram.stack_init = map.stack_init().ok();
@@ -250,7 +264,17 @@ pub fn report(ram: &Ram) -> String {
         free,
         kb(free)
     );
+    if ram.overlay_host != 0 {
+        let _ = writeln!(
+            out,
+            "shared overlay RAM {} B outside image totals",
+            ram.overlay_host
+        );
+    }
     for kind in Kind::ALL {
+        if kind == Kind::OverlayHost && ram.overlay_host == 0 {
+            continue;
+        }
         let items: Vec<&Item> = ram.items.iter().filter(|i| i.kind == kind).collect();
         let total: u32 = items.iter().map(|i| i.size).sum();
         let _ = writeln!(
@@ -294,7 +318,7 @@ pub fn json_report(ram: &Ram) -> Value {
     let mut owners = BTreeMap::<String, u64>::new();
     let mut placed = Vec::new();
     for item in &ram.items {
-        if item.kind != Kind::Overlay {
+        if !matches!(item.kind, Kind::Overlay | Kind::OverlayHost) {
             *owners.entry(origin_of(item)).or_default() += u64::from(item.size);
             placed.push(item);
         }
@@ -328,6 +352,7 @@ pub fn json_report(ram: &Ram) -> Value {
         "headroom": ram.headroom(),
         "heap_free": ram.headroom().and_then(|n| u32::try_from(n).ok()),
         "pool_reserved": pool,
+        "overlay_host": ram.overlay_host,
         "stack_init": ram.stack_init,
         "stack_reserve": ram.stack_reserve,
         "stack_bottom": stack_bottom,

@@ -13,6 +13,13 @@ pub fn is_overlay(out: &str) -> bool {
     out.contains("overlay") || out.starts_with(".mod_")
 }
 
+/// Shared zeroed buffers, reused by overlays at run time. The SDK defines
+/// the first and Half-Life defines the second for its loader.
+#[must_use]
+pub fn is_overlay_host(out: &str) -> bool {
+    matches!(out, ".overlay.host" | ".overlay.loadhost")
+}
+
 /// One symbol line under an input section.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -72,6 +79,16 @@ pub struct LinkMap {
 }
 
 impl LinkMap {
+    /// RAM reserved by shared buffers, including their internal padding.
+    #[must_use]
+    pub fn overlay_host_bytes(&self) -> u64 {
+        self.outputs
+            .iter()
+            .filter(|out| is_overlay_host(&out.name))
+            .map(|out| u64::from(out.size))
+            .sum()
+    }
+
     /// Last recorded address for a linker-script symbol.
     #[must_use]
     pub fn script_value(&self, name: &str) -> Option<u32> {
