@@ -180,6 +180,27 @@ fn rejects_blobs_that_would_read_past_their_end() {
     assert!(new(no_clips).is_none());
 }
 
+#[test]
+fn validates_each_clip_and_rejects_extreme_lengths() {
+    for packed in [false, true] {
+        let (mut blob, at) = build_blob_keys(packed);
+        let offset = at.clip_table + 8;
+        blob.splice(
+            at.clip_table..at.clip_table + 4,
+            (offset as u32).to_le_bytes().repeat(2),
+        );
+        blob[2..4].copy_from_slice(&2u16.to_le_bytes());
+        assert!(new(blob.clone()).is_some());
+        for bad in [blob.len() as u32 - 1, blob.len() as u32, u32::MAX] {
+            let mut damaged = blob.clone();
+            damaged[at.clip_table + 4..offset].copy_from_slice(&bad.to_le_bytes());
+            assert!(new(damaged).is_none());
+        }
+        blob[at.segments + 4..at.segments + 6].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(new(blob).is_none());
+    }
+}
+
 /// Validation itself must never read out of bounds or panic, whatever the
 /// bytes: flip every byte of a valid blob through a spread of values.
 #[test]

@@ -435,19 +435,24 @@ fn layout(d: &[u8]) -> Option<(usize, usize, usize, usize)> {
     (clips_off + n_clips * 4 <= d.len()).then_some((n_bones, n_clips, bind_off, clips_off))
 }
 
+// After the clip header check, offsets are bounded by a slice length
+// (at most isize::MAX) plus one alignment byte or one key of lookahead.
+// A track advances by at most 8 + 65536 * 255 bytes even on malformed
+// input (u16 segments, u8 byte stride, packed stride <= 32 bits).
+// Both the cursor and the final read therefore fit a 32-bit usize.
+// Slice first to check the untrusted u32 clip offset without adding to it.
+
 /// One past the last byte a keyed track can read: keys `i` and `i + 1` of
 /// `key_bytes` each from `keys`, `read` bytes per key load, where `i` is at
 /// most `max(segments, 1) - 1` (see `seg`).
 fn track_end(keys: usize, segments: usize, key_bytes: usize, read: usize) -> usize {
-    keys.saturating_add(segments.max(1).saturating_mul(key_bytes))
-        .saturating_add(read)
+    keys + segments.max(1) * key_bytes + read
 }
 
 /// One past the last byte a packed track can read: one word at the byte of
 /// key `max(segments, 1)` (see `seg`).
 fn packed_end(keys: usize, segments: usize, stride: u32) -> usize {
-    keys.saturating_add((segments.max(1).saturating_mul(stride as usize)) >> 3)
-        .saturating_add(4)
+    keys + ((segments.max(1) * stride as usize) >> 3) + 4
 }
 
 /// Walk every clip exactly as `decode_with` does and check each read against
@@ -455,29 +460,37 @@ fn packed_end(keys: usize, segments: usize, stride: u32) -> usize {
 fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> bool {
     let len = d.len();
     let u16_at = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as usize;
-    for clip in 0..n_clips {
-        let o = clips_off + clip * 4;
-        let off = u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
-        let modes = off.saturating_add(CLIP_HEADER);
-        if modes.saturating_add(n_bones) > len {
+    let offsets = &d[clips_off..clips_off + n_clips * 4];
+    for &offset in offsets.as_chunks::<4>().0 {
+        let off = u32::from_le_bytes(offset) as usize;
+        let Some(clip) = d.get(off..) else {
             return false;
-        }
-        let segments = |rate: usize| u16_at(off + 4 + rate * 2);
+        };
+        let Some(header) = clip.first_chunk::<CLIP_HEADER>() else {
+            return false;
+        };
+        let Some(modes) = clip.get(CLIP_HEADER..CLIP_HEADER + n_bones) else {
+            return false;
+        };
+        let segments = |rate: usize| {
+            let i = 4 + rate * 2;
+            u16::from_le_bytes([header[i], header[i + 1]]) as usize
+        };
         // Only a flagged clip may hold packed tracks: the other body does not
         // know them.
-        let packed_clip = d[off + 2] & CLIP_PACKED != 0;
+        let packed_clip = header[2] & CLIP_PACKED != 0;
         // Its decoder reads the header and the bind table with halfword
         // loads: the blob and the clip must start at even addresses.
         if packed_clip && (d.as_ptr() as usize | off) & 1 != 0 {
             return false;
         }
-        let mut p = (modes + n_bones + 1) & !1;
-        for b in 0..n_bones {
-            let mode = d[modes + b] as usize;
+        let mut p = (off + CLIP_HEADER + n_bones + 1) & !1;
+        for &mode in modes {
+            let mode = mode as usize;
             let (rc, pc, hi) = (mode & 7, (mode >> 3) & 7, mode & 0x40 != 0);
             // Rotation.
             let end = if rc == 7 {
-                p = p.saturating_add(if hi { 6 } else { 4 });
+                p += if hi { 6 } else { 4 };
                 p
             } else if mode & 0x80 != 0 {
                 if !packed_clip {
@@ -485,7 +498,7 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                 }
                 // Packed: base (4 or 6 bytes), u16 widths, keys.
                 let header = if hi { 8 } else { 6 };
-                if p.saturating_add(header) > len {
+                if p + header > len {
                     return false;
                 }
                 let widths = u16_at(p + header - 2) as u32;
@@ -503,11 +516,11 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                 }
                 let ks = p + header;
                 let stride = packed_stride(w.iter().sum());
-                p = ks.saturating_add(packed_key_bytes(segments(rc) + 1, stride));
+                p = ks + packed_key_bytes(segments(rc) + 1, stride);
                 packed_end(ks, segments(rc), stride)
             } else if !hi {
                 // A flagged clip packs every keyed 8-bit rotation.
-                if packed_clip || p.saturating_add(6) > len {
+                if packed_clip || p + 6 > len {
                     return false;
                 }
                 let kb = d[p + 4] as usize;
@@ -517,11 +530,11 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                     return false;
                 }
                 let ks = p + 6;
-                p = ks.saturating_add((segments(rc) + 1).saturating_mul(kb));
+                p = ks + (segments(rc) + 1) * kb;
                 track_end(ks, segments(rc), kb, 4)
             } else {
                 let keys = p;
-                p = p.saturating_add((segments(rc) + 1).saturating_mul(6));
+                p += (segments(rc) + 1) * 6;
                 track_end(keys, segments(rc), 6, 6)
             };
             if end > len {
@@ -531,9 +544,9 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
             let end = if pc == 7 {
                 0
             } else if pc == 6 {
-                p = p.saturating_add(6);
+                p += 6;
                 p
-            } else if p.saturating_add(8) <= len && u16_at(p + 6) & 0x8000 != 0 {
+            } else if p + 8 <= len && u16_at(p + 6) & 0x8000 != 0 {
                 if !packed_clip {
                     return false;
                 }
@@ -544,10 +557,10 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                 }
                 let ks = p + 8;
                 let stride = packed_stride(w.iter().sum());
-                p = ks.saturating_add(packed_key_bytes(segments(pc) + 1, stride));
+                p = ks + packed_key_bytes(segments(pc) + 1, stride);
                 packed_end(ks, segments(pc), stride)
             } else {
-                if p.saturating_add(7) > len {
+                if p + 7 > len {
                     return false;
                 }
                 let kb = d[p + 6] as usize;
@@ -557,7 +570,7 @@ fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> boo
                     return false;
                 }
                 let ks = p + 8;
-                p = ks.saturating_add((segments(pc) + 1).saturating_mul(kb));
+                p = ks + (segments(pc) + 1) * kb;
                 if kb == 6 {
                     track_end(ks, segments(pc), 6, 6)
                 } else {
