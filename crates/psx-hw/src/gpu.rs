@@ -641,6 +641,16 @@ pub mod packet {
 
 #[cfg(test)]
 mod tests {
+    // Native tests take the complete product. Miri samples both endpoints,
+    // both sides of the sign bit and evenly spaced interior values.
+    fn coordinates(limit: u32) -> impl Iterator<Item = u32> {
+        let step = if cfg!(miri) { limit as usize / 16 } else { 1 };
+        (0..limit).step_by(step).chain(
+            [limit / 2 - 1, limit - 1]
+                .into_iter()
+                .filter(|_| cfg!(miri)),
+        )
+    }
     use super::*;
 
     #[test]
@@ -685,8 +695,8 @@ mod tests {
 
     #[test]
     fn in_range_builders_equal_the_masking_ones_for_every_in_range_input() {
-        for y in 0..0x200 {
-            for x in 0..0x400 {
+        for y in coordinates(0x200) {
+            for x in coordinates(0x400) {
                 assert_eq!(
                     gp0::draw_area_top_left_in_range(x, y),
                     gp0::draw_area_top_left(x, y)
@@ -720,21 +730,21 @@ mod tests {
         for t in 0..0x4000 {
             assert_eq!(gp0::draw_mode_from_texpage(t), 0xe100_0000 | t);
         }
-        for y in 0..0x800 {
-            for x in 0..0x800 {
+        for y in coordinates(0x800) {
+            for x in coordinates(0x800) {
                 assert_eq!(
                     gp0::draw_offset_in_range(x, y),
                     gp0::draw_offset(x as i32, y as i32)
                 );
             }
         }
-        for y in 0..0x200 {
-            for x in 0..0x400 {
+        for y in coordinates(0x200) {
+            for x in coordinates(0x400) {
                 assert_eq!(gp1::display_start_in_range(x, y), gp1::display_start(x, y));
             }
         }
-        for y2 in 0..0x400 {
-            for y1 in 0..0x400 {
+        for y2 in coordinates(0x400) {
+            for y1 in coordinates(0x400) {
                 assert_eq!(
                     gp1::v_display_range_in_range(y1, y2),
                     gp1::v_display_range(y1, y2)

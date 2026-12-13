@@ -489,8 +489,9 @@ mod tests {
             count: 0,
         };
         let (mut blocks, mut filters_seen, mut shifts_seen) = (0u32, [false; 5], [false; 13]);
-        for n in 0..600_000u32 {
-            if n % 5000 == 0 {
+        let count = if cfg!(miri) { 1024 } else { 600_000u32 };
+        for n in 0..count {
+            if n % 5000 == 0 || (cfg!(miri) && n <= 13) {
                 // A stream restart, as reset_encoder does.
                 old = OldCeleste {
                     s1: 0,
@@ -504,7 +505,15 @@ mod tests {
                     count: 0,
                 };
             }
-            let pcm = block(&mut rng, n);
+            let pcm = if cfg!(miri) && n < 13 {
+                // An isolated peak at each quantizer boundary covers every shift
+                // without waiting for a rare low-amplitude random block.
+                let mut impulse = [0; BLOCK_SAMPLES];
+                impulse[BLOCK_SAMPLES - 1] = 7 << n;
+                impulse
+            } else {
+                block(&mut rng, n)
+            };
             let flags = (n % 8) as u8;
             let (mut a, mut b) = ([0u8; BLOCK_BYTES], [0xaau8; BLOCK_BYTES]);
             old.encode(&pcm, flags, &mut a);
@@ -515,7 +524,7 @@ mod tests {
             shifts_seen[(a[0] & 15) as usize] = true;
             blocks += 1;
         }
-        assert_eq!(blocks, 600_000);
+        assert_eq!(blocks, count);
         assert!(filters_seen.iter().all(|&s| s), "{filters_seen:?}");
         assert!(shifts_seen[..=12].iter().all(|&s| s), "{shifts_seen:?}");
     }
@@ -591,7 +600,8 @@ mod tests {
         let (mut exact_old, mut shipped_old) = ((0, 0), (0, 0));
         let mut new = (0, 0);
         let (mut differing, mut total, mut worst) = (0u32, 0u32, 0i32);
-        for n in 0..400_000u32 {
+        let count = if cfg!(miri) { 128 } else { 400_000u32 };
+        for n in 0..count {
             let s16 = block(&mut rng, n);
             let s: [i32; 28] = core::array::from_fn(|i| i32::from(s16[i]));
             let (mut a, mut b, mut c) = ([0u8; 16], [0u8; 16], [0xaau8; 16]);
@@ -615,7 +625,9 @@ mod tests {
     #[test]
     fn half_up_differs_from_nearest_only_on_negative_ties() {
         for shift in 0..=MAX_SHIFT {
-            for r in -70_000..70_000 {
+            let half = (1 << (12 - shift)) / 2;
+            let bound = if cfg!(miri) { half + 2 } else { 70_000 };
+            for r in -bound..bound {
                 let (a, b) = (nibble_half_up(r, shift), nearest_nibble(r, shift));
                 if a != b {
                     let step = 1 << (12 - shift);

@@ -29,9 +29,12 @@ test:
 # #[cfg_attr(miri, ignore)] and run natively in `make test`. Needs
 # `rustup component add miri`.
 MIRI_FLAGS := -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-miri:
+.PHONY: miri-stacked miri-tree
+miri: miri-stacked miri-tree
+miri-stacked:
 	MIRIFLAGS="$(MIRI_FLAGS)" cargo miri test --locked -p psx-hw
 	MIRIFLAGS="$(MIRI_FLAGS)" cargo miri test --locked --manifest-path sdk/Cargo.toml --workspace --no-fail-fast
+miri-tree:
 	MIRIFLAGS="$(MIRI_FLAGS) -Zmiri-tree-borrows" cargo miri test --locked -p psx-hw
 	MIRIFLAGS="$(MIRI_FLAGS) -Zmiri-tree-borrows" cargo miri test --locked --manifest-path sdk/Cargo.toml --workspace --no-fail-fast
 # The examples are their own workspaces, so `cargo fmt --all` does not reach them.

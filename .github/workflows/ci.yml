@@ -16,11 +16,14 @@ jobs:
       - name: Build a PS1 executable without editor or emulator sources
         run: make hello-tri
   miri:
-    # Every SDK crate under Miri, Stacked and Tree Borrows. Its own job:
-    # interpreted tests take far longer than the native ones.
+    # The two independent interpreters can run concurrently.
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [stacked, tree]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
       - run: rustup component add miri
-      - run: make miri
+      - run: make miri-${{ matrix.model }}

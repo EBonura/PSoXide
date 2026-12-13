@@ -308,7 +308,7 @@ mod tests {
             while off < 0x0020_0000 {
                 let a = base + off;
                 assert_eq!(to_kseg0(a), game_canonical_ram(a), "{a:#x}");
-                off += 4;
+                off += if cfg!(miri) { 4092 } else { 4 };
             }
         }
     }
