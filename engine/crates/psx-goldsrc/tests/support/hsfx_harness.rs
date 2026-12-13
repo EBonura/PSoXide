@@ -47,7 +47,54 @@ macro_rules! malformed {($m:ident,$pack:expr,$dialogue:expr)=>{{
  let result=catch_unwind(AssertUnwindSafe(||unsafe{if $dialogue {$m::load_dialogue_pack($pack)} else {$m::init_from_pack($pack)}}));
  unsafe{snapshot!($m);} (result.ok(),take())
 }};}
+thread_local! {static ENDED: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };}
+
+// New API, independent of the frozen single-speaker comparisons below.
+fn speech_registers() {
+    use psx_hw::spu::mask::{KEY_OFF_LO, KEY_ON_LO};
+    let pack = bank(&[audio(22050, 2)]);
+    let mut state = shared::Hsfx::<1, 1, 2>::new();
+    // SAFETY: This test owns the scratch driver's only SPU and its recorders.
+    unsafe {
+        let mut spu = spu::Spu::bare();
+        state.reserve_pool_tail(2);
+        assert_eq!(state.init_from_pack(&mut spu, &pack), 1);
+        assert_eq!(state.load_dialogue_pack(&mut spu, &pack), 1);
+        take();
+        assert_ne!(state.play_voice_world_owned(0, [0; 3], 7), 0);
+        assert_eq!(state.speech_voice(), 15);
+        assert_ne!(state.play_voice_world_owned(0, [0; 3], 8), 0);
+        assert_eq!(state.speech_voice(), 1);
+        assert_eq!(state.play_voice_world_owned(0, [0; 3], u16::MAX), 0);
+        state.play_map(0);
+        state.play_map(0);
+        ENDED.set(1 << 1);
+        state.play_map(0);
+        ENDED.set(0);
+        let keys: Vec<_> = take().into_iter().filter_map(|op| match op {
+            Op::Write(KEY_ON_LO, value) => Some(value),
+            _ => None,
+        }).collect();
+        assert_eq!(keys, [1 << 15, 2, 1, 1, 2]);
+        state.stop_speech(8);
+        assert!(take().is_empty(), "the pool owns voice 1 again");
+        state.stop_speech(7);
+        assert!(take().contains(&Op::Write(KEY_OFF_LO, 1 << 15)));
+        ENDED.set(1 << 1);
+        state.play_voice_world_owned(0, [0; 3], 9);
+        state.play_voice_world_owned(0, [0; 3], 10);
+        ENDED.set(0);
+        take();
+        state.load_dialogue_pack(&mut spu, &pack);
+        let trace = take();
+        let off = trace.iter().position(|op| *op == Op::Write(KEY_OFF_LO, 0x8002)).unwrap();
+        let upload = trace.iter().position(|op| matches!(op, Op::Upload(..))).unwrap();
+        assert!(off < upload);
+    }
+}
+
 fn main(){
+ speech_registers();
  std::panic::set_hook(Box::new(|_|{}));
  let full=bank(&(0..85).map(|i|audio([8000,11025,22050,44100][i%4],i as u32%7+1)).collect::<Vec<_>>());
  let a=scenario!(old_hl,&full);let b=scenario!(new_hl,&full);assert_eq!(a,b,"HL complete playback/register/state trace");let count_hl=a.len();

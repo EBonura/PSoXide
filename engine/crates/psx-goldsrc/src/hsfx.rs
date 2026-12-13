@@ -17,6 +17,11 @@ const MAX_VOICES: usize = 96;
 const MAP_LOOP_VOICE_FIRST: u8 = 17;
 const MAP_LOOP_VOICE_COUNT: usize = 7;
 const MAP_LOOP_OWNER_NONE: u16 = u16::MAX;
+/// A speech channel with no line.
+const SPEECH_FREE: u16 = u16::MAX;
+/// The owner of the legacy single-channel calls: every such line keys the
+/// dialogue voice and cuts whatever it holds, as before owners existed.
+pub const SPEECH_OWNER_SHARED: u16 = u16::MAX - 1;
 /// Authored loops remembered per map. Half-Life's busiest map (c1a4f) places
 /// 31 looping ambient_generics; a map with more keys the extras once, at
 /// their level when they start, and never changes it.
@@ -49,6 +54,9 @@ pub struct Hsfx<const N: usize, const HEALTH: u8, const SUIT: u8> {
     /// repeats).
     map_sample_loops: [u32; MAX_VOICES / 32],
     authored: AuthoredLoops,
+    speech: SpeechVoices,
+    /// The voice the last line started on (for a pitch change right after it).
+    speech_last: u8,
     ear: [i32; 3],
 }
 
@@ -179,6 +187,79 @@ impl MapLoops {
     /// Free every voice. Levels and ages of free voices are never read.
     fn clear(&mut self) {
         self.owner = [MAP_LOOP_OWNER_NONE; MAP_LOOP_VOICE_COUNT];
+    }
+}
+
+/// Which speaker holds each speech voice. Bookkeeping only (the caller reads
+/// ENDX), so the choice is host-testable.
+///
+/// GoldSrc gives every entity its own CHAN_VOICE: a scanner, a scream and a
+/// scripted line play together, and an entity that speaks again cuts only its
+/// own line. Here two lines can sound at once: the dialogue voice's and one on
+/// the last voice of the one-shot pool, which a second speaker borrows while
+/// it is idle (unused or its END seen) and the pool skips while the line plays. A third
+/// speaker takes the dialogue voice, cutting its line, as one channel did.
+#[derive(Clone, Copy)]
+struct SpeechVoices {
+    /// Owner of the dialogue voice's line, then of the borrowed voice's.
+    owner: [u16; 2],
+    /// The tail has played a one-shot since it was last known idle.
+    /// A newly reset voice is idle even before its first END flag.
+    tail_keyed: bool,
+}
+
+impl SpeechVoices {
+    const fn new() -> Self {
+        Self {
+            owner: [SPEECH_FREE; 2],
+            tail_keyed: false,
+        }
+    }
+
+    /// Whether the line on `lent` (the borrowed voice) still plays.
+    fn lent_busy(&self) -> bool {
+        self.owner[1] != SPEECH_FREE
+    }
+
+    /// The voice `owner`'s new line keys. `ended` is ENDX and `lent` the pool
+    /// voice a second speaker may borrow.
+    #[inline(never)]
+    fn claim(&mut self, owner: u16, ended: u32, lent: u8) -> u8 {
+        let voices = [DIALOGUE_VOICE, lent];
+        for (holder, voice) in self.owner.iter_mut().zip(voices) {
+            if ended >> voice & 1 != 0 {
+                *holder = SPEECH_FREE;
+            }
+        }
+        if owner < SPEECH_OWNER_SHARED && lent != 0 {
+            // The same speaker cuts its own line.
+            if self.owner[1] == owner {
+                return lent;
+            }
+            if self.owner[0] != owner
+                && self.owner[0] != SPEECH_FREE
+                && !self.lent_busy()
+                && (!self.tail_keyed || ended >> lent & 1 != 0)
+            {
+                self.owner[1] = owner;
+                self.tail_keyed = false;
+                return lent;
+            }
+        }
+        self.owner[0] = owner;
+        DIALOGUE_VOICE
+    }
+
+    /// Forget `owner`'s lines; answers the voices they held (bit per voice).
+    fn release(&mut self, owner: u16, lent: u8) -> u32 {
+        let mut mask = 0;
+        for (holder, voice) in self.owner.iter_mut().zip([DIALOGUE_VOICE, lent]) {
+            if owner != SPEECH_FREE && *holder == owner {
+                *holder = SPEECH_FREE;
+                mask |= 1 << voice;
+            }
+        }
+        mask
     }
 }
 
@@ -365,6 +446,8 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
             map_loops: MapLoops::new(),
             map_sample_loops: [0; MAX_VOICES / 32],
             authored: AuthoredLoops::new(),
+            speech: SpeechVoices::new(),
+            speech_last: DIALOGUE_VOICE,
             ear: [0; 3],
         }
     }
@@ -373,14 +456,22 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     /// for a caller that plays on them itself (a weapon bank, say): no pool sound
     /// starts on them, so none cuts what the caller keeps there. `first` is
     /// clamped to 1..=15; the default keeps all 15 voices in the pool.
+    /// Configure this before playback or after stopping all voices.
+    /// A one-voice pool never lends its only voice to speech.
+    ///
+    /// # Panics
+    /// Changing the reservation while a speech line holds the tail would
+    /// leave it on the wrong channel. Call [`Self::stop_dialogue`] first.
     pub fn reserve_pool_tail(&mut self, first: u8) {
-        self.pool = first.clamp(1, VOICE_POOL);
+        let pool = first.clamp(1, VOICE_POOL);
+        assert!(pool == self.pool || !self.speech.lent_busy());
+        self.pool = pool;
         if self.next_voice >= self.pool {
             self.next_voice = 0;
         }
     }
 
-    /// Silence the dedicated dialogue channel before replacing its SPU-RAM
+    /// Silence both dialogue channels before replacing their SPU-RAM
     /// backing store. Key-off alone only enters the ADSR release phase: the voice
     /// can keep fetching ADPCM blocks while a map load overwrites them, which on
     /// real hardware turns a crossing sentence into a persistent buzz. Zeroing
@@ -389,10 +480,74 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     /// # Safety
     /// Serialize calls with all users of this bank and its SPU voice channels.
     pub unsafe fn stop_dialogue(&mut self) {
-        let voice = Voice::new(DIALOGUE_VOICE);
-        voice.set_volume(Volume::SILENCE, Volume::SILENCE);
-        Voice::release(voice.mask());
+        let lent = if self.speech.lent_busy() {
+            1 << (self.pool - 1)
+        } else {
+            0
+        };
+        self.silence(lent | 1 << DIALOGUE_VOICE);
+        self.speech.owner = [SPEECH_FREE; 2];
         self.voice_count = 0;
+    }
+
+    /// Silence `owner`'s line, if one is playing (a speaker who died
+    /// mid-sentence). The bank stays.
+    /// # Safety
+    /// Serialize calls with all users of this bank and its SPU voice channels.
+    pub unsafe fn stop_speech(&mut self, owner: u16) {
+        let mask = self.speech.release(owner, self.pool - 1);
+        if mask != 0 {
+            self.silence(mask);
+        }
+    }
+
+    /// The voice the last dialogue line started on.
+    pub fn speech_voice(&self) -> u8 {
+        self.speech_last
+    }
+
+    /// Mute and release the speech voices in `mask` (the dialogue voice and
+    /// the borrowed one).
+    #[inline(never)]
+    unsafe fn silence(&self, mask: u32) {
+        for voice in [DIALOGUE_VOICE, self.pool - 1] {
+            if mask >> voice & 1 != 0 {
+                Voice::new(voice).set_volume(Volume::SILENCE, Volume::SILENCE);
+            }
+        }
+        Voice::release(mask);
+    }
+
+    /// The pool voice the next one-shot takes: the rotation's next one that no
+    /// line holds.
+    #[inline(never)]
+    fn next_pool_voice(&mut self) -> u8 {
+        let mut voice = self.next_voice;
+        if voice == self.pool - 1 {
+            if self.speech.lent_busy() && Voice::ended_voices() >> voice & 1 == 0 {
+                voice = 0;
+            } else {
+                self.speech.owner[1] = SPEECH_FREE;
+                self.speech.tail_keyed = true;
+            }
+        }
+        self.next_voice = if voice + 1 == self.pool { 0 } else { voice + 1 };
+        voice
+    }
+
+    /// Key `owner`'s line on the voice [`SpeechVoices::claim`] gives it.
+    unsafe fn speak(&mut self, i: usize, gain: Volume, owner: u16) -> u16 {
+        let packed_rate = self.voice_rates[i];
+        let voice = self
+            .speech
+            .claim(owner, Voice::ended_voices(), self.pool - 1);
+        self.speech_last = voice;
+        OneShot::new(
+            Sample::resident(SpuAddr::new(self.voice_addrs[i]), packed_rate & 0xffff, 0),
+            gain,
+        )
+        .play(Voice::new(voice));
+        (packed_rate >> 16) as u16
     }
 
     /// Stop every loop whose ADPCM backing lives in the replaceable per-map bank.
@@ -425,6 +580,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         Voice::release((1u32 << 24) - 1);
         self.next_voice = 0;
         self.voice_count = 0;
+        self.speech = SpeechVoices::new();
         self.map_loops.clear();
         self.authored.clear();
     }
@@ -455,6 +611,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     /// Serialize calls with all users of this bank and its SPU voice channels.
     #[inline(never)]
     pub unsafe fn init_from_pack(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
+        self.speech = SpeechVoices::new();
         if pack.len() < 8 || &pack[0..4] != b"HSFX" {
             return 0;
         }
@@ -510,7 +667,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     #[inline(never)]
     pub unsafe fn load_dialogue_pack(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
         // The previous map may changelevel in the middle of a sentence. Silence
-        // and stop voice 15 before DMA writes replace the region it is decoding.
+        // and stop both speech voices before DMA replaces their samples.
         self.stop_dialogue();
         self.stop_map_loops();
         if pack.len() < 8 || &pack[0..4] != b"HSFX" || self.dialogue_base == 0 {
@@ -575,8 +732,6 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         if i >= self.voice_count {
             return 0;
         }
-        let packed_rate = self.voice_rates[i];
-        let v = Voice::new(DIALOGUE_VOICE);
         // default_tone for every one-shot in this file: on real hardware a
         // sample()-enveloped voice that hits END+mute enters a release too
         // slow to ever finish and loops from its repeat address -- which,
@@ -585,12 +740,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         // default_tone plays the line out fully, then ~100 ms release.
         // Deliberate loops (map loops, chargers) keep sample(): a looped
         // sample never hits the mute path and needs its held sustain.
-        OneShot::new(
-            Sample::resident(SpuAddr::new(self.voice_addrs[i]), packed_rate & 0xffff, 0),
-            Volume::linear(1, den.max(1)),
-        )
-        .play(v);
-        (packed_rate >> 16) as u16
+        self.speak(i, Volume::linear(1, den.max(1)), SPEECH_OWNER_SHARED)
     }
 
     #[inline]
@@ -621,22 +771,39 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         volume_percent: u8,
         packed_attenuation: u8,
     ) -> u16 {
+        self.play_voice_owned(
+            local_id,
+            pos,
+            volume_percent,
+            packed_attenuation,
+            SPEECH_OWNER_SHARED,
+        )
+    }
+
+    /// [`Self::play_voice_authored`] on `owner`'s own channel: lines of
+    /// different owners overlap while speech voices are free; `owner`'s next
+    /// line cuts its last. Owners are the caller's ids, below
+    /// [`SPEECH_OWNER_SHARED`].
+    /// # Safety
+    /// Serialize calls with all users of this bank and its SPU voice channels.
+    #[inline(never)]
+    pub unsafe fn play_voice_owned(
+        &mut self,
+        local_id: u8,
+        pos: [i32; 3],
+        volume_percent: u8,
+        packed_attenuation: u8,
+        owner: u16,
+    ) -> u16 {
         let i = local_id as usize;
-        if i >= self.voice_count {
+        if i >= self.voice_count || owner == SPEECH_FREE {
             return 0;
         }
-        let packed_rate = self.voice_rates[i];
         let gain = self.authored_volume(volume_percent, packed_attenuation, pos);
         if gain == Volume::SILENCE {
             return 0;
         }
-        let v = Voice::new(DIALOGUE_VOICE);
-        OneShot::new(
-            Sample::resident(SpuAddr::new(self.voice_addrs[i]), packed_rate & 0xffff, 0),
-            gain,
-        )
-        .play(v);
-        (packed_rate >> 16) as u16
+        self.speak(i, gain, owner)
     }
 
     /// Cooked 20 Hz sample duration for facial animation. The duration shares the
@@ -663,6 +830,18 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         self.play_voice_authored(local_id, pos, 100, 2)
     }
 
+    /// [`Self::play_voice_world`] on `owner`'s own channel.
+    /// # Safety
+    /// Serialize calls with all users of this bank and its SPU voice channels.
+    pub unsafe fn play_voice_world_owned(
+        &mut self,
+        local_id: u8,
+        pos: [i32; 3],
+        owner: u16,
+    ) -> u16 {
+        self.play_voice_owned(local_id, pos, 100, 2, owner)
+    }
+
     #[inline]
     unsafe fn map_sample(&mut self, local_id: u8) -> Option<(u32, u32)> {
         let index = local_id as usize;
@@ -681,8 +860,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         let Some((addr, rate)) = self.map_sample(local_id) else {
             return;
         };
-        let voice = Voice::new(self.next_voice);
-        self.next_voice = (self.next_voice + 1) % self.pool;
+        let voice = Voice::new(self.next_pool_voice());
         OneShot::new(
             Sample::resident(SpuAddr::new(addr), rate, 0),
             Volume::linear(1, den.max(1)),
@@ -707,8 +885,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         if gain == Volume::SILENCE {
             return;
         }
-        let voice = Voice::new(self.next_voice);
-        self.next_voice = (self.next_voice + 1) % self.pool;
+        let voice = Voice::new(self.next_pool_voice());
         OneShot::new(Sample::resident(SpuAddr::new(addr), rate, 0), gain).play(voice);
     }
 
@@ -962,9 +1139,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         let v = Voice::new(if dedicated {
             CHARGER_VOICE
         } else {
-            let voice = self.next_voice;
-            self.next_voice = (self.next_voice + 1) % self.pool;
-            voice
+            self.next_pool_voice()
         });
         v.configure_sample(
             SpuAddr::new(self.addrs[i]),
@@ -1032,11 +1207,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         if i >= self.count {
             return;
         }
-        let voice = Voice::new({
-            let next = self.next_voice;
-            self.next_voice = (self.next_voice + 1) % self.pool;
-            next
-        });
+        let voice = Voice::new(self.next_pool_voice());
         OneShot::new(
             Sample::resident(SpuAddr::new(self.addrs[i]), self.rates[i], 0),
             Volume::linear(1, (1 + distance / 200) as u16),
@@ -1053,6 +1224,62 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Default for Hsfx<N, HEALT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_speaker_borrows_the_idle_pool_voice_and_cuts_only_its_own_line() {
+        let mut speech = SpeechVoices::new();
+        speech.tail_keyed = true;
+        // Nothing playing: the first line takes the dialogue voice.
+        assert_eq!(speech.claim(7, 0, 13), DIALOGUE_VOICE);
+        // A second speaker borrows voice 13 once its one-shot has ended;
+        // while a one-shot plays there it cuts the first line instead.
+        assert_eq!(speech.claim(9, 0, 13), DIALOGUE_VOICE);
+        assert_eq!(speech.claim(7, 0, 13), DIALOGUE_VOICE);
+        assert_eq!(speech.claim(9, 1 << 13, 13), 13);
+        assert!(speech.lent_busy());
+        // Each speaker that talks again keeps its own voice.
+        assert_eq!(speech.claim(9, 0, 13), 13);
+        assert_eq!(speech.claim(7, 0, 13), DIALOGUE_VOICE);
+        // A third speaker takes the dialogue voice and cuts its line.
+        assert_eq!(speech.claim(11, 0, 13), DIALOGUE_VOICE);
+        assert_eq!(speech.release(7, 13), 0);
+        // The borrowed line ends: the voice goes back to the pool.
+        assert_eq!(speech.claim(11, 1 << 13, 13), DIALOGUE_VOICE);
+        assert!(!speech.lent_busy());
+        // A speaker that dies is silenced on its own voice only.
+        assert_eq!(speech.claim(4, 1 << 13, 13), 13);
+        assert_eq!(speech.release(4, 13), 1 << 13);
+        assert_eq!(speech.release(11, 13), 1 << DIALOGUE_VOICE);
+    }
+
+    #[test]
+    fn speech_can_borrow_before_the_first_end_but_never_the_only_pool_voice() {
+        let mut speech = SpeechVoices::new();
+        assert_eq!(speech.claim(1, 0, 13), DIALOGUE_VOICE);
+        assert_eq!(speech.claim(2, 0, 13), 13);
+        assert_eq!(speech.release(2, 13), 1 << 13);
+        assert_eq!(speech.claim(3, 0, 13), 13);
+        assert_eq!(speech.release(SPEECH_FREE, 13), 0);
+        let mut speech = SpeechVoices::new();
+        assert_eq!(speech.claim(1, 0, 0), DIALOGUE_VOICE);
+        assert_eq!(speech.claim(2, 1, 0), DIALOGUE_VOICE);
+        assert!(!speech.lent_busy());
+        assert_eq!(speech.release(SPEECH_FREE, 0), 0);
+    }
+
+    #[test]
+    fn shared_lines_keep_the_single_dialogue_channel() {
+        let mut speech = SpeechVoices::new();
+        assert_eq!(
+            speech.claim(SPEECH_OWNER_SHARED, u32::MAX, 13),
+            DIALOGUE_VOICE
+        );
+        assert_eq!(
+            speech.claim(SPEECH_OWNER_SHARED, u32::MAX, 13),
+            DIALOGUE_VOICE
+        );
+        assert!(!speech.lent_busy());
+    }
 
     #[test]
     fn authored_gain_reproduces_goldsrc_linear_falloff() {

@@ -121,7 +121,11 @@ fn frozen_hsfx_matches_shared_source() {
         "write_reg16",
         "\ncrate::record(crate::Op::Write(addr,value));\n",
     );
-    spu = replace_body(&spu, "read_reg16", "\nlet _ = addr; 0\n");
+    spu = replace_body(
+        &spu,
+        "read_reg16",
+        "\nif addr == voice_mask::ENDX_LO { crate::ENDED.get() } else { 0 }\n",
+    );
     spu = replace_body(&spu, "init", "\ncrate::record(crate::Op::Init);\n");
     spu = replace_body(
         &spu,

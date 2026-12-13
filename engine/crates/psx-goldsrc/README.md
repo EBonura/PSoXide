@@ -1,6 +1,10 @@
 # GoldSrc runtime contracts
 
-`Hsfx<N, HEALTH, SUIT>` owns resident-bank metadata, map dialogue, 15 rotating one-shot voices, charger voice16 and seven owner-addressed map voices. Each game owns its sole state instance and authored IDs. There is no dynamic dispatch, allocation or second audio driver.
+`Hsfx<N, HEALTH, SUIT>` owns resident-bank metadata, map dialogue, 15 rotating one-shot voices, charger voice 16 and seven owner-addressed map voices. Each game owns its sole state instance and authored IDs. There is no dynamic dispatch, allocation or second audio driver.
+
+`play_voice_owned` and `play_voice_world_owned` take a stable speaker ID below `SPEECH_OWNER_SHARED`. A second speaker may borrow the last idle one-shot voice while voice 15 is busy. The pool keeps at least one voice, respects `reserve_pool_tail`, and reclaims the borrowed voice on END. When no spare voice is available, a new speaker replaces the line on voice 15. Legacy dialogue always uses voice 15.
+
+Read `speech_voice()` immediately after a nonzero duration to retune that line. Use `stop_speech(owner)` to mute one speaker. Replacing the dialogue bank silences both lines before upload.
 
 All calls must be serialized with map replacement and the caller's SPU users. Playback preserves the previous SDK register sequence, gain arithmetic, stop-before-upload ordering and valid-prefix behavior. A truncated HSFX directory still panics as in the frozen source; this extraction does not claim to harden malformed inputs.
 
