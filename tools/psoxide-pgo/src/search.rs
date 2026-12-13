@@ -22,16 +22,15 @@
 //! end of the line and stalls `words + 1` cycles; a fetch whose line matches
 //! but whose word is not valid refills the whole line and also waits for the
 //! words in front of it (`4 + 1 + lead`). Uncached fetches (KSEG1, the BIOS
-//! ROM) never touch it. Not modelled: the wait when the CPU leaves a line
-//! whose streaming fill has not finished, and cache flushes during the
-//! window.
+//! ROM) never touch it. Leaving a line early can stall until its streaming
+//! fill finishes. Cache flushes during the window are not modelled.
 //!
 //! The reduction is exact for that model. Code is split into chunks of 2 KB
 //! of one function (or of fixed addresses): wherever a chunk is placed, two
 //! of its lines never share a set. A segment is a stretch of the trace that
 //! stays in one chunk; inside it, a word fetched a second time is always a
-//! hit, so a segment is kept as the words it touches, in the order it first
-//! touches them, and repeated segments are interned. A gameplay window of a
+//! hit, so we skip already touched prefixes but keep each remaining run
+//! through its end. Repeated segments are interned. A gameplay window of a
 //! few hundred million instructions becomes a few tens of millions of
 //! segment ids.
 //!
@@ -409,22 +408,21 @@ impl Reducer<'_> {
             self.end_segment();
             self.chunk = Some(id);
         }
-        let mut word = from;
-        while word <= to {
-            let bit = |word: u16| (word >> 6) as usize;
-            if self.touched[bit(word)] >> (word & 63) & 1 != 0 {
-                word += 1;
-                continue;
+        // A repeated prefix only hits. Once a new word can miss, the
+        // streaming cost depends on how far execution continues in its
+        // line, even when the rest of the run has already been touched.
+        let mut first = None;
+        for word in from..=to {
+            let bits = &mut self.touched[(word >> 6) as usize];
+            let mask = 1u64 << (word & 63);
+            if *bits & mask == 0 {
+                *bits |= mask;
+                first.get_or_insert(word);
             }
-            let first = word;
-            while word <= to && self.touched[bit(word)] >> (word & 63) & 1 == 0 {
-                self.touched[bit(word)] |= 1 << (word & 63);
-                word += 1;
-            }
-            // Not merged with the interval before: where execution left a
-            // line decides what its refill cost.
-            let leaves = if word > to && ends { LEAVES } else { 0 };
-            self.current.push((first, (word - 1) | leaves));
+        }
+        if let Some(first) = first {
+            let leaves = if ends { LEAVES } else { 0 };
+            self.current.push((first, to | leaves));
         }
     }
 }
@@ -1803,8 +1801,33 @@ mod tests {
         let outcome = traces.simulate(0, &link.realize(&[]));
         assert_eq!(outcome.misses, 2);
         // A mid-line tag miss: 3 to the first word, 1 for the second. Then
-        // the whole line from word 0: 2, and 1 for word 1.
-        assert_eq!(outcome.stalls, (3 + 1) + (2 + 1));
+        // the whole line from word 0: 2, and 1 for each later word.
+        assert_eq!(outcome.stalls, (3 + 1) + (2 + 3));
+    }
+
+    #[test]
+    fn overlapping_run_keeps_its_exit_during_a_streaming_refill() {
+        let link = link(&[16]);
+        // Word 2 alone costs 6. The whole-line refill from word 0 costs
+        // 9, 8, 7 or 5 depending on where the second run leaves the line.
+        for (words, cost) in [(1, 9), (2, 8), (3, 7), (4, 5)] {
+            let traces = traces_for(
+                &link,
+                &[
+                    Event::Run {
+                        pc: 0x8001_0008,
+                        words: 1,
+                    },
+                    Event::Run {
+                        pc: 0x8001_0000,
+                        words,
+                    },
+                ],
+            );
+            let outcome = traces.simulate(0, &link.realize(&[]));
+            assert_eq!(outcome.misses, 2);
+            assert_eq!(outcome.stalls, 6 + cost, "second run of {words} words");
+        }
     }
 
     #[test]
