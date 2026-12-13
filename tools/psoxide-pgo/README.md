@@ -696,9 +696,16 @@ included.
 
 ### measure
 
+For quick iterations, `measure` and `order` accept `--single-pass` with
+frontends that list `--profile-start-poll` in `launch --help`. Counting
+starts at the first route tick reaching the requested poll. The default
+still runs a separate locating replay and checks that the two runs agree
+at that tick. Use the default for repeatability checks. A single-pass
+capture records version 2 and omits the independent locating log.
+
 For repeated analysis, append `--save-logs DIR` to a normal measurement.
 Use a new local directory per image, tape and phase. The directory holds
-raw RAM, the locating and full route logs, counts, samples, and a manifest.
+raw RAM, route logs, counts, samples, and a manifest.
 Keep it out of source control. A 948-frame VoXide run used 106 MiB. A failed capture can leave an incomplete
 directory. Only a successful run writes the manifest.
 

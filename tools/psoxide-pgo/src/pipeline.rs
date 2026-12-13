@@ -56,7 +56,7 @@ pub const USAGE: &str = "\
        psoxide-pgo collect [GUEST] --frontend PATH [--tape PATH [--polls A..B]]...
                            [--launch-arg ARG]... [--pack CMD] --out PROFILE -- CARGO-ARGS...
        psoxide-pgo order   [GUEST] --frontend PATH (--tape PATH --polls A..B)... [--launch-arg ARG]...
-                           [--pack CMD] [--profile PROFILE] [--variant V] --out LAYOUT -- CARGO-ARGS...
+                           [--single-pass] [--pack CMD] [--profile PROFILE] [--variant V] --out LAYOUT -- CARGO-ARGS...
        psoxide-pgo stamp   [GUEST] --profile PROFILE -- CARGO-ARGS...
        psoxide-pgo apply   [GUEST] [--profile PROFILE] [--layout LAYOUT] [--variant V]
                            [--ram-floor BYTES [--ram-fallback V]...] -- CARGO-ARGS...
@@ -68,7 +68,7 @@ pub const USAGE: &str = "\
                            [--baseline FILE [--baseline-tolerance PERCENT]]
                            [--link CMD] [--pack CMD] [--bench CMD] [--out TABLE] [-- CARGO-ARGS...]
        psoxide-pgo measure --frontend PATH --image PATH [--tape PATH] --polls A..B
-                           [--launch-arg ARG]... [--name NAME] [--wait-range START..END]... [--save-logs DIR]
+                           [--launch-arg ARG]... [--name NAME] [--wait-range START..END]... [--save-logs DIR] [--single-pass]
        psoxide-pgo measure --read-logs DIR [--name NAME] [--wait-range START..END]...
   GUEST: [--crate DIR] [--work DIR] [--patcher PATH] [--scanner PATH] [--stack-guard PATH]
          [--linker-script PATH]
@@ -154,6 +154,7 @@ struct Options {
     image: Option<PathBuf>,
     name: Option<String>,
     wait_ranges: Vec<(u32, u32)>,
+    single_pass: bool,
     save_logs: Option<PathBuf>,
     read_logs: Option<PathBuf>,
     frame_budget: Option<u64>,
@@ -237,6 +238,7 @@ fn parse(mode: &str, args: &[String]) -> Result<Options> {
                 }
             }
             "--image" => options.image = Some(path(value()?)?),
+            "--single-pass" if matches!(mode, "measure" | "order") => options.single_pass = true,
             "--save-logs" if mode == "measure" => options.save_logs = Some(path(value()?)?),
             "--read-logs" if mode == "measure" => options.read_logs = Some(path(value()?)?),
             "--name" => options.name = Some(value()?),
@@ -1494,11 +1496,15 @@ fn locate(
     command.arg("--route-log").arg(log);
     replay(command, "locating replay")?;
     let located = read_route_log(log)?;
-    let start = located
-        .iter()
-        .position(|tick| tick.polls >= polls.0)
-        .ok_or_else(|| format!("the run never reached poll {}", polls.0))?;
+    let start = first_poll(&located, polls.0)?;
     Ok((start, located[start]))
+}
+
+fn first_poll(ticks: &[Tick], poll: u64) -> Result<usize> {
+    ticks
+        .iter()
+        .position(|tick| tick.polls >= poll)
+        .ok_or_else(|| format!("the run never reached poll {poll}").into())
 }
 
 /// Refuse a full replay that does not match its locating replay at `start`.
@@ -1512,25 +1518,100 @@ fn same_at(ticks: &[Tick], start: usize, located: Tick) -> Result<()> {
     Ok(())
 }
 
-/// Whether `frontend launch` lists `flag`: `--pc-log-words` counts every
-/// word instead of every 16-byte line, and `--icache-stall-line-log`
-/// charges I-cache refills to the fetch that missed.
-fn lists(frontend: &Path, flag: &str) -> Result<bool> {
-    let help = Command::new(frontend)
-        .args(["launch", "--help"])
-        .stderr(Stdio::null())
-        .output()?;
-    let help = String::from_utf8_lossy(&help.stdout);
-    Ok(help
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .any(|word| word == flag))
+/// Probe once per command, including orders with multiple windows.
+struct FrontendFlags {
+    words: bool,
+    icache_lines: bool,
+}
+
+impl FrontendFlags {
+    fn probe(frontend: &Path, single_pass: bool) -> Result<Self> {
+        let help = Command::new(frontend)
+            .args(["launch", "--help"])
+            .stderr(Stdio::null())
+            .output()?;
+        Self::parse(&String::from_utf8_lossy(&help.stdout), single_pass)
+    }
+
+    fn parse(help: &str, single_pass: bool) -> Result<Self> {
+        let lists = |flag: &str| {
+            help.split(|c: char| c.is_whitespace() || c == ',')
+                .any(|word| word == flag)
+        };
+        if single_pass && !lists("--profile-start-poll") {
+            return Err("--single-pass needs a frontend with --profile-start-poll. Omit --single-pass for two-replay verification.".into());
+        }
+        Ok(Self {
+            words: lists("--pc-log-words"),
+            icache_lines: lists("--icache-stall-line-log"),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProfileStart {
+    Located(usize, Tick),
+    Poll(u64),
+}
+
+impl ProfileStart {
+    fn prepare(
+        options: &Options,
+        frontend: &Path,
+        image: &Path,
+        spec: &Run,
+        log: &Path,
+    ) -> Result<Self> {
+        if options.single_pass {
+            let (from, _) = spec.polls.ok_or("missing profile window")?;
+            eprintln!("psoxide-pgo: single replay from poll {from}, no independent start check");
+            Ok(Self::Poll(from))
+        } else {
+            let (index, tick) = locate(frontend, image, spec, &options.launch_args, log)?;
+            Ok(Self::Located(index, tick))
+        }
+    }
+
+    fn configure(self, command: &mut Command, stalls: bool, icache: bool) {
+        match self {
+            Self::Poll(from) => {
+                command.arg("--profile-start-poll").arg(from.to_string());
+            }
+            Self::Located(index, _) => {
+                let tick = index.to_string();
+                command.args(["--pc-line-start-route-tick", &tick]);
+                if stalls {
+                    command.args([
+                        "--mmio-stall-line-start-route-tick",
+                        &tick,
+                        "--ram-load-stall-line-start-route-tick",
+                        &tick,
+                    ]);
+                }
+                if icache {
+                    command.args(["--icache-stall-line-start-route-tick", &tick]);
+                }
+            }
+        }
+    }
+
+    fn resolve(self, ticks: &[Tick]) -> Result<usize> {
+        match self {
+            Self::Located(index, tick) => {
+                same_at(ticks, index, tick)?;
+                Ok(index)
+            }
+            Self::Poll(from) => first_poll(ticks, from),
+        }
+    }
 }
 
 /// Run one replay and print its gameplay-window totals as `key=value` lines
 /// for a `choose` gate.
 fn measure(options: &Options) -> Result<()> {
     if let Some(dir) = &options.read_logs {
-        if options.save_logs.is_some()
+        if options.single_pass
+            || options.save_logs.is_some()
             || options.frontend.is_some()
             || options.image.is_some()
             || !options.runs.is_empty()
@@ -1564,13 +1645,11 @@ fn measure_with(options: &Options, logs: &MeasureLogs) -> Result<()> {
         }
     };
     let polls = spec.polls.expect("checked above");
-    let (start, located) = locate(frontend, image, spec, &options.launch_args, &logs.locate)?;
-    let start_tick = start.to_string();
-
-    // Per-word counts, where the frontend has them, make the split exact
-    // and let a wait loop's calls count (see work::attribute).
-    let words = lists(frontend, "--pc-log-words")?;
-    let icache_lines = lists(frontend, "--icache-stall-line-log")?;
+    let FrontendFlags {
+        words,
+        icache_lines,
+    } = FrontendFlags::probe(frontend, options.single_pass)?;
+    let start = ProfileStart::prepare(options, frontend, image, spec, &logs.locate)?;
     let mut command = launch(frontend, image, spec, &options.launch_args);
     if !options.launch_args.iter().any(|arg| arg == "--dump-hash") {
         command.arg("--dump-hash");
@@ -1583,13 +1662,10 @@ fn measure_with(options: &Options, logs: &MeasureLogs) -> Result<()> {
         .arg(&logs.route)
         .arg("--pc-line-log")
         .arg(&logs.lines)
-        .args(["--pc-line-start-route-tick", &start_tick])
         .arg("--mmio-stall-line-log")
         .arg(&logs.mmio)
-        .args(["--mmio-stall-line-start-route-tick", &start_tick])
         .arg("--ram-load-stall-line-log")
         .arg(&logs.ram_load)
-        .args(["--ram-load-stall-line-start-route-tick", &start_tick])
         .arg("--pc-sample-window-log")
         .arg(&logs.windows)
         .args(["--pc-sample-window-ticks", "1"])
@@ -1600,10 +1676,7 @@ fn measure_with(options: &Options, logs: &MeasureLogs) -> Result<()> {
         .arg("--dump-ram")
         .arg(&logs.ram);
     if icache_lines {
-        command
-            .arg("--icache-stall-line-log")
-            .arg(&logs.icache)
-            .args(["--icache-stall-line-start-route-tick", &start_tick]);
+        command.arg("--icache-stall-line-log").arg(&logs.icache);
     } else {
         eprintln!(
             "psoxide-pgo: {} has no --icache-stall-line-log, so the wait loops' I-cache \
@@ -1611,6 +1684,7 @@ fn measure_with(options: &Options, logs: &MeasureLogs) -> Result<()> {
             frontend.display()
         );
     }
+    start.configure(&mut command, true, icache_lines);
     let report = replay(command, "measuring replay")?;
     let data = Measurement {
         report,
@@ -1618,9 +1692,9 @@ fn measure_with(options: &Options, logs: &MeasureLogs) -> Result<()> {
         words,
         icache_lines,
     };
-    summarize(options, logs, start, located, &data)?;
+    summarize(options, logs, start, &data)?;
     if let Some(dir) = &options.save_logs {
-        capture::save(dir, logs, &data, image, spec, &options.wait_ranges)?;
+        capture::save(dir, logs, &data, image, spec, options)?;
     }
     Ok(())
 }
@@ -1635,8 +1709,7 @@ struct Measurement {
 fn summarize(
     options: &Options,
     logs: &MeasureLogs,
-    start: usize,
-    located: Tick,
+    start: ProfileStart,
     data: &Measurement,
 ) -> Result<()> {
     let Measurement {
@@ -1646,7 +1719,7 @@ fn summarize(
         icache_lines,
     } = *data;
     let ticks = read_route_log(&logs.route)?;
-    same_at(&ticks, start, located)?;
+    let start = start.resolve(&ticks)?;
     let window: Vec<usize> = (1..ticks.len())
         .filter(|&tick| inside(&ticks, tick, tick, polls))
         .collect();
@@ -2015,7 +2088,7 @@ fn order(guest: &Guest, options: &Options) -> Result<()> {
     if options.runs.is_empty() || options.runs.iter().any(|run| run.polls.is_none()) {
         return Err("order needs --polls FROM..TO for every --tape (or one without a tape)".into());
     }
-    if !lists(frontend, "--pc-log-words")? {
+    if !FrontendFlags::probe(frontend, options.single_pass)?.words {
         return Err(format!("{} has no --pc-log-words", frontend.display()).into());
     }
     let linked = apply(guest, options.profile.as_deref(), None, &compile)?;
@@ -2039,18 +2112,17 @@ fn order(guest: &Guest, options: &Options) -> Result<()> {
             let [locate_log, route, words] = ["locate", "route", "words"]
                 .map(|name| work.join(format!("order-{name}-{index}.csv")));
             scratch.extend([locate_log.clone(), route.clone(), words.clone()]);
-            let (start, located) =
-                locate(frontend, &image, spec, &options.launch_args, &locate_log)?;
+            let start = ProfileStart::prepare(options, frontend, &image, spec, &locate_log)?;
             let mut command = launch(frontend, &image, spec, &options.launch_args);
             command
                 .arg("--pc-log-words")
                 .arg("--route-log")
                 .arg(&route)
                 .arg("--pc-line-log")
-                .arg(&words)
-                .args(["--pc-line-start-route-tick", &start.to_string()]);
+                .arg(&words);
+            start.configure(&mut command, false, false);
             replay(command, "layout replay")?;
-            same_at(&read_route_log(&route)?, start, located)?;
+            start.resolve(&read_route_log(&route)?)?;
             for (pc, count) in read_line_log(&words)? {
                 *counts.entry(pc).or_default() += count;
             }
@@ -2873,6 +2945,41 @@ fn ladder_mode(guest: &Guest, options: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_start_selects_the_first_complete_row_and_requires_frontend_support() {
+        let ticks = [0, 2, 2, 4].map(|polls| Tick {
+            polls,
+            ..Tick::default()
+        });
+        for (poll, start) in [(0, 0), (1, 1), (2, 1), (3, 3), (4, 3)] {
+            assert_eq!(ProfileStart::Poll(poll).resolve(&ticks).unwrap(), start);
+        }
+        assert!(ProfileStart::Poll(5).resolve(&ticks).is_err());
+        assert!(ProfileStart::Located(1, ticks[3]).resolve(&ticks).is_err());
+        assert!(FrontendFlags::parse("--profile-start-poll-extra", true).is_err());
+        assert!(FrontendFlags::parse("--profile-start-poll <POLL>", true).is_ok());
+        assert!(FrontendFlags::parse("", false).is_ok());
+    }
+
+    #[test]
+    fn poll_and_route_start_flags_never_mix() {
+        let mut command = Command::new("frontend");
+        ProfileStart::Poll(42).configure(&mut command, true, true);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["--profile-start-poll", "42"]);
+        for (stalls, icache, logs) in [(false, false, 1), (true, false, 3), (true, true, 4)] {
+            let mut command = Command::new("frontend");
+            ProfileStart::Located(7, Tick::default()).configure(&mut command, stalls, icache);
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args.len(), 2 * logs);
+            assert!(args.chunks_exact(2).all(|pair| pair[0]
+                .to_str()
+                .unwrap()
+                .ends_with("-start-route-tick")
+                && pair[1] == "7"));
+        }
+    }
 
     fn metadata(workspace: &str, packages: &[(&str, bool)]) -> serde_json::Value {
         let packages: Vec<_> = packages

@@ -1,13 +1,14 @@
 //! Optional local snapshots for rescoring a measured run without emulation.
 //! Write the manifest last. A partial copy is never a completed measurement.
 use super::{
-    fnv1a, fs, read_route_log, summarize, MeasureLogs, Measurement, Options, Path, Report, Result,
-    Run, TICK_SAMPLE_INTERVAL,
+    first_poll, fnv1a, fs, read_route_log, summarize, MeasureLogs, Measurement, Options, Path,
+    ProfileStart, Report, Result, Run, TICK_SAMPLE_INTERVAL,
 };
 use serde_json::{json, Value};
 
-fn checksums(logs: &MeasureLogs, icache: bool) -> Result<Vec<u64>> {
+fn checksums(logs: &MeasureLogs, icache: bool, single_pass: bool) -> Result<Vec<u64>> {
     logs.files(icache)
+        .filter(|path| !single_pass || **path != logs.locate)
         .map(|path| Ok(fnv1a(&fs::read(path)?)))
         .collect()
 }
@@ -18,17 +19,17 @@ pub(super) fn save(
     data: &Measurement,
     image: &Path,
     spec: &Run,
-    ranges: &[(u32, u32)],
+    options: &Options,
 ) -> Result<()> {
     let report = &data.report;
     let meta = json!({
-        "version": 1, "interval": TICK_SAMPLE_INTERVAL,
+        "version": if options.single_pass {2} else {1}, "interval": TICK_SAMPLE_INTERVAL,
         "image": image.to_string_lossy(), "tape": spec.tape.as_ref().map(|p|p.to_string_lossy()),
-        "window": data.polls, "original_wait_ranges": ranges,
+        "window": data.polls, "original_wait_ranges": options.wait_ranges,
         "words": data.words, "icache": data.icache_lines,
         "instructions": report.instructions, "cycles": report.cycles,
         "polls": report.polls, "hashes": report.hashes,
-        "checksums": checksums(logs,data.icache_lines)?,
+        "checksums": checksums(logs,data.icache_lines,options.single_pass)?,
     });
     let checksum = fnv1a(&serde_json::to_vec(&meta)?);
     fs::write(
@@ -44,12 +45,13 @@ pub(super) fn read(options: &Options, dir: &Path) -> Result<()> {
     if manifest["checksum"].as_u64() != Some(fnv1a(&serde_json::to_vec(meta)?)) {
         return Err("saved measurement metadata has changed".into());
     }
-    if meta["version"] != 1 || meta["interval"] != TICK_SAMPLE_INTERVAL {
+    let single_pass = meta["version"] == 2;
+    if (!single_pass && meta["version"] != 1) || meta["interval"] != TICK_SAMPLE_INTERVAL {
         return Err("incompatible measurement version or sample interval".into());
     }
     let logs = MeasureLogs::paths(|name| dir.join(name));
     let icache_lines = serde_json::from_value(meta["icache"].clone())?;
-    if json!(checksums(&logs, icache_lines)?) != meta["checksums"] {
+    if json!(checksums(&logs, icache_lines, single_pass)?) != meta["checksums"] {
         return Err("saved measurement logs have changed".into());
     }
     let polls: (u64, u64) = serde_json::from_value(meta["window"].clone())?;
@@ -58,11 +60,14 @@ pub(super) fn read(options: &Options, dir: &Path) -> Result<()> {
             eprintln!("psoxide-pgo: wait ranges differ from capture, recalculating work and wait");
         }
     }
-    let ticks = read_route_log(&logs.locate)?;
-    let start = ticks
-        .iter()
-        .position(|tick| tick.polls >= polls.0)
-        .ok_or("missing start poll")?;
+    let start = if single_pass {
+        eprintln!("psoxide-pgo: single-pass capture, no independent start check");
+        ProfileStart::Poll(polls.0)
+    } else {
+        let ticks = read_route_log(&logs.locate)?;
+        let index = first_poll(&ticks, polls.0)?;
+        ProfileStart::Located(index, ticks[index])
+    };
     let hashes: Vec<(String, String)> = serde_json::from_value(meta["hashes"].clone())?;
     let mut report = Report {
         instructions: meta["instructions"].as_u64(),
@@ -91,7 +96,7 @@ pub(super) fn read(options: &Options, dir: &Path) -> Result<()> {
         polls.0,
         polls.1
     );
-    summarize(options, &logs, start, ticks[start], &data)
+    summarize(options, &logs, start, &data)
 }
 
 #[cfg(test)]
@@ -134,7 +139,7 @@ mod tests {
             &data,
             Path::new("guest.exe"),
             &Run::default(),
-            &[],
+            &Options::default(),
         )
         .unwrap();
         measure(&options).unwrap();
@@ -143,6 +148,25 @@ mod tests {
         options.image = Some("other.exe".into());
         assert!(measure(&options).is_err());
         options.image = None;
+        fs::remove_file(&logs.locate).unwrap();
+        assert!(measure(&options).is_err());
+        let single = Options {
+            single_pass: true,
+            ..Default::default()
+        };
+        save(
+            &dir,
+            &logs,
+            &data,
+            Path::new("guest.exe"),
+            &Run::default(),
+            &single,
+        )
+        .unwrap();
+        measure(&options).unwrap();
+        options.single_pass = true;
+        assert!(measure(&options).is_err());
+        options.single_pass = false;
         fs::write(&logs.ram, vec![1u8; 64]).unwrap();
         assert!(measure(&options)
             .unwrap_err()
