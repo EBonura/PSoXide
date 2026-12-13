@@ -590,3 +590,21 @@ fn a_well_formed_timed_clip_still_interpolates() {
     let (a, _, _) = model.one_shot_clip_phase(0, 100, 100);
     assert_eq!(a, 1);
 }
+
+#[test]
+fn uniform_clips_wrap_only_when_looping_and_ignore_duration_bits() {
+    let mut blob = build_blob();
+    blob[HEADER + 1] |= 0x80;
+    blob[HEADER + 3] = 3;
+    let model = load(blob);
+    assert_eq!(model.clip_hold_ticks(0), 518);
+    assert_eq!(model.clip_len(0), 2);
+    assert_eq!(model.clip_frame(0, 2), 0);
+    assert_eq!(model.looped_clip_phase(0, 4, 3), (1, 0, 8));
+    assert_eq!(model.looped_clip_phase(0, 4, 4), (0, 1, 0));
+    assert_eq!(model.one_shot_clip_phase(0, 4, 3), (0, 1, 12));
+    assert_eq!(model.one_shot_clip_phase(0, 4, 4), (1, 1, 0));
+    assert_eq!(model.clip_end_pose(usize::MAX), (1, 1, 0));
+    assert_eq!(Model::EMPTY.looped_clip_phase(0, 0, 0), (0, 0, 0));
+    assert_eq!(Model::EMPTY.clip_end_pose(0), (0, 0, 0));
+}

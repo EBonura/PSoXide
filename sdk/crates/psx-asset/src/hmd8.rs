@@ -853,7 +853,8 @@ impl Model {
         if let Some(tracks) = self.tracks() {
             return (clip, clip, tracks.model.clip_intervals(clip) * 256);
         }
-        let frame = self.clip_frame(clip, self.clip_len(clip) - 1);
+        let (first, len) = self.clip_range(clip);
+        let frame = (first + (len - 1)).min(self.frame_count().saturating_sub(1));
         (frame, frame, 0)
     }
 
@@ -877,12 +878,21 @@ impl Model {
         Some(unsafe { (rd_u16(self.data, o), rd_u16(self.data, o + 2)) })
     }
 
+    /// Start and nonzero length. A missing table spans the whole model.
+    #[inline]
+    fn clip_range(&self, clip: usize) -> (usize, usize) {
+        match self.clip_rec(clip) {
+            Some((first, count)) => (
+                (first & CLIP_FIRST_FRAME_MASK) as usize,
+                ((count & CLIP_FRAME_COUNT_MASK) as usize).max(1),
+            ),
+            None => (0, self.frame_count().max(1)),
+        }
+    }
+
     #[inline]
     pub fn clip_len(&self, clip: usize) -> usize {
-        let Some((_, count)) = self.clip_rec(clip) else {
-            return self.frame_count().max(1);
-        };
-        ((count & CLIP_FRAME_COUNT_MASK) as usize).max(1)
+        self.clip_range(clip).1
     }
 
     /// GoldSrc source-sequence duration at the 20 Hz game clock. HMD8 cooks
@@ -909,11 +919,7 @@ impl Model {
 
     #[inline]
     pub fn clip_frame(&self, clip: usize, local_frame: usize) -> usize {
-        let Some((first, count)) = self.clip_rec(clip) else {
-            return local_frame % self.frame_count().max(1);
-        };
-        let first = (first & CLIP_FIRST_FRAME_MASK) as usize;
-        let count = ((count & CLIP_FRAME_COUNT_MASK) as usize).max(1);
+        let (first, count) = self.clip_range(clip);
         (first + (local_frame % count)).min(self.frame_count().saturating_sub(1))
     }
 
@@ -943,10 +949,15 @@ impl Model {
             let pos = elapsed.saturating_mul(span) / duration;
             return (clip, clip, pos as u32);
         }
-        let len = self.clip_len(clip);
-        if len <= 1 {
-            let frame = self.clip_frame(clip, 0);
-            return (frame, frame, 0);
+        // Both paths below produce local indices strictly below len. Decode
+        // the record once and clamp to the frame table without dividing by
+        // the clip length again for every palette lookup.
+        let (first, len) = self.clip_range(clip);
+        let last_frame = self.frame_count().saturating_sub(1);
+        let frame = |local: usize| (first + local).min(last_frame);
+        if len == 1 {
+            let only = frame(0);
+            return (only, only, 0);
         }
         if !self.has_frame_times {
             let duration = duration.max(1);
@@ -957,16 +968,14 @@ impl Model {
                 elapsed.min(duration).saturating_mul(span16) / duration
             };
             let local = (phase16 / 16).min(len - 1);
-            let next = if looping {
-                (local + 1) % len
+            let next = if local + 1 < len {
+                local + 1
+            } else if looping {
+                0
             } else {
-                (local + 1).min(len - 1)
+                local
             };
-            return (
-                self.clip_frame(clip, local),
-                self.clip_frame(clip, next),
-                (phase16 & 15) as u32,
-            );
+            return (frame(local), frame(next), (phase16 & 15) as u32);
         }
 
         let duration = duration.max(1);
@@ -975,14 +984,7 @@ impl Model {
         } else {
             (elapsed.min(duration).saturating_mul(255) / duration).min(255)
         };
-        let first = self.clip_frame(clip, 0);
-        // A clip record may claim more frames than the cook emitted (`clip_frame` clamps for
-        // the same reason), so the time lookup clamps to the table: frame `n_frames - 1` is
-        // the last entry, which load placed inside the blob.
-        let last_frame = self.frame_count().saturating_sub(1);
-        let time = |local: usize| {
-            self.data[self.frame_times_off + (first + local).min(last_frame)] as usize
-        };
+        let time = |local: usize| self.data[self.frame_times_off + frame(local)] as usize;
         let mut left = 0usize;
         while left + 1 < len && time(left + 1) <= target {
             left += 1;
@@ -994,21 +996,13 @@ impl Model {
             (right, time(left), time(right), target)
         };
         let denominator = right_time.saturating_sub(left_time);
-        let frac16 = if denominator == 0 {
-            0
-        } else {
-            target_time
-                .saturating_sub(left_time)
-                .saturating_mul(16)
-                .checked_div(denominator)
-                .unwrap_or(0)
-                .min(15) as u32
-        };
-        (
-            self.clip_frame(clip, left),
-            self.clip_frame(clip, right),
-            frac16,
-        )
+        // The time scale caps the numerator at 255 * 16. Equal
+        // timestamps (including a clamped last frame) hold the left pose.
+        let frac16 = (target_time.saturating_sub(left_time) * 16)
+            .checked_div(denominator)
+            .unwrap_or(0)
+            .min(15) as u32;
+        (frame(left), frame(right), frac16)
     }
 
     #[inline]
