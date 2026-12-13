@@ -63,7 +63,9 @@ use psx_hw::cd::{
 pub const COMMAND_SPINS: u32 = 131_072;
 /// Spin budget for a pause to finish (the drive spends up to about a tenth
 /// of a second stopping a read).
-const PAUSE_SPINS: u32 = 2_000_000;
+// The interpreted fake drive never completes a stuck pause. Exercise the
+// same timeout transition without spinning through a physical drive budget.
+const PAUSE_SPINS: u32 = if cfg!(all(test, miri)) { 64 } else { 2_000_000 };
 /// Polls a non-blocking [`Player::stop`] waits for the drive's Pause to complete before the
 /// blocking protocol finishes it: one second at a poll a frame, over six times the slowest
 /// completion measured on the console (3.9 million clocks).
@@ -1021,6 +1023,8 @@ mod tests {
         looks: Vec<PauseLook>,
         /// The drive never answers: once `looks` is spent, a look shows `Waiting`.
         stuck: bool,
+        /// Count repeated waits without allocating one log entry per spin.
+        stuck_looks: u32,
     }
 
     impl Fake {
@@ -1066,13 +1070,13 @@ mod tests {
             0x1f
         }
         fn look_pause(&mut self) -> bool {
+            if self.stuck && self.looks.is_empty() {
+                self.stuck_looks += 1;
+                return false;
+            }
             self.log.push("look".into());
             let look = if self.looks.is_empty() {
-                if self.stuck {
-                    PauseLook::Waiting
-                } else {
-                    PauseLook::Complete
-                }
+                PauseLook::Complete
             } else {
                 self.looks.remove(0)
             };
@@ -1578,8 +1582,10 @@ mod tests {
         drive.log.clear();
         assert_eq!(engine.poll(&mut drive), Event::Idle);
         assert_eq!(engine.stopping, 0);
-        // The last wait, the controller handed back, then the blocking Pause.
-        assert!(drive.log.iter().any(|entry| entry == "pause"));
+        // One look per poll, then exactly the final spin budget before
+        // returning the controller and issuing a blocking Pause.
+        assert_eq!(drive.stuck_looks, u32::from(STOP_POLLS - 1) + PAUSE_SPINS);
+        assert_eq!(drive.log, ["end_stop 0x1f 128 128", "pause"]);
         assert!(!engine.pause_pending);
     }
 

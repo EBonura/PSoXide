@@ -27,6 +27,9 @@ tests use smaller deterministic inputs without changing the guest code.
 - The XA clock compares every sector remainder across two consecutive
   seconds at both speeds. It also checks the disc endpoint, the millisecond
   wrap, the 32-bit edges and 256 pseudo-random sectors per rate.
+- XA stop tests count every wait while the fake drive is stuck. The
+  interpreter keeps all 60 polls and uses 64 spins on the last poll.
+  Native tests and the console keep the full two million spins.
 - The effect generators and FNV prime calculation use 256 steps. The
   signed spread checks and explicit FNV edge cases still run in full.
 - Polygon clipping uses 256 polygons in both traversal directions, with
