@@ -891,6 +891,10 @@ mod tests {
                 v.push(a as i128 * b as i128);
             }
         }
+        // Products repeat in both orders. Keep every distinct operand
+        // once before the pairwise arithmetic and comparison sweeps.
+        v.sort_unstable();
+        v.dedup();
         v
     }
 
@@ -987,7 +991,7 @@ mod tests {
         assert!(valu(WideU::mul(a, b)) > I64_MAX as u128);
         assert!(valu(WideU::mul(a - 1, b - 1)) <= I64_MAX as u128);
         let mut rng = Rng(0x00c0_ffee_1234_5678);
-        for _ in 0..100_000 {
+        for _ in 0..crate::random_cases(100_000) {
             let (a, b) = (
                 rng.next() as u32 | 0x8000_0000,
                 rng.next() as u32 | 0x8000_0000,
@@ -1053,7 +1057,7 @@ mod tests {
     #[test]
     fn dot_products_match_the_oracle() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        for _ in 0..20_000 {
+        for _ in 0..crate::random_cases(20_000) {
             let a = [rng.i32(), rng.i32(), rng.i32()];
             let b = [rng.i32(), rng.i32(), rng.i32()];
             let want: i128 = (0..3).map(|i| a[i] as i128 * b[i] as i128).sum();
@@ -1186,7 +1190,7 @@ mod tests {
     #[test]
     fn random_properties_against_the_oracle() {
         let mut rng = Rng(0x0123_4567_89ab_cdef);
-        for _ in 0..200_000 {
+        for _ in 0..crate::random_cases(200_000) {
             let (a, b) = (rng.i32(), rng.i32());
             let (x, y) = (rng.wide(), rng.wide());
             let (wx, wy) = (wrap(x), wrap(y));
@@ -1263,7 +1267,7 @@ mod tests {
             let single = if count >= 64 { 0 } else { 1u128 << count };
             assert_eq!(v(Mask64::bit(count)), single, "bit({count})");
         }
-        for _ in 0..10_000 {
+        for _ in 0..crate::random_cases(10_000) {
             let (a, b) = (rng.next() as u128, rng.next() as u128);
             assert_eq!(v(m(a).or(m(b))), a | b);
             assert_eq!(v(m(a).and(m(b))), a & b);

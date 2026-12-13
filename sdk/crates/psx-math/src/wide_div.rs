@@ -356,7 +356,7 @@ mod tests {
         Wide::from_parts((x >> 32) as i32, x as u32)
     }
 
-    const CASES: u32 = 1_500_000;
+    const CASES: u32 = crate::random_cases(1_500_000);
 
     /// Edge values of a 64-bit magnitude: around every word boundary.
     fn edges() -> std::vec::Vec<u64> {
@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn settle_loops_stay_short() {
         let mut r = Rng(5150);
-        let calls = 400_000u32;
+        let calls = crate::random_cases(400_000);
         let (mut worst, mut down_total, mut up_total) = (0u32, 0u32, 0u32);
         for _ in 0..calls {
             let d = (r.magnitude() | (1 << 32)).max(1 << 32);

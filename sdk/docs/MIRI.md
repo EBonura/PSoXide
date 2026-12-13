@@ -12,6 +12,13 @@ using isolated peaks to reach the rare shifts. GPU coordinates include both
 endpoints and the sign transition. RAM address tests sample all three segments.
 `make test` retains the full native sweeps, including one million audio blocks.
 
+In `psx-math`, Miri takes the first 256 cases of the large seeded wide
+arithmetic, division and angle sweeps. It keeps the edge tables, all 4096
+octant slopes and adjacent samples across every octant boundary. The
+formatter checks both sides of each digit and minute-width change.
+Native tests retain the full ranges, grids and both replay hashes.
+Miri checks the frozen replay vectors directly.
+
 Two flags apply to both models:
 
 - `-Zmiri-permissive-provenance`: a DMA link is a 24-bit integer on the

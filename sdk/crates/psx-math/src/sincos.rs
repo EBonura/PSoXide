@@ -244,8 +244,9 @@ mod tests {
     #[test]
     fn atan2_is_within_one_unit_of_the_exact_angle() {
         let mut worst = 0.0f64;
-        for y in -400..=400 {
-            for x in -400..=400 {
+        let radius = if cfg!(miri) { 16 } else { 400 };
+        for y in -radius..=radius {
+            for x in -radius..=radius {
                 if x != 0 || y != 0 {
                     worst = worst.max(gap(atan2_q12_fine(y, x), exact(y, x)));
                 }
@@ -253,7 +254,7 @@ mod tests {
         }
         // Magnitudes across the whole i32 range, including both prescale paths.
         let mut s = 12345u32;
-        for _ in 0..1_000_000 {
+        for _ in 0..crate::random_cases(1_000_000) {
             s ^= s << 13;
             s ^= s >> 17;
             s ^= s << 5;
@@ -320,7 +321,18 @@ mod tests {
         // input is coarse, are judged against the exact angle of the integer vector only).
         for r in [1000.0f64, 4096.0, 30000.0, 400_000.0] {
             let mut last: Option<u16> = None;
-            for i in 0..=40960 {
+            // Check adjacent steps on both sides of every octant seam,
+            // without comparing across the unsampled arc.
+            #[cfg(miri)]
+            let steps = (0..=40960)
+                .step_by(5120)
+                .flat_map(|i| (i - 16).max(0)..=(i + 16).min(40960));
+            #[cfg(not(miri))]
+            let steps = 0..=40960;
+            for i in steps {
+                if cfg!(miri) && i % 5120 == 5120 - 16 {
+                    last = None;
+                }
                 let t = f64::from(i) / 40960.0 * core::f64::consts::TAU;
                 let (y, x) = ((r * t.sin()).round() as i32, (r * t.cos()).round() as i32);
                 let a = atan2_q12_fine(y, x);
@@ -343,6 +355,9 @@ mod tests {
             }
         }
         for r in [1i32, 2, 3, 5, 8, 13, 40] {
+            if cfg!(miri) && r > 8 {
+                break;
+            }
             // Small radii: every integer vector on the circle of that size, in order of true angle.
             let mut pts: Vec<(f64, i32, i32)> = Vec::new();
             for y in -r..=r {
@@ -434,6 +449,14 @@ mod tests {
         ] {
             assert_eq!(atan2_q12(y, x), want, "y {y} x {x}");
         }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "full replay digests run natively, Miri checks the frozen vectors"
+    )]
+    fn atan2_coarse_grid_and_random_hashes_are_frozen() {
         let mut h = 0x811c_9dc5u32;
         for y in -400..=400 {
             for x in -400..=400 {
@@ -459,8 +482,9 @@ mod tests {
     #[test]
     fn atan2_coarse_stays_within_its_documented_error() {
         let mut worst = 0.0f64;
-        for y in -400..=400 {
-            for x in -400..=400 {
+        let radius = if cfg!(miri) { 16 } else { 400 };
+        for y in -radius..=radius {
+            for x in -radius..=radius {
                 if x != 0 || y != 0 {
                     worst = worst.max(gap(atan2_q12(y, x), exact(y, x)));
                 }
@@ -502,13 +526,14 @@ mod tests {
         assert_eq!(ATAN_X16[1], 163);
         assert_eq!(ATAN_X16[32], 4836);
         assert_eq!(ATAN_X16[64], 8192);
-        for y in -1200..=1200 {
-            for x in -1200..=1200 {
+        let radius = if cfg!(miri) { 16 } else { 1200 };
+        for y in -radius..=radius {
+            for x in -radius..=radius {
                 assert_eq!(atan2_q12_fine(y, x), nitro_reference(y, x), "y {y} x {x}");
             }
         }
         let mut s = 987_654_321u32;
-        for _ in 0..2_000_000 {
+        for _ in 0..crate::random_cases(2_000_000) {
             s ^= s << 13;
             s ^= s >> 17;
             s ^= s << 5;

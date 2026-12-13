@@ -102,3 +102,14 @@ pub mod wide_div;
 pub use sincos::{atan2_q12, atan2_q12_fine, cos_q12, sin_q12, SIN_TABLE};
 pub use wide::{Mask64, Wide, WideU};
 pub use wide_div::Rounding;
+
+// Interpret a reproducible prefix of each seeded arithmetic sweep. Keep
+// boundary tables intact and run every random case in native tests.
+#[cfg(test)]
+const fn random_cases(native: u32) -> u32 {
+    if cfg!(miri) && native > 256 {
+        256
+    } else {
+        native
+    }
+}

@@ -792,7 +792,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for _ in 0..20_000 {
+        for _ in 0..crate::random_cases(20_000) {
             let divisor = ((next() as u32) | 1).max(2);
             let hi = (next() as u32) % divisor;
             let lo = next() as u32;

@@ -460,13 +460,30 @@ mod tests {
         (out, n + 3)
     }
 
+    #[cfg(not(miri))]
+    fn decimal_inputs(max: u32) -> impl Iterator<Item = u32> {
+        0..=max
+    }
+
+    // Retain each decimal width change, clock rollover at a new minute
+    // width, and the top of the input domain under the interpreter.
+    #[cfg(miri)]
+    fn decimal_inputs(max: u32) -> impl Iterator<Item = u32> {
+        [
+            0, 10, 60, 100, 600, 1_000, 6_000, 10_000, 60_000, 100_000, max,
+        ]
+        .into_iter()
+        .flat_map(|v| v.saturating_sub(1)..=v.saturating_add(1))
+        .filter(move |&v| v <= max)
+    }
+
     #[test]
     fn padded_equals_voxide_decimal3_over_its_range() {
         let mut b = [0u8; U32_DEC_MAX];
-        for v in 0..=u16::MAX {
+        for v in decimal_inputs(u32::from(u16::MAX)) {
             assert_eq!(
-                u32_dec_padded(&mut b, u32::from(v.min(999)), 3).as_bytes(),
-                voxide_decimal3(v)
+                u32_dec_padded(&mut b, v.min(999), 3).as_bytes(),
+                voxide_decimal3(v as u16)
             );
         }
     }
@@ -484,10 +501,10 @@ mod tests {
     #[test]
     fn tenths_equals_voxide_tenths_over_its_range() {
         let mut b = [0u8; TENTHS_DEC_MAX];
-        for v in 0..=65_535 * 10 + 9 {
+        for v in decimal_inputs(65_535 * 10 + 9) {
             let mut old = [0u8; 8];
-            let len = voxide_tenths(v, &mut old);
-            assert_eq!(tenths_dec(&mut b, v as u32).as_bytes(), &old[..len], "{v}");
+            let len = voxide_tenths(v as i32, &mut old);
+            assert_eq!(tenths_dec(&mut b, v).as_bytes(), &old[..len], "{v}");
         }
         assert_eq!(tenths_dec(&mut b, u32::MAX), "429496729.5");
     }
@@ -496,11 +513,11 @@ mod tests {
     fn a_longer_buffer_changes_where_the_text_sits_not_what_it_says() {
         let mut exact = [0u8; CLOCK_DEC_MAX];
         let mut long = [b'x'; 40];
-        for secs in (0..5_000).chain([u32::MAX]) {
+        for secs in decimal_inputs(4_999).chain([u32::MAX]) {
             assert_eq!(clock_dec(&mut long, secs), clock_dec(&mut exact, secs));
         }
         let mut exact = [0u8; TENTHS_DEC_MAX];
-        for v in (0..5_000).chain([u32::MAX]) {
+        for v in decimal_inputs(4_999).chain([u32::MAX]) {
             assert_eq!(tenths_dec(&mut long, v), tenths_dec(&mut exact, v));
         }
         let mut exact = [0u8; I32_DEC_MAX];
@@ -520,7 +537,7 @@ mod tests {
         for secs in 0..=599 {
             assert_eq!(clock_dec(&mut b, secs).as_bytes(), nitro_clock(secs));
         }
-        for secs in (0..200_000).chain([u32::MAX - 1, u32::MAX]) {
+        for secs in decimal_inputs(199_999).chain([u32::MAX - 1, u32::MAX]) {
             let (old, len) = nitro_victory_clock(secs);
             assert_eq!(clock_dec(&mut b, secs).as_bytes(), &old[..len], "{secs}");
         }
