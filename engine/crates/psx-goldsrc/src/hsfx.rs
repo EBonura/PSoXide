@@ -502,6 +502,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     }
 
     /// The voice the last dialogue line started on.
+    #[must_use]
     pub fn speech_voice(&self) -> u8 {
         self.speech_last
     }
