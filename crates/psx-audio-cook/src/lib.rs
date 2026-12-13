@@ -13,6 +13,7 @@
 //! * [`metrics`], [`spu_play`]: SNR, log-spectral distance, and a model of
 //!   the voice's Gaussian interpolation so measurements reflect playback.
 //! * [`legacy`]: the previous pipelines, bit-exact, for A/B only.
+//! * [`loudness`], [`limiter`]: mono loudness matching and peak limiting before XA encoding.
 //! * [`cli`]: the command line, callable from any workspace.
 //!
 //! [`cook`] runs the whole chain for one sound and [`psau`] wraps the result
@@ -23,6 +24,8 @@
 pub mod adpcm;
 pub mod cli;
 pub mod legacy;
+pub mod limiter;
+pub mod loudness;
 pub mod metrics;
 pub mod rate;
 pub mod resample;
