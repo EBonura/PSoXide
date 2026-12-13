@@ -346,3 +346,18 @@ work alone does not establish a frame rate improvement.
 Run a fresh `psoxide-test bless` when adding, changing or removing declarations.
 Window identity includes the declarations. Replay receipts also include the
 resolved addresses. Windows without annotations keep their existing keys.
+
+## Compare pauses without replaying the journey
+
+Use two existing gate `--tick-log` CSVs from the same journey, model and pad settings.
+From the SDK root, run
+
+```sh
+cargo run --release -p psoxide-perf --bin tick-gaps -- before.csv after.csv --min-ticks 40
+```
+
+Add `--scene S` if both logs include a watched scene column named `S`. The tool
+compares runs of ticks without a display flip and reports each change, including
+longer pauses hidden by a faster total. Exit code 1 means at least one pause
+grew. Exit code 2 means invalid or incomparable inputs. A pause can be an
+intentional hold. Verify suspected load regressions with the game's load rows.
