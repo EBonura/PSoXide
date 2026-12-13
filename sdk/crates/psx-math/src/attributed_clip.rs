@@ -844,7 +844,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for _ in 0..20_000 {
+        for _ in 0..crate::random_cases(20_000) {
             let len = 1 + (next() % 8) as usize;
             let mut source = [Vertex::default(); 8];
             for v in &mut source[..len] {

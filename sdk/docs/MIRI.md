@@ -4,9 +4,8 @@
 Stacked Borrows and again with Tree Borrows, on the nightly pinned in
 `rust-toolchain.toml`. It needs `rustup component add miri`. CI runs
 `make miri-stacked` and `make miri-tree` in parallel. A newer push to the
-same branch or update to the same pull request supersedes its previous
-Miri jobs, separately for each borrow model. Native checks and tagged
-releases still run on every revision. A Miri report is a bug.
+same branch or update to the same pull request supersedes that revision’s
+native and Miri jobs together. Tagged releases run independently. A Miri report is a bug.
 
 The `psx-hw` arithmetic tests use smaller deterministic inputs under Miri.
 Both encoder comparisons still check every output byte and the predictor
@@ -21,6 +20,20 @@ octant slopes and adjacent samples across every octant boundary. The
 formatter checks both sides of each digit and minute-width change.
 Native tests retain the full ranges, grids and both replay hashes.
 Miri checks the frozen replay vectors directly.
+
+The host tests keep the full arithmetic sweeps. In the interpreter these
+tests use smaller deterministic inputs without changing the guest code.
+
+- The XA clock compares every sector remainder across two consecutive
+  seconds at both speeds. It also checks the disc endpoint, the millisecond
+  wrap, the 32-bit edges and 256 pseudo-random sectors per rate.
+- The effect generators and FNV prime calculation use 256 steps. The
+  signed spread checks and explicit FNV edge cases still run in full.
+- Polygon clipping uses 256 polygons in both traversal directions, with
+  both checked and unchecked writes compared against the copying version.
+- Panning keeps every sampled level at 17 bearings including both endpoints
+  and centre. Distance attenuation keeps both input distributions for each
+  mode and checks the five distances around each cutoff in five directions.
 
 Two flags apply to both models:
 

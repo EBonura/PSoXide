@@ -941,7 +941,7 @@ mod tests {
     use std::{format, vec};
 
     #[test]
-    fn head_sample_milliseconds_match_the_wide_form_for_every_sector() {
+    fn head_sample_milliseconds_match_the_wide_form() {
         let wide_start =
             |sector: u32, rate: u32| (u64::from(sector) * 1000 / u64::from(rate)) as u32;
         let wide_centre =
@@ -965,15 +965,23 @@ mod tests {
             );
         };
         for rate in [75, 150] {
-            // Every sector of an 80-minute disc, then the u32 edges.
-            for sector in 0..400_000 {
+            // Miri covers every remainder on both sides of the one-second
+            // boundary. Native tests sweep the full disc at both rates.
+            let sectors = if cfg!(miri) { 2 * rate } else { 400_000 };
+            for sector in 0..sectors {
                 check(sector, rate);
             }
             for sector in [u32::MAX, u32::MAX - 1, u32::MAX / 2, 1 << 31, (1 << 31) - 1] {
                 check(sector, rate);
             }
             let mut state = 0x9e37_79b9u32;
-            for _ in 0..200_000 {
+            // Keep both sides of the point where the millisecond count wraps.
+            let wrap = ((1u64 << 32) * u64::from(rate) / 1000) as u32;
+            for sector in [wrap - 1, wrap, wrap + 1, 399_999] {
+                check(sector, rate);
+            }
+            let cases = if cfg!(miri) { 256 } else { 200_000 };
+            for _ in 0..cases {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;

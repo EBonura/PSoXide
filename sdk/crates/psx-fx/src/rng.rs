@@ -153,12 +153,16 @@ const fn spread(raw: u8, range: i16) -> i16 {
 mod tests {
     use super::*;
 
+    // Keep the same deterministic prefix for the stateful and stateless
+    // implementations. The exhaustive spread and overflow tests run separately.
+    const STEPS: u32 = if cfg!(miri) { 256 } else { 100_000 };
+
     #[test]
     fn the_two_generators_equal_the_formulas_the_games_wrote() {
-        // Quake's AmbientRandom (Numerical Recipes) and the glibc form, over 100,000 steps.
+        // Quake's AmbientRandom (Numerical Recipes) and the glibc form, over the same seed.
         let (mut nr, mut glibc) = (NrLcg::new(0x1357_9bdf), LcgRng::new(0x1357_9bdf));
         let (mut a, mut b) = (0x1357_9bdfu32, 0x1357_9bdfu32);
-        for _ in 0..100_000 {
+        for _ in 0..STEPS {
             a = a.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             b = b.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             assert_eq!(nr.next(), a);
@@ -166,7 +170,7 @@ mod tests {
         }
         assert_eq!((nr.state(), glibc.state()), (a, b));
         let (mut x, mut y) = (0x1357_9bdfu32, 0x1357_9bdfu32);
-        for _ in 0..100_000 {
+        for _ in 0..STEPS {
             x = NrLcg::step(x);
             y = LcgRng::step(y);
         }
@@ -178,7 +182,7 @@ mod tests {
         let mut g = Xorshift32::new(0x2545_f491);
         let mut x = 0x2545_f491u32;
         let mut y = x;
-        for _ in 0..100_000 {
+        for _ in 0..STEPS {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;

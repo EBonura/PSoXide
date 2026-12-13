@@ -1063,7 +1063,9 @@ mod tests {
                 .wrapping_add(x.wrapping_shl(24))
         };
         let mut x = 1u32;
-        for _ in 0..2_000_000 {
+        // Miri samples the same stream and always checks the explicit edge cases below.
+        let cases = if cfg!(miri) { 256 } else { 2_000_000 };
+        for _ in 0..cases {
             x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             assert_eq!(shifts(x), x.wrapping_mul(0x0100_0193));
         }

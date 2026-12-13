@@ -1072,8 +1072,11 @@ mod tests {
     fn the_sum_law_is_wipeouts_retail_split_for_every_level_and_bearing() {
         // WipEout `panned`: delta = v * a >> 11, left v + delta, right v - delta,
         // with a the bearing (positive to the left). Here pan = -4a.
+        // Under Miri retain the full pan range at regular intervals and
+        // cover the centre and both endpoints at every sampled level.
+        let stride = if cfg!(miri) { 128 } else { 1 };
         for v in (0..=0x2fffi32).step_by(37) {
-            for a in -1024..=1024i32 {
+            for a in (-1024..=1024i32).step_by(stride) {
                 let delta = v.wrapping_mul(a) >> 11;
                 let want = (v + delta, v - delta);
                 assert_eq!(PanLaw::Sum.apply(v, -4 * a), want, "v {v} a {a}");
@@ -1312,7 +1315,9 @@ mod tests {
         };
         let (mut checked, mut audible) = (0u64, 0u64);
         for (attn, q20) in [(Attn::Norm, 1048), (Attn::Idle, 2097), (Attn::Static, 3145)] {
-            for _ in 0..400_000 {
+            // Keep both distributions and all three attenuation modes in Miri.
+            let nearby = if cfg!(miri) { 256 } else { 400_000 };
+            for _ in 0..nearby {
                 let r = [next(), next(), next(), next()];
                 let rr = |w: u32, m: i32| (w % (2 * m as u32 + 1)) as i32 - m;
                 // Listener anywhere in a +-3000 unit box, fractions included; the
@@ -1338,7 +1343,8 @@ mod tests {
                 audible += u64::from(old.is_some());
             }
             // Anywhere in the whole i32 range, so far sources take the early reject.
-            for _ in 0..100_000 {
+            let wide = if cfg!(miri) { 256 } else { 100_000 };
+            for _ in 0..wide {
                 let r = [next(), next(), next(), next(), next(), next()];
                 let l = [r[0] as i32, r[1] as i32, r[2] as i32];
                 let o = [r[3] as i32, r[4] as i32, r[5] as i32];
@@ -1350,7 +1356,11 @@ mod tests {
                 );
             }
             // Every distance across the clip edge, all four quadrants of heading.
-            for d in 0..1100 {
+            let edge = (4096 << 8) / q20;
+            for d in 0..1100i32 {
+                if cfg!(miri) && d % 64 != 0 && (d - edge).abs() > 2 {
+                    continue;
+                }
                 for yaw in [0u16, 1024, 2048, 3072, 77] {
                     let o = [d << 12, 0, 0];
                     assert_eq!(
