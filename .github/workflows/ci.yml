@@ -4,6 +4,11 @@ on:
     paths-ignore: ['website/**', '.github/workflows/website.yml']
   pull_request:
     paths-ignore: ['website/**', '.github/workflows/website.yml']
+# Supersede all checks for a stale branch or PR revision together. Keep
+# separate groups for pushes, pull requests and every tagged release run.
+concurrency:
+  group: sdk-ci-${{ github.event_name }}-${{ github.ref }}-${{ github.ref_type == 'tag' && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 jobs:
   sdk:
     runs-on: ubuntu-latest
@@ -21,12 +26,6 @@ jobs:
       fail-fast: false
       matrix:
         model: [stacked, tree]
-    # Keep both borrow models on the latest branch or PR revision. Full
-    # refs distinguish branches and PRs. Tags get a separate group per run
-    # so even pending release checks survive a later push.
-    concurrency:
-      group: sdk-ci-miri-${{ github.event_name }}-${{ matrix.model }}-${{ github.ref }}-${{ github.ref_type == 'tag' && github.run_id || 'latest' }}
-      cancel-in-progress: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
