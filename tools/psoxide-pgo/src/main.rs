@@ -1383,7 +1383,7 @@ fn place_order(
     out: &Path,
 ) -> Result<()> {
     let profile = layout::Layout::parse(&fs::read_to_string(layout_path)?)?;
-    let sections = layout::read_map(&fs::read_to_string(map)?);
+    let sections = layout::placement_sections(&fs::read_to_string(map)?);
     let image = layout::Image::parse(&fs::read(exe)?)?;
     let bound = layout::bind(&profile, &sections, &image);
     println!("{}", bound.coverage);

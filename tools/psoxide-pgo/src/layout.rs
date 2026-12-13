@@ -279,6 +279,17 @@ fn ordering_symbol(section: &str, symbols: &[String]) -> Option<String> {
 /// ELF32 map columns: VMA, LMA, size, alignment, then the output section at
 /// column 33, an input section eight columns in and its symbols sixteen in.
 pub fn read_map(text: &str) -> Vec<Section> {
+    map_sections(text, false)
+}
+
+/// The linker cannot move .overlay.* inputs into resident text, even as cold
+/// gap fillers. Filter before resolving ranges shared by multiple tenants.
+pub fn placement_sections(text: &str) -> Vec<Section> {
+    map_sections(text, true)
+}
+
+fn map_sections(text: &str, resident_only: bool) -> Vec<Section> {
+    let mut overlay = false;
     let mut found: Vec<(Section, Vec<String>)> = Vec::new();
     let mut current = false;
     for line in text.lines() {
@@ -294,8 +305,9 @@ pub fn read_map(text: &str) -> Vec<Section> {
         let depth = rest.len() - body.len();
         let body = body.trim_end();
         if depth == 0 {
+            overlay = resident_only && body.starts_with(".overlay.");
             current = false;
-        } else if depth == 8 {
+        } else if depth == 8 && !overlay {
             current = false;
             if let Some(name) = input_section(body).filter(|_| size > 0) {
                 let section = Section {
@@ -1818,6 +1830,23 @@ mod tests {
     // One function in two checkouts: only the crate disambiguator differs.
     const TICK_A: &str = "_RNvCs17CBFHtzUmz_4game4tick";
     const TICK_B: &str = "_RNvCskfeMIapBdWl_4game4tick";
+
+    #[test]
+    fn placement_excludes_overlay_fillers_but_keeps_resident_regions() {
+        let mut text = map_line(0x801b_0000, 0x30, 0, ".overlay.load");
+        text += &map_line(
+            0x801b_0000,
+            0x30,
+            8,
+            &format!("{OBJ}:(.text.unlikely.validate)"),
+        );
+        text += &map_line(0x8001_0000, 0x10, 0, ".race_split");
+        text += &map_line(0x8001_0000, 0x10, 8, &format!("{OBJ}:(.text.tick)"));
+        assert_eq!(read_map(&text).len(), 2);
+        let sections = placement_sections(&text);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].name, ".text.tick");
+    }
 
     #[test]
     fn maps_name_sections_by_their_mangled_symbol() {
