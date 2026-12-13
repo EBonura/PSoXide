@@ -247,7 +247,7 @@ fn prepare(ctx: &Ctx<'_>, spec: &Journeys, bless: bool, reach: Reach) -> Result<
                 }
             }
         }
-        let info = match journey::inspect(path, &spec.clocks) {
+        let info = match journey::inspect_cached(path, &spec.clocks, &ctx.work) {
             Ok(i) => i,
             Err(e) => {
                 checks.push(Check::fail(path.display().to_string(), e));

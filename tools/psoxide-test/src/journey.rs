@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use toml::Value;
 
 /// What the harness needs to know about one journey file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Info {
     /// File stem: the name the game file and the baseline use.
     pub id: String,
@@ -52,7 +52,53 @@ pub fn root(journey: &Path) -> PathBuf {
 pub fn inspect(path: &Path, clocks: &[String]) -> Result<Info, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let value: Value = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    inspect_text(path, clocks, &text)
+}
+
+/// Keep one summary per large file. Only parsing is memoized: the caller
+/// rechecks the pad, disc, baseline, tapes, goldens and fixtures on every run.
+pub fn inspect_cached(path: &Path, clocks: &[String], work: &Path) -> Result<Info, String> {
+    use crate::util::{sha256_bytes, Key};
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.len() < 64 * 1024 || path.to_str().is_none() {
+        return inspect_text(path, clocks, &text);
+    }
+    let dir = work.join("journey-inspections");
+    let at = dir.join(sha256_bytes(path.as_os_str().as_encoded_bytes()));
+    let mut key = Key::new("inspect");
+    key.part("parser", include_str!("journey.rs"));
+    key.part("dependencies", include_str!("../../../Cargo.lock"));
+    for clock in clocks {
+        key.part("clock", clock);
+    }
+    key.part("toml", &text);
+    let digest = |payload: &str, mut key: Key| {
+        key.part("summary", payload);
+        key.finish()
+    };
+    if let Ok(entry) = std::fs::read_to_string(&at) {
+        if let Some((checksum, payload)) = entry.split_once('\n') {
+            if checksum == digest(payload, key.clone()) {
+                if let Ok(info) = serde_json::from_str::<Info>(payload) {
+                    if info.path == path {
+                        return Ok(info);
+                    }
+                }
+            }
+        }
+    }
+    let info = inspect_text(path, clocks, &text)?;
+    if let Ok(payload) = serde_json::to_string(&info) {
+        // A torn or concurrent write fails the checksum and costs a fresh parse.
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(at, format!("{}\n{payload}", digest(&payload, key)));
+    }
+    Ok(info)
+}
+
+fn inspect_text(path: &Path, clocks: &[String], text: &str) -> Result<Info, String> {
+    let value: Value = toml::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
     let id = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -790,6 +836,32 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, text).unwrap();
         p
+    }
+
+    #[test]
+    fn inspection_cache_checks_content_clocks_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("#{}\npad='dualshock'\n[[step]]\nwait_until={{kind='ram',sym='FRAMES',op='ge',value=1}}", "x".repeat(65536));
+        let p = write(dir.path(), "walk.toml", &text);
+        let read = |clocks: &[String]| inspect_cached(&p, clocks, dir.path()).unwrap();
+        assert_eq!(read(&[]), inspect(&p, &[]).unwrap());
+        assert_eq!(read(&[]).clock_waits, 0);
+        let clocks = ["FRAMES".to_string()];
+        assert_eq!(read(&clocks).clock_waits, 1);
+        let summary = std::fs::read_dir(dir.path().join("journey-inspections"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let entry = std::fs::read_to_string(&summary).unwrap();
+        std::fs::write(&summary, entry.replace("dualshock", "analog")).unwrap();
+        assert_eq!(read(&clocks).pad.as_deref(), Some("dualshock"));
+        assert_eq!(std::fs::read_to_string(summary).unwrap(), entry);
+        std::fs::write(&p, text.replace("FRAMES", "HEALTH")).unwrap();
+        assert_eq!(read(&clocks).clock_waits, 0);
+        std::fs::write(&p, format!("{text}\n[")).unwrap();
+        assert!(inspect_cached(&p, &clocks, dir.path()).is_err());
     }
 
     #[test]

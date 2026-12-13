@@ -18,7 +18,7 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 /// A receipt key: SHA-256 over labelled parts in the order given.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Key {
     hasher: Sha256,
 }
