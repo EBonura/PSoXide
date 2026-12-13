@@ -8,15 +8,24 @@ use crate::map::{Image, Section};
 use rustc_demangle::demangle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Storage class of a placed section.
+#[non_exhaustive]
 pub enum Kind {
+    /// Executable instructions.
     Text,
+    /// Read-only data.
     Rodata,
+    /// Initialized writable data.
     Data,
+    /// Zero-initialized storage.
     Bss,
+    /// Sections outside the four resident classes.
     Other,
 }
 
 impl Kind {
+    /// Stable label for reports.
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Kind::Text => "text",
@@ -29,6 +38,8 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Purpose attributed to the bytes of an input section.
+#[non_exhaustive]
 pub enum Class {
     /// `core::fmt` and `alloc::fmt` (Display, Debug, `pad_integral`, `Arguments`).
     Fmt,
@@ -57,6 +68,8 @@ pub enum Class {
 }
 
 impl Class {
+    /// Stable label for reports.
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Class::Fmt => "fmt",
@@ -76,6 +89,7 @@ impl Class {
 
     /// Classes that `-Cpanic=immediate-abort` removes (or most of): the
     /// formatting and panic machinery and its locations and file names.
+    #[must_use]
     pub fn is_panic_machinery(self) -> bool {
         matches!(
             self,
@@ -84,9 +98,14 @@ impl Class {
     }
 }
 
+/// An input section and its classification.
+#[non_exhaustive]
 pub struct Item<'a> {
+    /// Original placement in the link map.
     pub sec: &'a Section,
+    /// Storage occupied by this section.
     pub kind: Kind,
+    /// Attributed purpose of its contents.
     pub class: Class,
     /// The crate the item belongs to (first path segment), `?` when anonymous.
     pub krate: String,
@@ -96,6 +115,8 @@ pub struct Item<'a> {
     pub text: Option<String>,
 }
 
+/// Determine storage from the input section name, falling back to the output section.
+#[must_use]
 pub fn kind_of(sec: &Section) -> Kind {
     let n = sec.name.as_str();
     let by_name = |p: &str| n.contains(p);
@@ -118,6 +139,7 @@ pub fn kind_of(sec: &Section) -> Kind {
 }
 
 /// Identifier segments of a (possibly mangled) Rust name, in order.
+#[must_use]
 pub fn tokens(name: &str) -> Vec<String> {
     let shown = format!("{:#}", demangle(name));
     let mut out = Vec::new();
@@ -254,6 +276,8 @@ fn crate_of(tokens: &[String]) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+/// Classify a section, consulting executable bytes when available.
+#[must_use]
 pub fn classify<'a>(sec: &'a Section, image: Option<&Image>) -> Item<'a> {
     let kind = kind_of(sec);
     let is_code = kind == Kind::Text;
@@ -320,7 +344,8 @@ fn classify_anon(sec: &Section, image: Option<&Image>, text: &mut Option<String>
     };
     // `core::panic::Location`: { file ptr, file len, line, col }.
     if sec.size == 16 {
-        let w = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        let (words, _) = bytes.as_chunks::<4>();
+        let w = |i: usize| u32::from_le_bytes(words[i]);
         let (ptr, len) = (w(0), w(1));
         if (0x8001_0000..0x8020_0000).contains(&ptr)
             && len > 3
@@ -357,6 +382,7 @@ fn classify_anon(sec: &Section, image: Option<&Image>, text: &mut Option<String>
 /// turbofish and type-argument list removed. A leading `<Type as Trait>`
 /// qualifier keeps its first level (so impls of different types stay apart)
 /// but loses nested arguments.
+#[must_use]
 pub fn generic_base(name: &str) -> String {
     let qualified = name.starts_with('<');
     let mut depth = 0u32;

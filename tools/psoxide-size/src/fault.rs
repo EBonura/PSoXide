@@ -10,21 +10,28 @@ use crate::map::{LinkMap, Section};
 
 /// What `psx-rt` recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Fault {
+    /// Number of exceptions recorded by the runtime.
     pub count: u32,
+    /// Raw COP0 Cause register.
     pub cause: u32,
+    /// Exception program counter.
     pub epc: u32,
+    /// Address recorded in COP0 BadVAddr.
     pub badvaddr: u32,
 }
 
 impl Fault {
     /// Cause.ExcCode (bits 2..6): 9 is `break`, 4/5 address errors, 6/7 bus errors.
+    #[must_use]
     pub fn exc_code(&self) -> u32 {
         (self.cause >> 2) & 0x1f
     }
 }
 
 /// Address of a symbol by exact name, from any input-section symbol line.
+#[must_use]
 pub fn symbol_address(map: &LinkMap, name: &str) -> Option<u32> {
     map.sections
         .iter()
@@ -34,6 +41,7 @@ pub fn symbol_address(map: &LinkMap, name: &str) -> Option<u32> {
 }
 
 /// Name of the function that contains `address`.
+#[must_use]
 pub fn symbolize(map: &LinkMap, address: u32) -> Option<&str> {
     map.sections
         .iter()
@@ -47,12 +55,16 @@ fn ram_word(ram: &[u8], address: u32) -> Result<u32, String> {
     // KUSEG, KSEG0 and KSEG1 alias the same 2 MiB.
     let offset = (address & 0x001f_ffff) as usize;
     let word = ram
-        .get(offset..offset + 4)
+        .get(offset..)
+        .and_then(|bytes| bytes.first_chunk::<4>())
         .ok_or_else(|| format!("RAM dump is too short to hold 0x{address:08x}"))?;
-    Ok(u32::from_le_bytes(word.try_into().unwrap()))
+    Ok(u32::from_le_bytes(*word))
 }
 
 /// Read the fault record out of a `--dump-ram` image.
+///
+/// # Errors
+/// Returns an error if a fault symbol is absent or its word falls outside the dump.
 pub fn read(map: &LinkMap, ram: &[u8]) -> Result<Fault, String> {
     let word = |name: &str| -> Result<u32, String> {
         let at =
@@ -68,6 +80,7 @@ pub fn read(map: &LinkMap, ram: &[u8]) -> Result<Fault, String> {
 }
 
 /// One line for a gate log: empty when the guest took no exception.
+#[must_use]
 pub fn describe(map: &LinkMap, fault: &Fault) -> Option<String> {
     if fault.count == 0 {
         return None;

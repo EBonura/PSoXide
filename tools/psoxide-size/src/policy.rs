@@ -13,11 +13,13 @@
 pub const MESSAGES_ENV: &str = "PSOXIDE_PANIC_MESSAGES";
 
 /// True when the value asks for messages: set, not empty, not `0`.
+#[must_use]
 pub fn wants_messages(value: Option<&str>) -> bool {
     matches!(value, Some(v) if !v.is_empty() && v != "0")
 }
 
 /// The rustflags for the chosen policy. Empty when messages are wanted.
+#[must_use]
 pub fn rustflags(messages: bool) -> &'static [&'static str] {
     if messages {
         &[]
@@ -27,6 +29,7 @@ pub fn rustflags(messages: bool) -> &'static [&'static str] {
 }
 
 /// The policy from this process's environment.
+#[must_use]
 pub fn rustflags_from_env() -> &'static [&'static str] {
     rustflags(wants_messages(std::env::var(MESSAGES_ENV).ok().as_deref()))
 }

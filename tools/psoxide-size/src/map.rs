@@ -7,38 +7,55 @@
 
 /// One symbol line under an input section.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Sym {
+    /// Symbol spelling in the link map.
     pub name: String,
+    /// Virtual address of the symbol.
     pub vma: u32,
+    /// Symbol size in bytes.
     pub size: u32,
 }
 
 /// One input section as the linker placed it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Section {
     /// Output section it was placed in (`.text`, `.data`, `.bss`, ...).
     pub out: String,
+    /// Object file or archive member supplying the section.
     pub object: String,
     /// Raw (mangled) input section name, without the `object:(` wrapper.
     pub name: String,
+    /// Linked virtual address.
     pub vma: u32,
+    /// Section size in bytes.
     pub size: u32,
+    /// Required alignment in bytes.
     pub align: u32,
+    /// Symbols placed in the section, in map order.
     pub syms: Vec<Sym>,
 }
 
 /// An output section header.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Output {
+    /// Output section name.
     pub name: String,
+    /// Linked virtual address.
     pub vma: u32,
+    /// Size in bytes, including internal alignment padding.
     pub size: u32,
 }
 
 /// Everything the audit reads from a map.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct LinkMap {
+    /// Output sections in map order.
     pub outputs: Vec<Output>,
+    /// Placed input sections in map order.
     pub sections: Vec<Section>,
     /// Linker-script symbols (`__heap_start`, `__image_end`, ...), by name.
     pub script: Vec<(String, u32)>,
@@ -47,6 +64,8 @@ pub struct LinkMap {
 }
 
 impl LinkMap {
+    /// Last recorded address for a linker-script symbol.
+    #[must_use]
     pub fn script_value(&self, name: &str) -> Option<u32> {
         self.script
             .iter()
@@ -56,6 +75,7 @@ impl LinkMap {
     }
 
     /// Evaluate a linker-script expression made of numbers, symbols, `+` and `-`.
+    #[must_use]
     pub fn eval(&self, expr: &str, depth: u32) -> Option<u32> {
         if depth > 8 {
             return None;
@@ -170,6 +190,7 @@ impl LinkMap {
     }
 
     /// Bytes in `__heap_start..__heap_end`, excluding reserved pools.
+    #[must_use]
     pub fn heap_free(&self) -> Option<u32> {
         let start = self.script_value("__heap_start")?;
         match self.heap_end() {
@@ -195,6 +216,7 @@ pub const STACK_INIT_GAP: u32 = 0x100;
 
 /// Parse a map. Lines that are not part of the image (debug sections, the
 /// header row, script assignments with no address) are skipped.
+#[must_use]
 pub fn parse(text: &str) -> LinkMap {
     let mut map = LinkMap::default();
     let mut current_out: Option<usize> = None;
@@ -311,15 +333,20 @@ impl Image {
         })
     }
 
+    /// Number of payload bytes available after the executable header.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
 
+    /// Whether the executable has no payload bytes.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
     /// The bytes at `[vma, vma+size)` when they are inside the file image.
+    #[must_use]
     pub fn at(&self, vma: u32, size: u32) -> Option<&[u8]> {
         let start = vma.checked_sub(self.load)? as usize;
         self.bytes.get(start..start + size as usize)
@@ -330,6 +357,7 @@ impl Image {
     /// # Panics
     ///
     /// Never: the word is read from a 4-byte slice `at` returned.
+    #[must_use]
     pub fn word(&self, vma: u32) -> Option<u32> {
         let b = self.at(vma, 4)?;
         Some(u32::from_le_bytes(b.try_into().expect("a 4-byte slice")))

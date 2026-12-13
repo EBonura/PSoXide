@@ -56,6 +56,7 @@ fn high_pass(fs: f64) -> Biquad {
 
 /// Integrated loudness in LUFS of mono `samples` (full scale is +-1.0) at
 /// `fs` Hz, or `None` when the signal is too short or too quiet to gate.
+#[must_use]
 pub fn integrated(samples: &[f64], fs: f64) -> Option<f64> {
     let block = (0.4 * fs).round() as usize;
     let step = (0.1 * fs).round() as usize;

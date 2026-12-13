@@ -16,6 +16,7 @@ const RELEASE_SECONDS: f64 = 0.100;
 
 /// What the limiter did.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Report {
     /// Largest gain reduction applied by the limiter, in dB (0 for none).
     pub max_reduction_db: f64,
@@ -30,6 +31,10 @@ pub struct Report {
 /// same length, so it ramps down before a peak arrives and never lets one
 /// through; it recovers exponentially. Output is time-aligned with the input
 /// (the look-ahead reads future input instead of delaying the output).
+///
+/// # Panics
+/// Only if the queue drops the current sample, which is always inside the attack window.
+#[must_use]
 pub fn apply(samples: &[f64], gain: f64, fs: f64) -> (Vec<f64>, Report) {
     let mut out: Vec<f64> = samples.iter().map(|s| s * gain).collect();
     let window = ((ATTACK_SECONDS * fs).round() as usize).max(1);
@@ -83,6 +88,7 @@ pub fn apply(samples: &[f64], gain: f64, fs: f64) -> (Vec<f64>, Report) {
 /// The gain (linear) at which the limited stream reaches `target_lufs`, found
 /// by bisection on the gain in dB, or `None` when the target is out of reach
 /// within +-30 dB.
+#[must_use]
 pub fn gain_for(samples: &[f64], fs: f64, target_lufs: f64) -> Option<f64> {
     let loudness_at = |db: f64| {
         let (limited, _) = apply(samples, 10f64.powf(db / 20.0), fs);
