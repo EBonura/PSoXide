@@ -3,7 +3,10 @@
 `make miri` runs every SDK crate's host tests, and psx-hw's, under Miri with
 Stacked Borrows and again with Tree Borrows, on the nightly pinned in
 `rust-toolchain.toml`. It needs `rustup component add miri`. CI runs
-`make miri-stacked` and `make miri-tree` in parallel. A Miri report is a bug.
+`make miri-stacked` and `make miri-tree` in parallel. A newer push to the
+same branch or update to the same pull request supersedes its previous
+Miri jobs, separately for each borrow model. Native checks and tagged
+releases still run on every revision. A Miri report is a bug.
 
 The `psx-hw` arithmetic tests use smaller deterministic inputs under Miri.
 Both encoder comparisons still check every output byte and the predictor

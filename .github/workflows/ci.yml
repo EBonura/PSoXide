@@ -21,6 +21,12 @@ jobs:
       fail-fast: false
       matrix:
         model: [stacked, tree]
+    # Keep both borrow models on the latest branch or PR revision. Full
+    # refs distinguish branches and PRs. Tags get a separate group per run
+    # so even pending release checks survive a later push.
+    concurrency:
+      group: sdk-ci-miri-${{ github.event_name }}-${{ matrix.model }}-${{ github.ref }}-${{ github.ref_type == 'tag' && github.run_id || 'latest' }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
