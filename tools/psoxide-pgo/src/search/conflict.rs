@@ -39,8 +39,8 @@
 use std::collections::HashMap;
 
 use super::{
-    objective, refill, Delta, Link, Plan, Pool, Scored, Traces, CACHE, CHUNK_SHIFT, FIXED, LEAVES,
-    SETS,
+    objective, refill, tail_bytes, Delta, Link, Plan, Pool, Scored, Traces, CACHE, CHUNK_SHIFT,
+    FIXED, SETS, WORD_MASK,
 };
 
 /// Lines in a chunk; a chunk whose base is mid-line runs into one more.
@@ -72,15 +72,16 @@ impl Lines {
                 let begin = touches.len() as u32;
                 let mut seen = [0u64; 3];
                 for &(from, to) in intervals {
-                    let leaves = to & LEAVES != 0;
-                    let to = to & !LEAVES;
                     let mut address = 4 * phase + 4 * u32::from(from);
-                    let last = 4 * phase + 4 * u32::from(to);
+                    let last = 4 * phase + 4 * u32::from(to & WORD_MASK);
+                    // The seed assumes traced neighbors stay adjacent. Exact
+                    // replay checks adjacency once every address is known.
+                    let end = last + tail_bytes(to);
                     loop {
                         let line = address >> 4;
                         let word = (address >> 2) & 3;
-                        let ran = (last.min(address | 0xc) - address) / 4 + 1;
-                        let left = leaves && last < (address | 0xc);
+                        let ran = (end.min(address | 0xc) - address) / 4 + 1;
+                        let left = end < (address | 0xc);
                         let bit = 1u64 << (line & 63);
                         if seen[line as usize >> 6] & bit == 0 {
                             seen[line as usize >> 6] |= bit;
@@ -977,6 +978,20 @@ mod tests {
         }
         let traces = traces_for(&link, &events);
         (link, traces)
+    }
+
+    #[test]
+    fn seed_cost_includes_streamed_words_in_the_next_chunk() {
+        let link = link(&[4, 2052]);
+        let traces = traces_for(
+            &link,
+            &[Event::Run {
+                pc: 0x8001_0800,
+                words: 2,
+            }],
+        );
+        let lines = Lines::new(&traces);
+        assert_eq!(lines.of(0, 1), &[Touch { line: 128, cost: 8 }]);
     }
 
     #[test]

@@ -62,9 +62,16 @@ const FIXED: u32 = u32::MAX;
 
 const TRACE_MAGIC: &[u8; 8] = b"PSXFTRC1";
 
-/// Set on an interval's last word when execution jumps away after it (a
-/// chunk holds at most 512 words, so the bit is free).
-const LEAVES: u16 = 0x8000;
+// A chunk holds 512 words. In the spare bits of an interval's end, keep
+// how far its run continues (only the next three words can share its line).
+// A section boundary in those words needs a placement check during replay.
+const WORD_BITS: u32 = CHUNK_SHIFT - 2;
+const WORD_MASK: u16 = (1 << WORD_BITS) - 1;
+const CHECK_PLACEMENT: u16 = 0x8000;
+
+fn tail_bytes(to: u16) -> u32 {
+    4 * u32::from((to >> WORD_BITS) & 3)
+}
 
 /// The stall cycles of one refill, as the emulator charges them with
 /// streaming on. The fill starts at the fetched `word` (a tag miss, one more
@@ -393,8 +400,8 @@ impl Reducer<'_> {
     }
 
     /// Words `from..=to` (indices within the chunk) of `chunk` ran.
-    /// `ends`: the run stops after word `to` (execution jumps away).
-    fn touch(&mut self, chunk: Chunk, from: u16, to: u16, ends: bool) {
+    /// `tail` more words follow, with `room` words until the section ends.
+    fn touch(&mut self, chunk: Chunk, from: u16, to: u16, tail: u32, room: u32) {
         let id = match self.traces.chunk_ids.get(&chunk) {
             Some(&id) => id,
             None => {
@@ -421,8 +428,15 @@ impl Reducer<'_> {
             }
         }
         if let Some(first) = first {
-            let leaves = if ends { LEAVES } else { 0 };
-            self.current.push((first, to | leaves));
+            let extra = tail.min(3);
+            let check = if extra > room { CHECK_PLACEMENT } else { 0 };
+            self.current
+                .push((first, to | ((extra as u16) << WORD_BITS) | check));
+        }
+        if tail != 0 {
+            // A split can keep the same fixed chunk across an overlay edge.
+            // Start fresh so a continuation always has its original first PC.
+            self.end_segment();
         }
     }
 }
@@ -569,7 +583,8 @@ impl Traces {
                     },
                     from,
                     from + n as u16 - 1,
-                    n == left,
+                    left - n,
+                    room - n,
                 );
                 if unit != FIXED {
                     *executed.entry(unit).or_default() += u64::from(n);
@@ -621,29 +636,61 @@ impl Traces {
         (outcome, charged)
     }
 
+    /// A streamed refill can extend beyond this interval, but a section
+    /// moved away from its predecessor introduces a jump. Follow only the
+    /// contiguous part of the same line, at most three more instructions.
+    #[cold]
+    fn continued_end(&self, ids: &[u32], bases: &[u32], mut last: u32) -> u32 {
+        let line_end = last | 12;
+        for &id in ids {
+            let segment = self.segments[id as usize];
+            let base = bases[segment.chunk as usize];
+            let (from, to) = self.intervals[segment.first as usize];
+            if base + 4 * u32::from(from) != last + 4 {
+                break;
+            }
+            last = base + 4 * u32::from(to & WORD_MASK);
+            if last >= line_end || tail_bytes(to) == 0 {
+                break;
+            }
+        }
+        last
+    }
+
+    /// Only refill timing uses the extended end. Each chunk still visits
+    /// and accounts for its own instructions exactly once.
+    #[inline]
+    fn run_end(&self, ids: &[u32], at: usize, bases: &[u32], last: u32, to: u16) -> u32 {
+        if to & CHECK_PLACEMENT != 0 && last & 12 != 12 {
+            self.continued_end(&ids[at + 1..], bases, last)
+        } else {
+            last + tail_bytes(to)
+        }
+    }
+
     fn replay(&self, window: usize, bases: &[u32], mut charge: Option<&mut Vec<u64>>) -> Outcome {
         let mut tag = [u32::MAX; SETS];
         let mut valid = [0u8; SETS];
         let mut outcome = Outcome::default();
-        for &id in &self.windows[window].ids {
+        let ids = &self.windows[window].ids;
+        for (at, &id) in ids.iter().enumerate() {
             let segment = self.segments[id as usize];
             let base = bases[segment.chunk as usize];
             let first = segment.first as usize;
             let mut stalls = 0u64;
             let mut misses = 0u64;
             for &(from, to) in &self.intervals[first..first + segment.len as usize] {
-                let leaves = to & LEAVES != 0;
-                let to = to & !LEAVES;
                 let mut address = base + 4 * u32::from(from);
-                let last = base + 4 * u32::from(to);
+                let last = base + 4 * u32::from(to & WORD_MASK);
+                let end = self.run_end(ids, at, bases, last, to);
                 loop {
                     let line = address >> 4;
                     let set = (line as usize) & (SETS - 1);
                     let word = (address >> 2) & 3;
-                    // Words of this line the interval runs, and whether
+                    // Words of this line the trace runs, and whether
                     // execution jumps away before the line ends.
-                    let ran = (last.min(address | 0xc) - address) / 4 + 1;
-                    let left = leaves && last < (address | 0xc);
+                    let ran = (end.min(address | 0xc) - address) / 4 + 1;
+                    let left = end < (address | 0xc);
                     if tag[set] == line {
                         if valid[set] >> word & 1 == 0 {
                             // The tag matches but the word was never filled:
@@ -688,7 +735,7 @@ impl Traces {
             for &(from, to) in &self.intervals[first..first + segment.len as usize] {
                 let slot = &mut extent[segment.chunk as usize];
                 slot.0 = slot.0.min(u32::from(from));
-                slot.1 = slot.1.max(u32::from(to & !LEAVES));
+                slot.1 = slot.1.max(u32::from(to & WORD_MASK));
             }
         }
         extent
@@ -714,17 +761,16 @@ impl Traces {
             let base = bases[segment.chunk as usize];
             let first = segment.first as usize;
             for &(from, to) in &self.intervals[first..first + segment.len as usize] {
-                let leaves = to & LEAVES != 0;
-                let to = to & !LEAVES;
                 let mut address = base + 4 * u32::from(from);
-                let last = base + 4 * u32::from(to);
+                let last = base + 4 * u32::from(to & WORD_MASK);
+                let end = self.run_end(ids, at, bases, last, to);
                 loop {
                     let line = address >> 4;
                     let set = (line as usize) & (SETS - 1);
                     if sets[set] {
                         let word = (address >> 2) & 3;
-                        let ran = (last.min(address | 0xc) - address) / 4 + 1;
-                        let left = leaves && last < (address | 0xc);
+                        let ran = (end.min(address | 0xc) - address) / 4 + 1;
+                        let left = end < (address | 0xc);
                         if tag[set] == line {
                             if valid[set] >> word & 1 == 0 {
                                 valid[set] = 0xf;
@@ -1828,6 +1874,103 @@ mod tests {
             assert_eq!(outcome.misses, 2);
             assert_eq!(outcome.stalls, 6 + cost, "second run of {words} words");
         }
+    }
+
+    #[test]
+    fn a_chunk_split_keeps_the_streaming_refill_at_every_alignment() {
+        let link = link(&[4, 2080]);
+        for words in 2..=6 {
+            let traces = traces_for(
+                &link,
+                &[Event::Run {
+                    pc: 0x8001_0800,
+                    words,
+                }],
+            );
+            let unsplit = traces_for(
+                &link,
+                &[Event::Run {
+                    pc: 0x8001_07f0,
+                    words,
+                }],
+            );
+            for phase in 0..4 {
+                let address = [0x8001_0000, 0x8001_0004 + 4 * phase];
+                let actual = traces.simulate(0, &address);
+                assert_eq!(actual, unsplit.simulate(0, &address));
+                if words == 2 && phase == 0 {
+                    assert_eq!(
+                        actual,
+                        Outcome {
+                            stalls: 8,
+                            misses: 1
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_continues_only_across_adjacent_placed_sections() {
+        let link = link(&[4, 12]);
+        let traces = traces_for(
+            &link,
+            &[Event::Run {
+                pc: 0x8001_0000,
+                words: 2,
+            }],
+        );
+        let linked = link.realize(&[]);
+        let moved = [0x8001_0000, 0x8001_0010];
+        let (out, charged) = traces.attribute(0, &linked, 2);
+        assert_eq!(
+            out,
+            Outcome {
+                stalls: 8,
+                misses: 1
+            }
+        );
+        assert_eq!(charged, [8, 0, 0]);
+        assert_eq!(
+            traces.simulate(0, &moved),
+            Outcome {
+                stalls: 18,
+                misses: 2
+            }
+        );
+        let mut delta = Delta::new(&traces, &linked, vec![8]);
+        assert_eq!(delta.stalls(&moved), [18]);
+        delta.accept(&moved, vec![18]);
+        assert_eq!(delta.stalls(&linked), [8]);
+    }
+
+    #[test]
+    fn a_refill_can_span_four_sections_and_stop_at_the_first_gap() {
+        let link = link(&[4; 4]);
+        let traces = traces_for(
+            &link,
+            &[Event::Run {
+                pc: 0x8001_0000,
+                words: 4,
+            }],
+        );
+        let mut address = link.realize(&[]);
+        assert_eq!(
+            traces.simulate(0, &address),
+            Outcome {
+                stalls: 5,
+                misses: 1
+            }
+        );
+        address[3] = 0x8001_0010;
+        assert_eq!(
+            traces.simulate(0, &address),
+            Outcome {
+                stalls: 7 + 9,
+                misses: 2
+            }
+        );
     }
 
     #[test]
