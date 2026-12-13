@@ -746,6 +746,10 @@ name = "psx-math"
 version = "0.1.0"
 
 [[package]]
+name = "psx-mesh-cook"
+version = "0.1.0"
+
+[[package]]
 name = "psx-pack"
 version = "0.1.0"
 dependencies = [

@@ -6,6 +6,7 @@ runtime; they are the lowest common layer the rest of the repo builds on.
 
 | Crate | Purpose |
 |-------|---------|
+| [`psx-mesh-cook`](psx-mesh-cook) | Host-side wall subdivision for textured triangles. Propagates junctions across neighbouring quads under vertex and triangle budgets. |
 | [`psx-anim-cook`](psx-anim-cook) | Host-side HMA1 animation encoder: local-space quaternion tracks with per-bone key rates, chosen against a vertex-space error bound. Decoded on the PS1 by `psx_asset::hma1`. |
 | [`psx-anim-tracks`](psx-anim-tracks) | Host encoder for keyed animation tracks, fitted against the runtime decoder and a vertex-space error bound. |
 | [`psx-audio-cook`](psx-audio-cook) | Host-side SPU-ADPCM cooker for every game: band-limited resampling, Gaussian-interpolation pre-compensation, a trellis encoder evaluated against the exact SPU decoder, seamless block-aligned loops, and a distortion-aware rate allocator for SPU RAM budgets. Also encodes CD-ROM XA-ADPCM music (`xa-encode`, interleaved channels per file). |
