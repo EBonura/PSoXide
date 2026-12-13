@@ -240,13 +240,14 @@ impl BitmapFont {
     pub fn glyph_row_packed(&self, i: u16, r: u8) -> u32 {
         let base = i as usize * self.glyph_stride() + r as usize * self.row_bytes();
         let mut out: u32 = 0;
-        for byte_idx in 0..self.row_bytes() {
-            let raw = self.bitmap[base + byte_idx] as u32;
+        // Start with the high byte so each step shifts by a constant.
+        // Reverse bits within each byte only, preserving the column order.
+        for &raw in self.bitmap[base..base + self.row_bytes()].iter().rev() {
             let normalised = match self.bit_order {
                 BitOrder::Lsb => raw,
-                BitOrder::Msb => raw.reverse_bits() >> 24,
+                BitOrder::Msb => raw.reverse_bits(),
             };
-            out |= normalised << (byte_idx * 8);
+            out = (out << 8) | u32::from(normalised);
         }
         out
     }
@@ -1950,6 +1951,33 @@ mod tests {
         assert_eq!(msb_font.glyph_row_packed(0, 1), 0x80);
         // 0x55 (0b01010101) mirrors to 0xAA (0b10101010).
         assert_eq!(msb_font.glyph_row_packed(1, 0), 0xaa);
+    }
+
+    #[test]
+    fn wide_rows_preserve_byte_order_at_nonzero_offsets() {
+        for width in 1..=32 {
+            for order in [BitOrder::Lsb, BitOrder::Msb] {
+                let font = BitmapFont {
+                    glyph_w: width,
+                    glyph_h: 2,
+                    glyph_count: 2,
+                    bit_order: order,
+                    bitmap: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x80, 0x45, 0xa0, 0xfe],
+                    ..TEST_FONT
+                };
+                let n = font.row_bytes();
+                let mut expected = 0u32;
+                for col in 0..8 * n {
+                    let byte = font.bitmap[3 * n + col / 8];
+                    let bit = match order {
+                        BitOrder::Lsb => col % 8,
+                        BitOrder::Msb => 7 - col % 8,
+                    };
+                    expected |= u32::from((byte >> bit) & 1) << col;
+                }
+                assert_eq!(font.glyph_row_packed(1, 1), expected, "width {width}");
+            }
+        }
     }
 
     #[test]
