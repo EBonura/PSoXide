@@ -137,33 +137,37 @@ struct Block {
     error: f64,
 }
 
-fn quantize(h: History, x: &[f64], filter: usize, range: u8) -> Block {
+fn quantize(h: History, x: &[f64], filter: usize, range: u8, limit: Option<f64>) -> Option<Block> {
     let shift = 12 - range as i32;
+    let scale = 1.0 / (1i32 << shift) as f64;
     let mut h = h;
     let mut nibbles = [0u8; BLOCK_SAMPLES];
     let mut error = 0.0;
     for (n, &target) in nibbles.iter_mut().zip(x) {
         let pred = predict(h, filter);
-        let step = (1i32 << shift) as f64;
-        let t = ((target - pred as f64) / step).round().clamp(-8.0, 7.0) as i32;
+        let t = ((target - pred as f64) * scale).round().clamp(-8.0, 7.0) as i32;
         let out = ((t << shift) + pred).clamp(-32768, 32767);
         error += (target - out as f64).powi(2);
+        // The score can only grow. Ties keep the earlier candidate.
+        if limit.is_some_and(|best| error >= best) {
+            return None;
+        }
         *n = (t & 0xf) as u8;
         h = History {
             old: out,
             older: h.old,
         };
     }
-    Block {
+    Some(Block {
         header: (filter as u8) << 4 | range,
         nibbles,
         end: h,
         error,
-    }
+    })
 }
 
-/// Best block for `x` from decoder state `h`: every filter and range is
-/// tried and the least squared error wins. `filter0_only` restricts the
+/// Best block for `x` from decoder state `h`: the first filter and range
+/// with the least squared error wins. `filter0_only` restricts the
 /// search to filter 0, which ignores the history (the first block of a song,
 /// so a drive that restarts mid-stream plays it cleanly).
 fn encode_block(h: History, x: &[f64], filter0_only: bool) -> Block {
@@ -171,8 +175,13 @@ fn encode_block(h: History, x: &[f64], filter0_only: bool) -> Block {
     let mut best: Option<Block> = None;
     for filter in 0..filters {
         for range in 0..=12u8 {
-            let b = quantize(h, x, filter, range);
-            if best.as_ref().is_none_or(|best| b.error < best.error) {
+            let limit = best.as_ref().map(|b| b.error);
+            if let Some(b) = quantize(h, x, filter, range, limit) {
+                // Zero is optimal. NaN input makes every score unordered,
+                // so the original exhaustive search keeps its first block.
+                if b.error == 0.0 || b.error.is_nan() {
+                    return b;
+                }
                 best = Some(b);
             }
         }
@@ -517,6 +526,38 @@ mod tests {
         stereo: false,
         rate: SampleRate::Hz18900,
     };
+
+    #[test]
+    fn pruning_preserves_exhaustive_ties_and_history() {
+        let mut h = History::default();
+        for n in 0..512 {
+            let x: [f64; BLOCK_SAMPLES] = std::array::from_fn(|i| match n % 7 {
+                0 => 0.0,
+                1 => 0.5,
+                2 => {
+                    if i % 2 == 0 {
+                        -32768.0
+                    } else {
+                        32767.0
+                    }
+                }
+                _ => ((n * 131 + i * 2179) % 65536) as f64 - 32767.5,
+            });
+            let cold = n % 13 == 0;
+            let filters = if cold { 1 } else { FILTERS.len() };
+            let full = (0..filters)
+                .flat_map(|f| (0..=12).map(move |r| (f, r)))
+                .map(|(f, r)| quantize(h, &x, f, r, None).unwrap())
+                .min_by(|a, b| a.error.total_cmp(&b.error))
+                .unwrap();
+            let b = encode_block(h, &x, cold);
+            assert_eq!(b.header, full.header);
+            assert_eq!(b.nibbles, full.nibbles);
+            assert_eq!((b.end.old, b.end.older), (full.end.old, full.end.older));
+            assert_eq!(b.error, full.error);
+            h = b.end;
+        }
+    }
 
     /// A-minor chord with a slow tremolo; `detune` moves the right channel.
     fn chord(rate: u32, seconds: f64, detune: f64) -> Vec<f64> {

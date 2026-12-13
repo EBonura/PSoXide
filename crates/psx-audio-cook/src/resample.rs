@@ -75,6 +75,17 @@ impl Sinc {
         self.window[i] * (1.0 - f) + self.window[i + 1] * f
     }
 
+    #[inline]
+    fn tap(&self, d: f64, half: f64, fc: f64) -> f64 {
+        let arg = 2.0 * fc * d;
+        let s = if arg.abs() < 1e-12 {
+            1.0
+        } else {
+            (std::f64::consts::PI * arg).sin() / (std::f64::consts::PI * arg)
+        };
+        s * self.win(d / half)
+    }
+
     /// Value of the band-limited signal at fractional input position `t`,
     /// low-passed at `fc` cycles per input sample (at most 0.5).
     pub fn eval(&self, x: &[f64], edge: Edge, t: f64, fc: f64) -> f64 {
@@ -86,13 +97,7 @@ impl Sinc {
         let mut wsum = 0.0;
         for i in lo..=hi {
             let d = t - i as f64;
-            let arg = 2.0 * fc * d;
-            let s = if arg.abs() < 1e-12 {
-                1.0
-            } else {
-                (std::f64::consts::PI * arg).sin() / (std::f64::consts::PI * arg)
-            };
-            let w = s * self.win(d / half);
+            let w = self.tap(d, half, fc);
             wsum += w;
             let v = if i < 0 {
                 0.0
@@ -148,8 +153,44 @@ impl Sinc {
     ) -> Vec<f64> {
         let fc = 0.5 * ROLLOFF * (to as f64 / from as f64).min(1.0);
         let step = (end - start) / out_len.max(1) as f64;
+        // Common rate ratios repeat the same fractional positions. Cache only
+        // exact phases and tap counts within this span. Keep the original sum
+        // order and division so even a rounding boundary encodes identically.
+        let half = ZEROS / (2.0 * fc);
+        let mut phases = std::collections::HashMap::new();
         (0..out_len)
-            .map(|j| self.eval(x, edge, start + j as f64 * step, fc))
+            .map(|j| {
+                let t = start + j as f64 * step;
+                let lo = (t - half).ceil() as isize;
+                let hi = (t + half).floor() as isize;
+                // At edges the scalar path handles loops and silence. Once
+                // lo >= half, t - lo is exact (lo <= t <= 2*lo).
+                if !(half <= 256.0 && lo as f64 >= half && hi < x.len() as isize) {
+                    return self.eval(x, edge, t, fc);
+                }
+                let samples = &x[lo as usize..=hi as usize];
+                let phase = t - lo as f64;
+                let key = (phase.to_bits(), samples.len());
+                if phases.len() >= 512 {
+                    phases.clear();
+                }
+                let (weights, sum) = phases.entry(key).or_insert_with(|| {
+                    let weights: Vec<_> = (0..samples.len())
+                        .map(|i| self.tap(phase - i as f64, half, fc))
+                        .collect();
+                    let sum = weights.iter().sum::<f64>();
+                    (weights, sum)
+                });
+                let mut acc = 0.0;
+                for (v, w) in samples.iter().zip(weights.iter()) {
+                    acc += v * w;
+                }
+                if sum.abs() > 1e-9 {
+                    acc / *sum
+                } else {
+                    0.0
+                }
+            })
             .collect()
     }
 }
@@ -247,4 +288,42 @@ pub fn compensate_gauss(x: &[f64], loop_start: Option<usize>) -> Vec<f64> {
                 .sum()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_phases_match_scalar_including_loop_edges() {
+        let sinc = Sinc::new();
+        let x: Vec<_> = (0..4099)
+            .map(|i| ((i * 3779) % 65536) as f64 - 32768.0)
+            .collect();
+        for (from, to) in [
+            (44100, 37800),
+            (48000, 18900),
+            (22050, 44100),
+            (44100, 44100),
+            (48000, 3000),
+        ] {
+            let fc = 0.5 * ROLLOFF * (to as f64 / from as f64).min(1.0);
+            for (start, end, n, edge) in [
+                (0.0, 4096.0, 3072, Edge::Zero),
+                (-0.5, 4103.25, 3301, Edge::Loop { start: 71 }),
+                (0.0, 3500.0 * from as f64 / to as f64, 3500, Edge::Zero),
+            ] {
+                let span = sinc.resample_span(&x, edge, start, end, n, from, to);
+                let step = (end - start) / n as f64;
+                for (j, value) in span.into_iter().enumerate() {
+                    let expected = sinc.eval(&x, edge, start + j as f64 * step, fc);
+                    assert_eq!(
+                        value.to_bits(),
+                        expected.to_bits(),
+                        "{from} to {to}, sample {j}"
+                    );
+                }
+            }
+        }
+    }
 }
