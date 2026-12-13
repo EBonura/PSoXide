@@ -187,6 +187,7 @@ fn offset_costs(
     let mut tag = [u32::MAX; SETS];
     // When each set last ran placed code (0: never).
     let mut ran = [0u32; SETS];
+    let mut latest_placed = 0;
     let mut own = Recency::new(f_lines);
     for (at, &id) in traces.windows[window].ids.iter().enumerate() {
         let now = at as u32 + 1;
@@ -208,22 +209,15 @@ fn offset_costs(
                     }
                     tag[set] = line;
                     ran[set] = now;
+                    latest_placed = now;
                 }
             }
             Role::Candidate(first) => {
                 for touch in lines.of(id, phase / 4) {
                     let i = first + u32::from(touch.line);
                     let after = own.time[i as usize];
-                    if after != 0 {
-                        // Misses at every offset that puts this line in a set
-                        // placed code ran in since it last did.
-                        let c = u64::from(touch.cost);
-                        let shift = i as usize & (SETS - 1);
-                        for (d, sum) in cost.iter_mut().enumerate() {
-                            if ran[(d + shift) & (SETS - 1)] > after {
-                                *sum += c;
-                            }
-                        }
+                    if after != 0 && latest_placed > after {
+                        charge_offsets(&mut cost, &ran, i, after, touch.cost);
                     }
                     own.touch(i, now);
                 }
@@ -233,6 +227,19 @@ fn offset_costs(
     cost.map(|cycles| cycles as f64)
 }
 
+/// Rotate the set times into offset order with two contiguous slices.
+/// This lets the compiler vectorize both loops without a gather per lane.
+fn charge_offsets(cost: &mut [u64; SETS], ran: &[u32; SETS], line: u32, after: u32, cycles: u16) {
+    let shift = line as usize & (SETS - 1);
+    let (low, high) = ran.split_at(shift);
+    let (first, second) = cost.split_at_mut(high.len());
+    for (dst, src) in [(first, high), (second, low)] {
+        for (sum, &time) in dst.iter_mut().zip(src) {
+            *sum += if time > after { u64::from(cycles) } else { 0 };
+        }
+    }
+}
+
 /// The weighted, normalised stalls `f` adds at each line offset, summed
 /// over every window, for each of `phases` (the windows and phases shared
 /// among `threads` threads).
@@ -240,13 +247,18 @@ fn costs(
     traces: &Traces,
     lines: &Lines,
     roles: &[Role],
-    f_lines: usize,
+    function: (usize, usize),
     phases: &[u32],
     scale: &[f64],
     threads: usize,
 ) -> Vec<[f64; SETS]> {
+    let (f, f_lines) = function;
+    // A window that never fetches f cannot charge a conflict at any offset.
+    let active = traces.windows.iter().enumerate().filter_map(|(w, window)| {
+        (scale[w] != 0.0 && window.executed.contains_key(&(f as u32))).then_some(w)
+    });
     let tasks: Vec<(usize, usize)> = (0..phases.len())
-        .flat_map(|p| (0..traces.windows.len()).map(move |w| (p, w)))
+        .flat_map(|p| active.clone().map(move |w| (p, w)))
         .collect();
     let per_thread = tasks.len().div_ceil(threads.max(1)).max(1);
     let done: Vec<(usize, usize, [f64; SETS])> = std::thread::scope(|scope| {
@@ -419,7 +431,7 @@ pub fn construct(
             traces,
             lines,
             &roles,
-            line_count(link, f, 0),
+            (f, line_count(link, f, 0)),
             &[0],
             scale,
             threads,
@@ -735,7 +747,7 @@ pub fn refine(
                 traces,
                 lines,
                 &roles,
-                line_count(link, f, 12),
+                (f, line_count(link, f, 12)),
                 &[0, 4, 8, 12],
                 &scale,
                 settings.threads,
@@ -875,6 +887,18 @@ mod tests {
         }
         let traces = traces_for(&link, &events);
         (link, traces)
+    }
+
+    #[test]
+    fn contiguous_charges_match_wrapping_set_indices() {
+        let ran = std::array::from_fn(|i| (i * 119 % 257) as u32);
+        for line in 0..2 * SETS {
+            let mut cost = [19; SETS];
+            charge_offsets(&mut cost, &ran, line as u32, 123, 7);
+            for (d, &sum) in cost.iter().enumerate() {
+                assert_eq!(sum, 19 + 7 * u64::from(ran[(d + line) % SETS] > 123));
+            }
+        }
     }
 
     #[test]
