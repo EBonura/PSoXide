@@ -114,7 +114,8 @@ fn build_blob_keys(packed: bool) -> (Vec<u8>, Layout) {
 }
 
 fn new(bytes: Vec<u8>) -> Option<Model> {
-    Model::new(Box::leak(bytes.into_boxed_slice()))
+    // Packed clips require an even base. A byte allocation only guarantees alignment 1.
+    Model::new(at_offset(&bytes, 0))
 }
 
 #[test]
