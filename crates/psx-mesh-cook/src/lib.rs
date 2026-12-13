@@ -210,6 +210,10 @@ fn close(plans: &mut [Plan]) -> bool {
 /// refined flags are per face. Pairs store triangle offsets. Input arrays must agree.
 /// A zero result leaves the mesh untouched. After welding other faces, use
 /// [`boundaries_conform`] to decide whether to keep the result.
+///
+/// # Panics
+///
+/// Panics if a face or triangle references data outside the supplied arrays.
 pub fn refine(
     verts: &mut Vec<[i16; 3]>,
     idx: &mut Vec<u16>,
@@ -279,13 +283,15 @@ pub fn refine(
             p.cuts[1 - a].len() - 1
         };
         while horizontal.len() * rows <= MAX_CELLS {
-            let points: Vec<_> = horizontal.iter().copied().collect();
-            let pair = points
-                .windows(2)
-                .max_by_key(|w| w[1] as i32 - w[0] as i32)
-                .unwrap();
-            let cut = ((pair[0] as i32 + pair[1] as i32) / 2) as i16;
-            if cut <= pair[0] || cut >= pair[1] {
+            let Some((&lo, &hi)) = horizontal
+                .iter()
+                .zip(horizontal.iter().skip(1))
+                .max_by_key(|&(&lo, &hi)| i32::from(hi) - i32::from(lo))
+            else {
+                return 0;
+            };
+            let cut = ((i32::from(lo) + i32::from(hi)) / 2) as i16;
+            if cut <= lo || cut >= hi {
                 break;
             }
             horizontal.insert(cut);
@@ -518,6 +524,7 @@ pub fn refine(
 /// A generated junction must be an endpoint on every incident face boundary.
 /// Check the emitted mesh, since the weld's resident budget can reject a split.
 /// The caller rolls back the grid transaction if a neighbour cannot conform.
+#[must_use]
 pub fn boundaries_conform(
     verts: &[[i16; 3]],
     idx: &[u16],

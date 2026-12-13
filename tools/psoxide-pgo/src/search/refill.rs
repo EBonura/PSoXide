@@ -84,7 +84,7 @@ pub(super) fn seed(
         {
             return Err(format!(
                 "refill cannot preserve hot section {}",
-                link.keys[k].as_deref().unwrap()
+                link.keys[k].as_deref().unwrap_or(&link.sections[k].name)
             )
             .into());
         }
