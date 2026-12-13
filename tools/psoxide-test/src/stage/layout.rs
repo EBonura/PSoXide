@@ -9,7 +9,7 @@
 //!    and image the search scores placements on.
 //! 2. **Seed.** The committed layout when it places on that link; otherwise greedy counts written
 //!    by `psoxide-pgo layout` from the same replays as the traces (per-word counts of every window).
-//! 3. **Traces.** One fetch trace per window of the build: its `[[speed]]` rows and its
+//! 3. **Traces.** One fetch trace per window of the build: its non-holdout `[[speed]]` rows and its
 //!    `[[trace]]` rows, resolved exactly as the speed stage resolves them (anchor, anchored tape,
 //!    located polls), on the first-link disc. A short replay finds the route tick of the window's
 //!    first poll, then the traced replay runs to its last poll.
@@ -138,7 +138,7 @@ pub fn plan(game: &crate::game::Game, build: &Build) -> Result<Plan, String> {
         .collect();
     if windows.is_empty() {
         return Err(format!(
-            "build `{name}` has no [[speed]] or [[trace]] window to trace"
+            "build `{name}` needs at least one non-holdout [[speed]] or [[trace]] window to trace"
         ));
     }
     Ok(Plan {
@@ -847,6 +847,45 @@ launch_args = ["--pad-pulses", "0x4000@100+4"]
         );
         assert_eq!(p.windows, ["train", "menu"]);
         assert_eq!(g.layout_windows("gate").len(), 1);
+    }
+
+    #[test]
+    fn holdouts_keep_their_speed_rows_but_never_train_the_layout() {
+        let text = GAME.replacen(
+            "[[speed]]",
+            "[[speed]]\nholdout = true\nmodels = ['mister']",
+            1,
+        );
+        let g = game(&text);
+        assert_eq!(g.windows[0].rows()[1].0, "train@mister");
+        assert_eq!(plan(&g, &g.builds[0]).unwrap().windows, ["menu"]);
+        assert_eq!(g.layout_windows("gate").len(), 1);
+        let normal = game(&text.replace("holdout = true", "holdout = false"));
+        assert_eq!(
+            plan(&normal, &normal.builds[0]).unwrap().windows,
+            ["train", "menu"]
+        );
+        let only = game(text.split_once("[[trace]]").unwrap().0);
+        assert!(plan(&only, &only.builds[0])
+            .unwrap_err()
+            .contains("non-holdout"));
+    }
+
+    #[test]
+    fn holdouts_cannot_be_traces_weighted_or_duplicate() {
+        let held = GAME.replacen("[[speed]]", "[[speed]]\nholdout = true", 1);
+        for (text, message) in [
+            (format!("{GAME}holdout = true"), "only to [[speed]]"),
+            (format!("{GAME}holdout = false"), "only to [[speed]]"),
+            (
+                held.replace("holdout = true", "holdout = true\nweight = 2"),
+                "weight",
+            ),
+            (held.replace("\"menu\"", "\"train\""), "two traced windows"),
+        ] {
+            let error = crate::game::Game::parse(&text).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

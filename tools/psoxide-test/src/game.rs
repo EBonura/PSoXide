@@ -29,8 +29,7 @@ pub struct Game {
     #[serde(default, rename = "speed")]
     pub windows: Vec<Window>,
     /// Extra replays the layout search traces (`psoxide-test layout`, stage/layout.rs) beside the
-    /// `[[speed]]` windows of the same build: gameplay a layout must serve that no speed window
-    /// measures. Same fields as `[[speed]]`; never measured or blessed.
+    /// non-holdout `[[speed]]` windows of the same build. Never measured or blessed.
     #[serde(default, rename = "trace")]
     pub traces: Vec<Window>,
     /// Load-time bars: boot to the game's first state, and scene loads, in VBlanks.
@@ -380,6 +379,9 @@ pub struct Window {
     /// This window's weight in the layout search's objective (default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
+    /// Exclude this speed window from layout search only. Keep presence to reject it on traces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout: Option<bool>,
 }
 
 /// One load-time row: the VBlanks from one game state to another on the PSoXide frontend.
@@ -782,6 +784,18 @@ impl Game {
             .chain(self.traces.iter().map(|w| (w, "[[trace]]")));
         for (w, what) in rows {
             known(&w.build, what)?;
+            if w.holdout.is_some() && what != "[[speed]]" {
+                return Err(format!(
+                    "{what} `{}`: holdout applies only to [[speed]]",
+                    w.name
+                ));
+            }
+            if w.holdout == Some(true) && w.weight.is_some() {
+                return Err(format!(
+                    "{what} `{}`: a holdout cannot have a layout search weight",
+                    w.name
+                ));
+            }
             if w.frame_budget.is_some() && what != "[[speed]]" {
                 return Err(format!(
                     "{what} `{}`: frame_budget applies only to [[speed]]",
@@ -1156,11 +1170,11 @@ impl Game {
         self.builds.iter().find(|b| b.name == name)
     }
 
-    /// The windows the layout search traces for `build`: its `[[speed]]` rows, then its
-    /// `[[trace]]` rows.
+    /// The layout search traces non-holdout speed rows, then trace-only rows.
     pub fn layout_windows(&self, build: &str) -> Vec<&Window> {
         self.windows
             .iter()
+            .filter(|w| w.holdout != Some(true))
             .chain(&self.traces)
             .filter(|w| w.build == build)
             .collect()
@@ -1196,7 +1210,14 @@ impl Game {
                 ));
             }
             let mut names = std::collections::BTreeSet::new();
-            for w in self.layout_windows(&b.name) {
+            // Keep names unique even for holdouts. Excluding one from search must not
+            // let a duplicate overwrite its speed baseline or reintroduce it by name.
+            for w in self
+                .windows
+                .iter()
+                .chain(&self.traces)
+                .filter(|w| w.build == b.name)
+            {
                 if !names.insert(w.name.as_str()) {
                     return Err(format!(
                         "build `{}`: two traced windows are named `{}`",
@@ -1419,6 +1440,9 @@ map = "link.map"
             format!("[[load]]\nname = \"boot\"\nbuild = \"ship\"\nmax_polls = 2000\n{until}");
         let game = Game::parse(&format!("{MINIMAL}{boot}")).unwrap();
         assert!(game.loads[0].from.is_empty(), "no from: boot from power-on");
+        assert!(Game::parse(&format!("{MINIMAL}{boot}holdout = true\n"))
+            .unwrap_err()
+            .contains("holdout"));
         assert!(Game::parse(&format!("{MINIMAL}{}", boot.replace(until, ""))).is_err());
         assert!(Game::parse(&format!("{MINIMAL}{boot}max_growth = 4\n"))
             .unwrap_err()

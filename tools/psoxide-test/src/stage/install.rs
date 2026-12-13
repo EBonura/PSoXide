@@ -2479,6 +2479,14 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_holdout_keeps_its_install_gate_identity() {
+        assert_eq!(
+            state_identity(STATE_WINDOW),
+            state_identity(&format!("{STATE_WINDOW}holdout = true\n"))
+        );
+    }
+
+    #[test]
     fn wait_ranges_are_part_of_the_window_even_when_state_anchored() {
         let old = state_identity(STATE_WINDOW);
         let legacy = serde_json::to_string(&old).unwrap();

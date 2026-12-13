@@ -289,10 +289,8 @@ One command searches every game's I-cache layout, the same way for every game:
    that make it link without the layout (`{ HLPSX_NO_LAYOUT = "1" }`, `{ PGO_VARIANT = "off" }`).
 2. The seed: the committed layout when it places on that link, else greedy counts
    (`psoxide-pgo layout`) from the same replays as the traces.
-3. One fetch trace per window of the build on the first-link disc: its `[[speed]]` rows, resolved
-   as the speed stage resolves them, and its `[[trace]]` rows (the same fields, plus `weight`,
-   for gameplay the layout must serve that no speed window measures; a `[[trace]]` may run on its
-   `launch_args` alone, pad pulses for instance, with `polls` and no tape).
+3. On the first-link disc, collect one fetch trace for each `[[speed]]` window except holdouts,
+   plus each `[[trace]]` window. A trace can run on `launch_args` alone with `polls` and no tape.
 4. `psoxide-pgo search` (the game's pin) over them, written over the layout file; the log must
    show the conflict search and the file a `method conflict passes N` stamp.
 5. The relink, its `order` check, and an independent proof: the order `place` gives the first
@@ -309,6 +307,18 @@ of a program with code overlays, psoxide-pgo README "Code overlays"; passed to `
 window's counts named by the window, and to `search`), and `weight` on a window (default 1).
 A wrong script or image shows as placed functions away from their scored address, and the
 command fails naming the fields. It commits nothing: commit the layout, then `bless` and the tiers.
+
+### Keeping a speed window out of layout search
+
+Set `holdout = true` in a `[[speed]]` window to reserve it for validation. The default is false.
+The window still participates in timing, blessing, regression checks and installation under
+the usual tier rules. Quick still samples only the first speed window at offset zero.
+Layout search skips the holdout when collecting traces and greedy seed counts. Each searched
+build needs at least one other speed window eligible for search or a `[[trace]]` window.
+Omit `weight` on holdouts. Only `[[speed]]` accepts `holdout`.
+
+For an independent check, choose a fresh scene. A committed seed may already reflect earlier
+runs. Keep the scene out of other traces and external compiler profile collection too.
 
 ## Receipts and the SDK pin
 
