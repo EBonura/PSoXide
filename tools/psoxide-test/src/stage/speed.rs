@@ -342,6 +342,7 @@ pub fn run(ctx: &Ctx<'_>, all_offsets: bool) -> StageResult {
     let mut unmeasurable = Vec::new();
     let mut located_facts = BTreeMap::new();
     let mut maps = BTreeMap::new();
+    let mut discs = BTreeMap::new();
     for w in windows {
         let Some(build) = ctx.game.build(&w.build) else {
             continue;
@@ -354,12 +355,16 @@ pub fn run(ctx: &Ctx<'_>, all_offsets: bool) -> StageResult {
             }
         };
         let disc = build.cue(&ctx.repo);
-        let disc_digest = ctx
-            .artifacts
-            .get(&w.build)
-            .and_then(|a| a.get(&build.disc.replace(".cue", ".bin")))
-            .cloned()
-            .unwrap_or_default();
+        let disc_digest = match discs
+            .entry(disc.clone())
+            .or_insert_with(|| super::disc::digest(ctx, &disc))
+        {
+            Ok(digest) => digest.clone(),
+            Err(e) => {
+                unmeasurable.push(Check::fail(format!("{} disc", w.name), e.clone()));
+                continue;
+            }
+        };
         let (tape, polls) = match resolve_window(
             ctx,
             w,

@@ -135,11 +135,12 @@ fn measure(ctx: &Ctx<'_>, s: &Stack) -> Result<(u32, bool), String> {
     let conformance = format!("--conformance={}", spec.conformance.join(","));
     let top = stack_top(ctx, s)?;
     let reserve = s.reserve.unwrap_or(SDK_STACK_RESERVE);
+    let selected = super::disc::selected(ctx, &info.discs)?;
     let mut key = Key::new("stack");
     key.file("journey", &path)?;
     for disc in &info.discs {
         let cue = ctx.repo.join(disc);
-        key.file("bin", &cue.with_extension("bin"))?;
+        key.part("disc", &super::disc::digest(ctx, &cue)?);
     }
     for b in &ctx.game.builds {
         let list = b.out_dir(&ctx.repo).join(super::build::SYMBOLS_FILE);
@@ -175,6 +176,8 @@ fn measure(ctx: &Ctx<'_>, s: &Stack) -> Result<(u32, bool), String> {
         gate.display().to_string(),
         "run".into(),
         path.display().to_string(),
+        "--disc".into(),
+        selected.display().to_string(),
         "--no-hw".into(),
         "--hardware".into(),
         "real".into(),

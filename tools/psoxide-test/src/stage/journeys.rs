@@ -105,16 +105,11 @@ pub fn parse_gate(output: &str) -> Option<GateLine> {
 /// The gate answers a receipt hit with a short line that has no skip counts, so the harness keeps
 /// what each fresh run skipped (golden_on compares, unenforced conformance rules) under a key of
 /// the same inputs, and puts it back on a hit. A hit it never saw run is reported as unknown.
-fn remember_skips(ctx: &Ctx<'_>, gate: &Path, job: &Job, conformance: &str, line: &mut GateLine) {
+fn remember_skips(ctx: &Ctx<'_>, gate_digest: &str, job: &Job, content: &str, line: &mut GateLine) {
     let mut key = crate::util::Key::new("journey-skips");
-    let _ = key.file("journey", &job.info.path);
-    if let Some(disc) = job.info.discs.first() {
-        let cue = ctx.repo.join(disc);
-        let _ = key.file("disc", &cue.with_extension("bin"));
-    }
-    let _ = key.file("gate", gate);
+    key.part("content", content);
+    key.part("gate", gate_digest);
     key.part("model", &job.label());
-    key.part("conformance", conformance);
     let path = ctx
         .work
         .join("journeys")
@@ -571,7 +566,8 @@ pub fn run(ctx: &Ctx<'_>, mode: Mode) -> StageResult {
     let conformance = format!("--conformance={}", spec.conformance.join(","));
     let receipts = ctx.work.join("gate-receipts");
     let width = ctx.config.budget.emulators;
-    let shared = match jreceipt::Shared::read(ctx, &paths) {
+    let shared = match jreceipt::Shared::read(ctx, &paths, jobs.iter().flat_map(|j| &j.info.discs))
+    {
         Ok(s) => s,
         Err(e) => return result(Source::Run, Outcome::error("journeys", e)),
     };
@@ -579,6 +575,7 @@ pub fn run(ctx: &Ctx<'_>, mode: Mode) -> StageResult {
     // The pinned gate's behaviour versions, once per stage (a gate without them: None).
     let versions = gate_versions(ctx, &gate);
     let root = jreceipt::root(&ctx.work, versions.as_ref());
+    let gate_digest = std::sync::OnceLock::new();
     let play = |job: &Job| {
         ctx.timed(&format!("journey:{}@{}", job.info.id, job.label()), || {
             let render = if spec.hw && !spec.hw_off.contains_key(&job.info.id) {
@@ -591,6 +588,12 @@ pub fn run(ctx: &Ctx<'_>, mode: Mode) -> StageResult {
                 flags.push("--pad".into());
                 flags.push(pad.clone());
             }
+            let disc = match super::disc::selected(ctx, &job.info.discs) {
+                Ok(disc) => disc,
+                Err(e) => return (Check::fail(format!("{} disc", job.info.id), e), None),
+            };
+            flags.push("--disc".into());
+            flags.push(disc.display().to_string());
             let golden = golden_dir(&ctx.repo, spec, &job.info);
             if spec.golden_dir.is_some() {
                 flags.push("--golden-dir".into());
@@ -665,7 +668,11 @@ pub fn run(ctx: &Ctx<'_>, mode: Mode) -> StageResult {
             if job.model == "real" && jreceipt::older_exists(&root, &key, runner, &job.label()) {
                 run_flags.push("--receipts-verify".into());
             }
-            let (check, line) = one(ctx, &gate, job, &run_flags, &receipts);
+            let digest = match gate_digest.get_or_init(|| util::sha256_file(&gate)) {
+                Ok(d) => d,
+                Err(e) => return (Check::fail(job.label(), e.clone()), None),
+            };
+            let (check, line) = one(ctx, &gate, job, &run_flags, &receipts, digest, &key);
             if let Some(l) = line
                 .as_ref()
                 .filter(|l| l.passed && check.status == Status::Pass)
@@ -926,8 +933,9 @@ fn one(
     job: &Job,
     flags: &[String],
     receipts: &Path,
+    gate_digest: &str,
+    content: &str,
 ) -> (Check, Option<GateLine>) {
-    let conformance = flags.join(" ");
     let name = format!("{}@{}", job.info.id, job.label());
     let model_dir = job.model.replace([',', '='], "-");
     let out = ctx
@@ -990,7 +998,7 @@ fn one(
         if strict && !line.receipt_hit {
             line.hw = Some(hw_captures(&out));
         }
-        remember_skips(ctx, gate, job, &conformance, line);
+        remember_skips(ctx, gate_digest, job, content, line);
     }
     let hw_note = |l: &GateLine| match (strict, l.hw) {
         (false, _) => String::new(),

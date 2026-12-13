@@ -4,6 +4,7 @@ pub mod build;
 pub mod clean;
 pub mod clean_bg;
 pub mod cross;
+mod disc;
 pub mod equiv;
 pub mod host;
 pub mod install;

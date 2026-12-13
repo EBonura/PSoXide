@@ -40,6 +40,8 @@ pub struct Record {
     /// such a record is a valid result but never the evidence for carrying another model.
     #[serde(default)]
     pub gate_receipt: bool,
+    #[serde(default)]
+    pub skips_unknown: bool,
     /// The behaviour areas the run exercised and their versions (the gate's `AREAS` line;
     /// empty from a gate that does not print it).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -67,6 +69,7 @@ impl Record {
             hw: line.hw,
             carried_from: None,
             gate_receipt: line.receipt_hit,
+            skips_unknown: line.skips_unknown,
             areas: line.areas.clone(),
             digest: line.digest.clone(),
             signals: line.signals.clone(),
@@ -86,7 +89,7 @@ impl Record {
             receipt_hit: true,
             conformance: self.conformance.clone(),
             aborts: Vec::new(),
-            skips_unknown: false,
+            skips_unknown: self.skips_unknown,
             hw: self.hw,
             carried_from: self.carried_from.clone(),
             harness_hit: true,
@@ -132,11 +135,16 @@ pub struct Shared {
     symbols: BTreeMap<String, String>,
     /// Every file beside the journeys that is not a journey or a golden: tapes, cards, fixtures.
     fixtures: String,
+    discs: BTreeMap<String, String>,
 }
 
 impl Shared {
     /// Read them once.
-    pub fn read(ctx: &Ctx<'_>, journeys: &[PathBuf]) -> Result<Shared, String> {
+    pub fn read<'a>(
+        ctx: &Ctx<'_>,
+        journeys: &[PathBuf],
+        names: impl Iterator<Item = &'a String>,
+    ) -> Result<Shared, String> {
         let mut symbols = BTreeMap::new();
         for b in &ctx.game.builds {
             let list = b.out_dir(&ctx.repo).join(super::build::SYMBOLS_FILE);
@@ -168,7 +176,17 @@ impl Shared {
                 key.file(&relative(&ctx.repo, &file), &file)?;
             }
         }
+        let mut discs = BTreeMap::new();
+        for name in names {
+            if !discs.contains_key(name) {
+                discs.insert(
+                    name.clone(),
+                    super::disc::digest(ctx, &ctx.repo.join(name))?,
+                );
+            }
+        }
         Ok(Shared {
+            discs,
             symbols,
             fixtures: key.finish(),
         })
@@ -225,14 +243,7 @@ pub fn content_key(
         None => key.file("journey", journey)?,
     }
     for disc in discs {
-        let cue = ctx.repo.join(disc);
-        for (label, file) in [("cue", cue.clone()), ("bin", cue.with_extension("bin"))] {
-            // The build stage already hashed the files it wrote; hash only what it did not.
-            match built_digest(ctx, &file) {
-                Some(d) => key.part(label, &d),
-                None => key.file(label, &file)?,
-            }
-        }
+        key.part("disc", &shared.discs[disc]);
     }
     for (build, digest) in &shared.symbols {
         key.part(&format!("symbols {build}"), digest);
@@ -271,19 +282,6 @@ pub fn root(work: &Path, versions: Option<&BTreeMap<String, String>>) -> PathBuf
     } else {
         base
     }
-}
-
-/// The digest the build stage recorded for `file`, when a build of this run wrote it.
-fn built_digest(ctx: &Ctx<'_>, file: &Path) -> Option<String> {
-    let dir = file.parent()?;
-    let name = file.file_name()?.to_string_lossy().into_owned();
-    ctx.game
-        .builds
-        .iter()
-        .find(|b| b.out_dir(&ctx.repo) == dir)
-        .and_then(|b| ctx.artifacts.get(&b.name))
-        .and_then(|files| files.get(&name))
-        .cloned()
 }
 
 /// Where a record lives: `<root>/<key>/<runner12>@<model>.json`.
@@ -427,10 +425,21 @@ mod tests {
             hw: None,
             carried_from: None,
             gate_receipt: false,
+            skips_unknown: false,
             areas: BTreeMap::new(),
             digest: None,
             signals: None,
         }
+    }
+
+    #[test]
+    fn unknown_skips_stay_unknown_on_a_harness_hit() {
+        let line = GateLine {
+            receipt_hit: true,
+            skips_unknown: true,
+            ..Default::default()
+        };
+        assert!(Record::of("test", &line).line().skips_unknown);
     }
 
     #[test]
