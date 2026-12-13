@@ -158,6 +158,8 @@ impl Sinc {
         // order and division so even a rounding boundary encodes identically.
         let half = ZEROS / (2.0 * fc);
         let mut phases = std::collections::HashMap::new();
+        let mut probes = 0;
+        let mut cache = true;
         (0..out_len)
             .map(|j| {
                 let t = start + j as f64 * step;
@@ -165,15 +167,24 @@ impl Sinc {
                 let hi = (t + half).floor() as isize;
                 // At edges the scalar path handles loops and silence. Once
                 // lo >= half, t - lo is exact (lo <= t <= 2*lo).
-                if !(half <= 256.0 && lo as f64 >= half && hi < x.len() as isize) {
+                if !(cache && half <= 256.0 && lo as f64 >= half && hi < x.len() as isize) {
                     return self.eval(x, edge, t, fc);
                 }
                 let samples = &x[lo as usize..=hi as usize];
                 let phase = t - lo as f64;
                 let key = (phase.to_bits(), samples.len());
-                if phases.len() >= 512 {
+                // Check for a hit before eviction: some rates repeat exactly
+                // 512 phases. Stretched loops with no reuse go scalar after
+                // the first full table instead of allocating on every sample.
+                if phases.len() == 512 && !phases.contains_key(&key) {
+                    if probes == phases.len() {
+                        cache = false;
+                        return self.eval(x, edge, t, fc);
+                    }
                     phases.clear();
+                    probes = 0;
                 }
+                probes += 1;
                 let (weights, sum) = phases.entry(key).or_insert_with(|| {
                     let weights: Vec<_> = (0..samples.len())
                         .map(|i| self.tap(phase - i as f64, half, fc))
@@ -306,6 +317,7 @@ mod phase_tests {
             (22050, 44100),
             (44100, 44100),
             (48000, 3000),
+            (44100, 6144),
         ] {
             let fc = 0.5 * ROLLOFF * (to as f64 / from as f64).min(1.0);
             for (start, end, n, edge) in [

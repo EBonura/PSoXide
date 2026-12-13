@@ -280,18 +280,19 @@ pub fn encode(samples: &[i16], loop_block: Option<usize>, opts: &EncodeOptions) 
                     })
                     .collect();
                 refined.sort_by_key(|b| (b.err, b.header));
-                if opts.lookahead > 1 && b + 1 < blocks {
+                // The loop entry uses filter zero. Its score is independent
+                // of history and adds the same cost to every candidate.
+                if opts.lookahead > 1
+                    && refined.len() > 1
+                    && b + 1 < blocks
+                    && Some(b + 1) != loop_block
+                {
                     let next = block_at(&x, b + 1);
-                    let next_filters: &[usize] = if Some(b + 1) == loop_block {
-                        &[0]
-                    } else {
-                        &all_filters
-                    };
                     *refined
                         .iter()
                         .take(opts.lookahead)
                         .min_by_key(|c| {
-                            best_greedy(&next, c.end, next_filters, 1, &mut ahead);
+                            best_greedy(&next, c.end, &all_filters, 1, &mut ahead);
                             (c.err + ahead[0].err, c.err, c.header)
                         })
                         .expect("at least one candidate")
