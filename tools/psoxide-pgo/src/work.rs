@@ -421,8 +421,9 @@ fn sources(code: &Code<'_>, executed: &BTreeSet<u32>) -> HashMap<u32, Vec<u32>> 
     sources
 }
 
-/// Every wait loop among the `executed` instruction words, read from `ram`.
-pub fn wait_loops(ram: &[u8], executed: &BTreeSet<u32>) -> Vec<WaitLoop> {
+/// A polling cycle and, if present, the first branch from later code
+/// that prevents treating it as a standalone wait.
+fn polls(ram: &[u8], executed: &BTreeSet<u32>) -> Vec<(WaitLoop, Option<u32>)> {
     let code = Code::new(ram);
     // To spot a loop that code after it jumps back into.
     let sources = sources(&code, executed);
@@ -449,14 +450,13 @@ pub fn wait_loops(ram: &[u8], executed: &BTreeSet<u32>) -> Vec<WaitLoop> {
                     .is_some_and(|to| to <= pc && members.contains(&to))
         });
         // Closed: only code before the loop may jump into it.
-        let open = body.iter().any(|pc| {
-            sources
-                .get(pc)
-                .into_iter()
-                .flatten()
-                .any(|from| *from >= target && !members.contains(from))
-        });
-        if !nested && !open && waits(&code, &body) {
+        if !nested && waits(&code, &body) {
+            let reentry = body
+                .iter()
+                .flat_map(|pc| sources.get(pc).into_iter().flatten())
+                .copied()
+                .filter(|from| *from >= target && !members.contains(from))
+                .min();
             let mut body = body;
             let detours: Vec<u32> = body
                 .iter()
@@ -466,14 +466,25 @@ pub fn wait_loops(ram: &[u8], executed: &BTreeSet<u32>) -> Vec<WaitLoop> {
             body.extend(detours);
             body.sort_unstable();
             body.dedup();
-            found.push(WaitLoop {
-                start: target,
-                end: closer + 4,
-                body,
-            });
+            found.push((
+                WaitLoop {
+                    start: target,
+                    end: closer + 4,
+                    body,
+                },
+                reentry,
+            ));
         }
     }
     found
+}
+
+#[cfg(test)]
+fn wait_loops(ram: &[u8], executed: &BTreeSet<u32>) -> Vec<WaitLoop> {
+    polls(ram, executed)
+        .into_iter()
+        .filter_map(|(found, from)| from.is_none().then_some(found))
+        .collect()
 }
 
 const RA: u8 = 31;
@@ -800,6 +811,9 @@ pub struct Split {
     /// The wait loops found, with the instructions each ran.
     pub loops: Vec<(WaitLoop, u64)>,
     pub named: Vec<Named>,
+    /// Polls with an external reentry, its source PC, and instructions
+    /// still classified as work after automatic and explicit waits.
+    pub reentered: Vec<(WaitLoop, u32, u64)>,
 }
 
 /// Split the instructions `counts` holds (per 4-byte word or 16-byte line,
@@ -826,7 +840,12 @@ pub fn split(
     let executed = executed(counts.keys().copied(), unit);
     let mut wait = HashMap::new();
     let mut loops = Vec::new();
-    for found in wait_loops(ram, &executed) {
+    let mut open = Vec::new();
+    for (found, reentry) in polls(ram, &executed) {
+        if let Some(from) = reentry {
+            open.push((found, from));
+            continue;
+        }
         let body = units(&mut found.body.iter().copied());
         let count = body.iter().map(|&at| on(at)).sum();
         for at in body {
@@ -870,7 +889,22 @@ pub fn split(
             called,
         });
     }
-    Ok(Split { wait, loops, named })
+    let reentered = open
+        .into_iter()
+        .map(|(found, from)| {
+            let work = units(&mut found.body.iter().copied())
+                .into_iter()
+                .map(|at| on(at) - wait.get(&at).copied().unwrap_or(0))
+                .sum();
+            (found, from, work)
+        })
+        .collect();
+    Ok(Split {
+        wait,
+        loops,
+        named,
+        reentered,
+    })
 }
 
 #[cfg(test)]
@@ -1371,6 +1405,32 @@ mod tests {
             .map(|&(start, end)| (BASE + 4 * start, BASE + 4 * end))
             .collect();
         split(&ram, &counts, unit, &ranges).expect("the ranges ran")
+    }
+
+    #[test]
+    fn a_rare_reentry_is_visible_without_changing_work_counts() {
+        let mut rows = [
+            (0, lw(AT, A0, 0), 1000),
+            (1, NOP, 1000),
+            (2, beq(AT, 0, to(2, 0)), 1000),
+            (3, NOP, 1000),
+            (4, addiu(A0, A0, 4), 1),
+            (5, j(0), 1),
+            (6, NOP, 1),
+        ];
+        for unit in [4, 16] {
+            let split = split_at(&rows, unit, &[]);
+            assert!(split.wait.is_empty());
+            assert_eq!(split.reentered.len(), 1);
+            let (poll, source, work) = &split.reentered[0];
+            assert_eq!((poll.start, *source, *work), (BASE, BASE + 20, 4000));
+            let named = split_at(&rows, unit, &[(0, 4)]);
+            assert_eq!(named.reentered[0].2, 0);
+        }
+        rows[5].2 = 0;
+        let closed = split_at(&rows, 4, &[]);
+        assert!(closed.reentered.is_empty());
+        assert_eq!(closed.loops[0].1, 4000);
     }
 
     #[test]

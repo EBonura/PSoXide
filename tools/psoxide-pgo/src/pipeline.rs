@@ -1334,6 +1334,15 @@ fn split_work(
             );
         }
     }
+    for (poll, from, work) in &split.reentered {
+        if *work > 0 && work * 1000 >= span_instructions {
+            eprintln!(
+                "psoxide-pgo: poll {:#010x}..{:#010x} counted as work ({:.2}% of instructions): \
+                 branch at {from:#010x} can reenter it ({unit}-byte counts). Check both builds before comparing work.",
+                poll.start, poll.end, percent(*work)
+            );
+        }
+    }
     for named in &split.named {
         let calls = match named.called {
             _ if named.calls == 0 => String::new(),

@@ -748,7 +748,11 @@ one, holds an inner loop, or branches on a register it carries round in any
 other way is work. The rule and its tests are in `src/work.rs`. Everything
 else is work, interrupt handlers included. Each wait loop above 0.1% of the
 span's instructions is listed on stderr, so a new game's first run can be
-checked against its source.
+checked against its source. At the same threshold, a poll counted as work
+because later code can jump back into it is reported with the branch address.
+A rare recovery path can change this classification between runs. With
+16-byte counts the branch may merely share an executed line. Check word
+counts and both disassemblies before comparing active cycles.
 
 The rule reads a site the hazard patcher rerouted as the instruction it
 replaced: `j TRAMP` into `bXX +3 ; nop ; j NEXT ; nop ; j T ; nop` is the
