@@ -9,7 +9,7 @@
     {
       "name": "psx-io",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/crates/psx-io",
-      "purpose": "Volatile MMIO primitives for target code, plus the CD-ROM command surface."
+      "purpose": "Volatile MMIO primitives for target code, plus the CD-ROM command surface and the lookup of a file on the disc by name (`psx_io::iso`)."
     },
     {
       "name": "psx-gpu",
@@ -144,7 +144,17 @@
     {
       "name": "psx-fmv",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/crates/psx-fmv",
-      "purpose": "FMV playback building blocks: STR sector demux, BS v2 bitstream to MDEC run-length decode, MDEC upload/decode via DMA0/DMA1 (guest only), ISO9660 root-file lookup."
+      "purpose": "FMV playback building blocks: STR sector demux, BS v2 bitstream to MDEC run-length decode, MDEC upload/decode via DMA0/DMA1 (guest only)."
+    },
+    {
+      "name": "psx-core",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/crates/psx-core",
+      "purpose": "The scene core: the resident code at 0x801FDF00..0x801FFF00 that owns the CD drive, the scene table, scene and program switches and the handoff block while one program on a disc hands over to the next; programs embed its prebuilt image (feature `link`) and call its fixed jump-table slots."
+    },
+    {
+      "name": "psx-scene-abi",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/crates/psx-scene-abi",
+      "purpose": "The scene core's fixed layout shared by the guest, the disc tools, the post-link checks and the harness: core window, handoff block, slot addresses and the `SCENES.TBL` wire format."
     }
   ],
   "examples": [
@@ -181,7 +191,12 @@
     {
       "name": "pollbench",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/pollbench",
-      "shows": "Cycles one synchronous controller poll costs: port 1, an empty port 2, both."
+      "shows": "Cycles one `Controllers` poll costs: port 1, an empty port 2, both."
+    },
+    {
+      "name": "hello-splash",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-splash",
+      "shows": "The boot splash at every brightness step, then with another line; the frame-identity and size harness for `psx-splash`."
     },
     {
       "name": "hello-gte",
@@ -221,7 +236,7 @@
     {
       "name": "hello-present",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-present",
-      "shows": "psx-rt's queued display flip, held until the frame's closing GP0(1Fh) sets GPUSTAT bit 24 (`arm_draw_done`, `end_with_draw_done`, `signal_draw_done`)."
+      "shows": "Frames drawn through the GP0 port and handed to `psx_rt::present::Presenter::present_drawn`, mixed with chain frames: each flips once, only after its closing GP0(1Fh) set GPUSTAT bit 24, never sooner than the cap."
     },
     {
       "name": "hello-diag",
@@ -236,7 +251,12 @@
     {
       "name": "hello-present-queue",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-present-queue",
-      "shows": "psx-rt's VBlank-kicked present queue: whole frames published as one chain each, preamble and HUD recorded with `psx_io::gpu::start_recording_raw`, kicked and flipped by the VBlank handler."
+      "shows": "The one present path (`psx_rt::present`, [PRESENT](https://github.com/EBonura/PSoXide/tree/main/sdk/docs/PRESENT.md)) at 60, 30 and 20 fps and under a varying load, frames of one chain and of two, each frame's kick and flip checked edge by edge from a VBlank hook (`make hello-present-queue-gate`)."
+    },
+    {
+      "name": "hello-present-cd",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-present-cd",
+      "shows": "The one present path while the drive delivers sectors (polled reads and a `psx-cdstream` stream) and across instruction-cache flushes, against the same reads with presenting off (`make hello-present-cd-gate`)."
     },
     {
       "name": "hello-fmv",
@@ -256,12 +276,17 @@
     {
       "name": "hello-asmprobe",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-asmprobe",
-      "shows": "Differential test and cycle benchmark for the hand-scheduled kernels (`psx-gpu` and `psx-math` `asm-kernels`): bit-identical against the portable definition on random and edge inputs, then timed; prints `ASMPROBE PASS` or `FAIL` and `BENCH` lines."
+      "shows": "Differential test and cycle benchmark for the the console's tagged-stream link loop (`psx-gpu`) and the hand-scheduled `clip_lanes8_plane` kernel (`psx-math`): bit-identical against their portable definitions on random and edge inputs, then timed; prints `ASMPROBE PASS` or `FAIL` and `BENCH` lines."
     },
     {
       "name": "hello-pack",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-pack",
       "shows": "`psx_pack::cd` smoke test: streams raw and compressed WORLD.PAK chunks off the disc and checks them."
+    },
+    {
+      "name": "pack-bench",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/pack-bench",
+      "shows": "Times `psx_pack::cd`'s load paths (`load_chunk` per chunk against `find_entry_bounced` plus `load_run`) on a real level change from a game's WORLD.PAK, and checks every chunk's FNV."
     },
     {
       "name": "hello-cdstream",
@@ -274,9 +299,59 @@
       "shows": "`psx_cdstream::drain` popping sectors from the CD interrupt while the polled reader runs: one read, a partial last sector, thirty back-to-back reads, a cancel and the watchdog, every byte checked (`make hello-cddrain-disc`, `make hello-cddrain-gate`)."
     },
     {
+      "name": "hello-cdsingle",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-cdsingle",
+      "shows": "`psx_cdstream::single`, the transport for one request at a time: a second request refused while one runs, the cheap progress counter under a main loop that looks every six VBlanks, a cancel, a park with the submissions counter, an exact byte bound, the CD source open only while busy with a polled read between requests, a hand-off of the controller to polled code, and an unreadable sector (`make hello-cdsingle-disc`, `make hello-cdsingle-gate`)."
+    },
+    {
+      "name": "hello-cdchunk",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-cdchunk",
+      "shows": "The smallest user of `psx_cdstream::single` and the size probe of a game that streams one chunk at a time: a chunk with an exact byte bound, a cancel, and a polled read, with no screen output (`make hello-cdchunk-disc`, `make hello-cdchunk-gate`)."
+    },
+    {
+      "name": "hello-cdlean",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-cdlean",
+      "shows": "The smallest transport, `psx_cdstream::lean` (no counters, no tickets): a chunk with an exact byte bound looked at every six VBlanks, a refused second submit, a cancel, and a polled read, with no screen output (`make hello-cdlean-disc`, `make hello-cdlean-gate`)."
+    },
+    {
+      "name": "hello-cdcount",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-cdcount",
+      "shows": "`psx_cdstream::counted`, the lean transport plus the handler's sector count: the count read while a request is in flight (every announced sector already in the destination), an exact byte bound, a park, a cancel read as `Failed` with error 0, an unreadable sector with its failure code, and a polled read, gated on real, mister and mister with `gpu-irq=never` (`make hello-cdcount-disc`, `make hello-cdcount-gate`)."
+    },
+    {
       "name": "hello-cdpause",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-cdpause",
       "shows": "The console's two-response Pause against `SectorReader::stop_proved`: the second response 1.2 to 3.9 million clocks after the first, a Pause refused during a seek and sent again (`make hello-cdpause-disc`, `make hello-cdpause-gate`; needs an emulator with the silicon Pause model)."
+    },
+    {
+      "name": "hello-scene",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-scene",
+      "shows": "Two programs and two overlays on the scene core: in-RAM scene switches, overlay loads and evictions and a program switch, each checked against the handoff block (`hello-scene: B PASS`)."
+    },
+    {
+      "name": "hello-boot",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-boot",
+      "shows": "A program on the scene core with boot-only memory: the splash and the film player run from `.boot`, then the program writes over that memory and draws again, proving nothing resident was placed there."
+    },
+    {
+      "name": "hello-core-overlay",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-core-overlay",
+      "shows": "A fixed-address overlay of a program on the core (`psoxide-overlay.ld`, `psx-exe --overlay`), loaded, written over and loaded again: volatile, tail and hosted overlays reload, a swap overlay reports STALE."
+    },
+    {
+      "name": "hello-modular",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-modular",
+      "shows": "A member disc of two programs on the core whose scenes declare the images they need (`needs=`): carried, service, volatile, tailed and hosted overlays, alone or nested under a launcher; its soak switches between the programs hundreds of times; each program prints its entry state (the scene-core gate, `tools/scene_core_gate.sh`)."
+    },
+    {
+      "name": "hello-called",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-called",
+      "shows": "A program that calls another program twice and gets its machine back: the called one is built with psx-rt's `called-program`, so its `_start` returns and its entry state leaves the caller's VRAM, display and CD mixer alone (Hollow Knight's intro blob; the scene-core gate)."
+    },
+    {
+      "name": "hello-anchor",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-anchor",
+      "shows": "A title, a load after Start (20 or 50 VBlanks, feature `long-load`) and a Cross counted from the load's end: the speed window anchored after presses, where the post-anchor press lands on the same frame whatever the load's length (tools/anchor_tape_gate.sh, in the scene-core gate)."
     },
     {
       "name": "hello-flipcap",
@@ -297,6 +372,11 @@
       "name": "hello-i64probe",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-i64probe",
       "shows": "Runs software 64-bit multiply/divide/modulo on the target and checks the results; covers psx-rt's `__divdi3`/`__moddi3` overrides."
+    },
+    {
+      "name": "hello-fnv",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-fnv",
+      "shows": "`psx_pack::Fnv32` (`update`, `update_bulk`, `push`, `fnv1a32`) against plain FNV-1a on the target, for every length 0..=67 at every alignment and every two- and three-way split; prints `FNV PASS` or `FNV FAIL`."
     },
     {
       "name": "hello-icache",
