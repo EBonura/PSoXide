@@ -213,14 +213,29 @@ fn every_key_byte_count_is_either_rejected_or_decodes_without_overflow() {
         assert!(key_bytes <= 4, "{key_bytes} key bytes must be rejected");
         accepted += 1;
         let mut out = [Affine::ZERO; N_BONES];
-        // Up to 131,075 (about 512 source frames), the longest position the
-        // decoder's `position * factor` multiply holds in 32 bits.
-        for pos in [0, 1, 255, 256, 4 * 256, 100_000, 131_075] {
+        for pos in [0, 1, 255, 256, 4 * 256, 100_000, 131_076, 131_077, u32::MAX] {
             model.decode(0, pos, &mut out);
         }
     }
     // The two-byte blob itself is among the accepted counts.
     assert!(accepted >= 1);
+}
+
+#[test]
+fn both_decoders_hold_the_final_pose_past_the_product_boundary() {
+    for packed in [false, true] {
+        let model = new(build_blob_keys(packed).0).expect("well-formed blob");
+        let mut tail = [Affine::ZERO; N_BONES];
+        model.decode(0, (u32::from(SEGMENTS) + 1) * 256, &mut tail);
+        for pos in [131_076, 131_077, u32::MAX] {
+            let mut out = [Affine::ZERO; N_BONES];
+            model.decode(0, pos, &mut out);
+            for k in 0..N_BONES {
+                assert_eq!(out[k].r, tail[k].r, "packed={packed} pos={pos} bone={k}");
+                assert_eq!(out[k].t, tail[k].t, "packed={packed} pos={pos} bone={k}");
+            }
+        }
+    }
 }
 
 #[test]

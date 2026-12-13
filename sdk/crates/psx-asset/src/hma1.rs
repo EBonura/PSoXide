@@ -30,6 +30,7 @@
 #![allow(missing_docs, clippy::needless_range_loop)]
 
 use core::ptr;
+use psx_math::WideU;
 
 pub const RATE_COUNT: usize = 7;
 const CLIP_HEADER: usize = 4 + 2 * RATE_COUNT * 2;
@@ -182,6 +183,20 @@ impl Packed {
     }
 }
 
+/// Q8 position times a 16-bit Q15 rate gives a Q23 product. The integer
+/// part fits in 25 bits even when the scaled Q8 position would need 33.
+/// One unsigned multiply supplies the index and the fraction in bits 15..22.
+#[inline(always)]
+fn segment_position(s: usize, factor: u32, pos_q8: u32) -> (usize, i32, usize) {
+    let product = WideU::mul(pos_q8, factor);
+    let i = product.shr_u32(23) as usize;
+    if i >= s {
+        (s.saturating_sub(1), 256, s + 1)
+    } else {
+        (i, ((product.low() >> 15) & 255) as i32, s + 1)
+    }
+}
+
 /// Segment index, Q8 fraction and key count of rate `r` for the clip at
 /// `off`: the position maps to each rate with one multiply.
 #[inline(never)]
@@ -191,13 +206,7 @@ unsafe fn seg(d: *const u8, off: usize, r: usize, pos_q8: u32) -> (usize, i32, u
     unsafe {
         let s = u16_at(d, off + 4 + r * 2) as usize;
         let factor = u16_at(d, off + 4 + RATE_COUNT * 2 + r * 2);
-        let sp = (pos_q8 * factor) >> 15;
-        let i = (sp >> 8) as usize;
-        if i >= s {
-            (s.saturating_sub(1), 256, s + 1)
-        } else {
-            (i, (sp & 255) as i32, s + 1)
-        }
+        segment_position(s, factor, pos_q8)
     }
 }
 
@@ -244,7 +253,7 @@ unsafe fn packed_rot_keys(
 }
 
 /// [`seg`] forced in line, with halfword loads, for [`Model::decode_packed`].
-/// `seg` stays as it was for [`Model::decode_unpacked`].
+/// [`Model::decode_unpacked`] uses byte loads because its header may be unaligned.
 #[inline(always)]
 unsafe fn seg_inline(d: *const u8, off: usize, r: usize, pos_q8: u32) -> (usize, i32, usize) {
     // SAFETY: as in `seg`; a packed clip's header is at an even address
@@ -252,13 +261,7 @@ unsafe fn seg_inline(d: *const u8, off: usize, r: usize, pos_q8: u32) -> (usize,
     unsafe {
         let s = u16_even(d, off + 4 + r * 2) as usize;
         let factor = u16_even(d, off + 4 + RATE_COUNT * 2 + r * 2);
-        let sp = (pos_q8 * factor) >> 15;
-        let i = (sp >> 8) as usize;
-        if i >= s {
-            (s.saturating_sub(1), 256, s + 1)
-        } else {
-            (i, (sp & 255) as i32, s + 1)
-        }
+        segment_position(s, factor, pos_q8)
     }
 }
 
@@ -968,6 +971,37 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use core::f64::consts::FRAC_1_SQRT_2;
+
+    #[test]
+    fn segment_position_matches_wide_reference() {
+        for factor in [0u32, 1, 0x0800, 0x4000, 0x7fff, 0x8000, 0xffff] {
+            for pos in [
+                0,
+                255,
+                256,
+                131_071,
+                131_072,
+                131_076,
+                131_077,
+                0x8000_8001,
+                u32::MAX,
+            ] {
+                let scaled = (u64::from(pos) * u64::from(factor)) >> 15;
+                for segments in [0usize, 1, 512, 513, 65_535] {
+                    let expected = if scaled >= (segments as u64) * 256 {
+                        (segments.saturating_sub(1), 256, segments + 1)
+                    } else {
+                        ((scaled / 256) as usize, (scaled % 256) as i32, segments + 1)
+                    };
+                    assert_eq!(
+                        super::segment_position(segments, factor, pos),
+                        expected,
+                        "segments={segments}, factor={factor}, pos={pos}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Q12 rotation matrix of a unit quaternion given as floats (the
     /// standard formula, in f64, normalised first).
