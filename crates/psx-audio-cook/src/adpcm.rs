@@ -28,7 +28,9 @@
 //! which ignores history, so it decodes identically on the first pass and
 //! on every wrap (no click at the seam).
 
-use psx_hw::adpcm::{nearest_nibble as nearest, pack_block, predict, quantise_block, reconstruct};
+use psx_hw::adpcm::{
+    nearest_nibble as nearest, pack_block, predict, reconstruct, try_quantise_block,
+};
 /// Bytes per ADPCM block, samples per block and the SPU's prediction filters `(s1, s2)` in Q6:
 /// the model every encoder shares, in `psx_hw::adpcm` (it is `no_std`, so guest synthesisers use
 /// the same table and quantiser).
@@ -114,17 +116,24 @@ impl Block {
     }
 }
 
-fn greedy(x: &[i32; BLOCK_SAMPLES], state: (i32, i32), filter: usize, shift: u32) -> Block {
+fn greedy(
+    x: &[i32; BLOCK_SAMPLES],
+    state: (i32, i32),
+    filter: usize,
+    shift: u32,
+    limit: i64,
+) -> Option<Block> {
     let mut err = 0i64;
-    let (nib, end) = quantise_block(x, state, filter, shift, |d| {
-        err += i64::from(d) * i64::from(d)
-    });
-    Block {
+    let (nib, end) = try_quantise_block(x, state, filter, shift, |d| {
+        err += i64::from(d) * i64::from(d);
+        err < limit
+    })?;
+    Some(Block {
         header: ((filter as u8) << 4) | shift as u8,
         nib,
         end,
         err,
-    }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -186,15 +195,34 @@ fn trellis(
     }
 }
 
-fn best_greedy(x: &[i32; BLOCK_SAMPLES], state: (i32, i32), filters: &[usize]) -> Vec<Block> {
-    let mut all = Vec::with_capacity(filters.len() * 13);
+/// The caller only refines the first `keep` blocks. Visit headers in
+/// ascending order so a tie can never displace the current worst score.
+fn best_greedy(
+    x: &[i32; BLOCK_SAMPLES],
+    state: (i32, i32),
+    filters: &[usize],
+    keep: usize,
+    ranked: &mut Vec<Block>,
+) {
+    ranked.clear();
+    let mut limit = i64::MAX;
     for &filter in filters {
         for shift in 0..=12 {
-            all.push(greedy(x, state, filter, shift));
+            if let Some(b) = greedy(x, state, filter, shift, limit) {
+                let index = ranked.partition_point(|r| r.err <= b.err);
+                if ranked.len() == keep {
+                    ranked.pop();
+                }
+                ranked.insert(index, b);
+                if ranked.len() == keep {
+                    limit = ranked[keep - 1].err;
+                    if limit == 0 {
+                        return;
+                    }
+                }
+            }
         }
     }
-    all.sort_by_key(|b| (b.err, b.header));
-    all
 }
 
 fn block_at(samples: &[i32], index: usize) -> [i32; BLOCK_SAMPLES] {
@@ -215,6 +243,13 @@ pub fn encode(samples: &[i16], loop_block: Option<usize>, opts: &EncodeOptions) 
     let all_filters = [0usize, 1, 2, 3, 4];
     let mut out = Vec::with_capacity(blocks * BLOCK_BYTES);
     let mut state = (0i32, 0i32);
+    let keep = if opts.effort == Effort::Greedy {
+        1
+    } else {
+        opts.refine.clamp(1, all_filters.len() * 13)
+    };
+    let mut ranked = Vec::with_capacity(keep);
+    let mut ahead = Vec::new();
     for b in 0..blocks {
         let target = block_at(&x, b);
         let filters: &[usize] = if Some(b) == loop_block {
@@ -222,13 +257,12 @@ pub fn encode(samples: &[i16], loop_block: Option<usize>, opts: &EncodeOptions) 
         } else {
             &all_filters
         };
-        let ranked = best_greedy(&target, state, filters);
+        best_greedy(&target, state, filters, keep, &mut ranked);
         let chosen = match opts.effort {
             Effort::Greedy => ranked[0],
             Effort::Trellis => {
                 let mut refined: Vec<Block> = ranked
                     .iter()
-                    .take(opts.refine.max(1))
                     .map(|g| {
                         let t = trellis(
                             &target,
@@ -257,11 +291,8 @@ pub fn encode(samples: &[i16], loop_block: Option<usize>, opts: &EncodeOptions) 
                         .iter()
                         .take(opts.lookahead)
                         .min_by_key(|c| {
-                            (
-                                c.err + best_greedy(&next, c.end, next_filters)[0].err,
-                                c.err,
-                                c.header,
-                            )
+                            best_greedy(&next, c.end, next_filters, 1, &mut ahead);
+                            (c.err + ahead[0].err, c.err, c.header)
                         })
                         .expect("at least one candidate")
                 } else {
@@ -292,5 +323,46 @@ pub fn set_flags(adpcm: &mut [u8], loop_block: Option<usize>) {
             adpcm[last] |= FLAG_END | FLAG_REPEAT;
         }
         _ => adpcm[last] |= FLAG_END,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_ranking_matches_exhaustive_search() {
+        let mut ranked = Vec::new();
+        for k in 0..80 {
+            let x = std::array::from_fn(|i| match k % 5 {
+                0 => 0,
+                1 => {
+                    if i % 2 == 0 {
+                        -32768
+                    } else {
+                        32767
+                    }
+                }
+                _ => ((k * 16381 + i * 7919) % 65536) as i32 - 32768,
+            });
+            let state = (k as i32 * 277, -(k as i32) * 173);
+            for filters in [&[0, 1, 2, 3, 4][..], &[0]] {
+                let mut all = Vec::new();
+                for &f in filters {
+                    for shift in 0..=12 {
+                        all.push(greedy(&x, state, f, shift, i64::MAX).unwrap());
+                    }
+                }
+                all.sort_by_key(|b| (b.err, b.header));
+                for keep in [1, 3, 6, 13, 65] {
+                    best_greedy(&x, state, filters, keep, &mut ranked);
+                    assert_eq!(ranked.len(), keep.min(all.len()));
+                    for (b, expected) in ranked.iter().zip(&all) {
+                        assert_eq!(b.bytes(0), expected.bytes(0));
+                        assert_eq!((b.err, b.end), (expected.err, expected.end));
+                    }
+                }
+            }
+        }
     }
 }

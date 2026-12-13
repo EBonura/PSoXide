@@ -97,6 +97,27 @@ pub fn quantise_block<S: Copy + Into<i32>>(
     shift: u32,
     mut error: impl FnMut(i32),
 ) -> ([u8; BLOCK_SAMPLES], (i32, i32)) {
+    try_quantise_block(x, state, filter, shift, |d| {
+        error(d);
+        true
+    })
+    .expect("the callback always continues")
+}
+
+/// As [`quantise_block`], with early termination for bounded searches.
+/// Return false from the error callback to discard a candidate immediately.
+///
+/// # Panics
+///
+/// If `filter` is not below five.
+#[inline(always)]
+pub fn try_quantise_block<S: Copy + Into<i32>>(
+    x: &[S; BLOCK_SAMPLES],
+    state: (i32, i32),
+    filter: usize,
+    shift: u32,
+    mut keep: impl FnMut(i32) -> bool,
+) -> Option<([u8; BLOCK_SAMPLES], (i32, i32))> {
     let f = FILTERS[filter];
     let (mut s1, mut s2) = state;
     let mut nib = [0u8; BLOCK_SAMPLES];
@@ -106,13 +127,15 @@ pub fn quantise_block<S: Copy + Into<i32>>(
         let target: i32 = x[i].into();
         let q = nearest_nibble(target - p, shift);
         let v = reconstruct(q, shift, p);
-        error(target - v);
+        if !keep(target - v) {
+            return None;
+        }
         nib[i] = (q & 0xf) as u8;
         s2 = s1;
         s1 = v;
         i += 1;
     }
-    (nib, (s1, s2))
+    Some((nib, (s1, s2)))
 }
 
 /// The nibble (`-8..=7`) for `residual` at `shift` when ties round up: `(residual + half) >> step`,
