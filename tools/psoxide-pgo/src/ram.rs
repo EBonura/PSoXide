@@ -16,6 +16,24 @@
 
 pub use psoxide_size::ram::{fits, free_ram};
 
+/// Keep the SDK's fit decision, but explain an invalid range at the call site.
+pub fn required_free(text: &str, path: &std::path::Path) -> Result<u32, String> {
+    let map = psoxide_size::map::parse(text);
+    map.heap_free().ok_or_else(|| {
+        let reason = match (map.script_value("__heap_start"), map.heap_end()) {
+            (None, _) => "has no __heap_start".to_owned(),
+            (Some(start), Some(end)) if start > end => {
+                format!(
+                    "exceeds the RAM budget by {} B (__heap_start {start:#x}, __heap_end {end:#x})",
+                    start - end
+                )
+            }
+            _ => "has no usable __heap_end".to_owned(),
+        };
+        format!("{} {reason}", path.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,6 +57,19 @@ mod tests {
         // A game linking with a smaller reserve gets it back.
         let small = MAP.replace("STACK_RESERVE = 0x8000", "STACK_RESERVE = 25600");
         assert_eq!(free_ram(&small), Some(5_500 - 256 + 0x8000 - 25_600));
+    }
+
+    #[test]
+    fn an_exact_fit_and_an_overlap_are_distinct() {
+        let path = std::path::Path::new("guest.map");
+        let exact = MAP.replace("801f6a84", "801f7f00");
+        assert_eq!(required_free(&exact, path), Ok(0));
+        let overlap = exact.replace("801f7f00", "801f7f01");
+        let error = required_free(&overlap, path).unwrap_err();
+        assert!(error.contains("exceeds the RAM budget by 1 B"), "{error}");
+        assert!(required_free("", path)
+            .unwrap_err()
+            .contains("no __heap_start"));
     }
 
     #[test]

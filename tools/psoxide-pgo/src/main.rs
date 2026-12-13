@@ -1464,8 +1464,7 @@ fn followed(order_path: &Path, map: &Path) -> Result<()> {
 /// PGO builds can step its inlining down (as `apply --ram-fallback` does).
 fn ram_report(map: &Path, floor: Option<u32>) -> Result<()> {
     let text = fs::read_to_string(map)?;
-    let free =
-        ram::free_ram(&text).ok_or_else(|| format!("{} has no __heap_start", map.display()))?;
+    let free = ram::required_free(&text, map)?;
     println!("free {free} B");
     match floor {
         Some(floor) if !ram::fits(free, floor) => Err(format!(

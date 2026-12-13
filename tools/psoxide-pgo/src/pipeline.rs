@@ -1824,8 +1824,7 @@ fn apply_within_floor(guest: &Guest, options: &Options, variant: &str) -> Result
             .map
             .as_deref()
             .ok_or("--ram-floor needs the link map, and the link wrote none")?;
-        let free = crate::ram::free_ram(&fs::read_to_string(map)?)
-            .ok_or_else(|| format!("{} has no __heap_start", map.display()))?;
+        let free = crate::ram::required_free(&fs::read_to_string(map)?, map)?;
         tried.push(format!("{candidate}: {free} B"));
         if crate::ram::fits(free, floor) {
             let record = format!(
@@ -2607,12 +2606,7 @@ fn link_report(output: &str) -> (Option<u32>, Option<String>) {
 /// differ the figures are named and the map's is used.
 fn rung_free(printed: Option<u32>, map: &Path) -> Result<u32> {
     let measured = match fs::read_to_string(map) {
-        Ok(text) => Some(crate::ram::free_ram(&text).ok_or_else(|| {
-            format!(
-                "{} has no __heap_start, so it is no psoxide.ld link",
-                map.display()
-            )
-        })?),
+        Ok(text) => Some(crate::ram::required_free(&text, map)?),
         Err(_) => None,
     };
     match (measured, printed) {
@@ -2678,8 +2672,7 @@ impl Rig for GameRig<'_> {
                     .map
                     .as_deref()
                     .ok_or("the ladder needs the link map")?;
-                let free = crate::ram::free_ram(&fs::read_to_string(map)?)
-                    .ok_or_else(|| format!("{} has no __heap_start", map.display()))?;
+                let free = crate::ram::required_free(&fs::read_to_string(map)?, map)?;
                 let code = {
                     use std::hash::{Hash, Hasher};
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
