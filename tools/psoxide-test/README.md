@@ -290,7 +290,9 @@ One command searches every game's I-cache layout, the same way for every game:
 2. The seed: the committed layout when it places on that link, else greedy counts
    (`psoxide-pgo layout`) from the same replays as the traces.
 3. On the first-link disc, collect one fetch trace for each `[[speed]]` window except holdouts,
-   plus each `[[trace]]` window. A trace can run on `launch_args` alone with `polls` and no tape.
+   plus each `[[trace]]` window. Frontends with `--profile-start-poll` start the trace and
+   optional word counts together in one run. Older frontends first run a locating replay.
+   A trace can run on `launch_args` alone with `polls` and no tape.
 4. `psoxide-pgo search` (the game's pin) over them, written over the layout file; the log must
    show the conflict search and the file a `method conflict passes N` stamp.
 5. The relink, its `order` check, and an independent proof: the order `place` gives the first

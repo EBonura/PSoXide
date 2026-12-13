@@ -11,8 +11,8 @@
 //!    by `psoxide-pgo layout` from the same replays as the traces (per-word counts of every window).
 //! 3. **Traces.** One fetch trace per window of the build: its non-holdout `[[speed]]` rows and its
 //!    `[[trace]]` rows, resolved exactly as the speed stage resolves them (anchor, anchored tape,
-//!    located polls), on the first-link disc. A short replay finds the route tick of the window's
-//!    first poll, then the traced replay runs to its last poll.
+//!    located polls), on the first-link disc. Profile from the first qualifying poll in one
+//!    replay when supported. Older frontends need a short locating replay first.
 //! 4. **Search.** `psoxide-pgo search` (the game's pinned psoxide-pgo) over every window and
 //!    weight, written over the layout file. The log must show the conflict search and the file
 //!    its stamp (`method conflict passes N`).
@@ -272,6 +272,19 @@ fn one(
     );
 
     // 3. One fetch trace (and per-word counts when the seed needs them) per window.
+    let help = util::run_logged(
+        &[path(&frontend), "launch".into(), "--help".into()],
+        &ctx.repo,
+        &ctx.child_env(&ctx.work.join("guest-stage")),
+        &dir.join("frontend-help.log"),
+        Some(15),
+    )
+    .map_err(|e| fail("frontend", e))?;
+    let by_poll = help.code == 0 && supports_poll_start(&help.output);
+    facts.insert(
+        format!("layout/{name}/trace_start"),
+        if by_poll { "poll" } else { "located tick" }.into(),
+    );
     let mut traces = Vec::new();
     let mut words = Vec::new();
     for w in ctx.game.layout_windows(name) {
@@ -293,6 +306,7 @@ fn one(
             polls,
             &dir,
             need_words,
+            by_poll,
         )
         .map_err(|e| fail(&format!("{} trace", w.name), e))?;
         println!(
@@ -668,7 +682,23 @@ struct Traced {
     words: Option<PathBuf>,
 }
 
-/// Locate the window's first poll, then trace it (and count its words when `words`).
+fn supports_poll_start(help: &str) -> bool {
+    help.split(|c: char| c.is_whitespace() || c == ',')
+        .any(|flag| flag == "--profile-start-poll")
+}
+
+fn trace_start_args(poll: u32, located: Option<u64>, words: bool) -> Vec<String> {
+    let Some(tick) = located else {
+        return vec!["--profile-start-poll".into(), poll.to_string()];
+    };
+    let mut args = vec!["--fetch-trace-start-route-tick".into(), tick.to_string()];
+    if words {
+        args.extend(["--pc-line-start-route-tick".into(), tick.to_string()]);
+    }
+    args
+}
+
+/// Trace a window and optionally collect its per-word counts.
 #[allow(clippy::too_many_arguments)]
 fn trace(
     ctx: &Ctx<'_>,
@@ -679,6 +709,7 @@ fn trace(
     polls: [u32; 2],
     dir: &Path,
     words: bool,
+    by_poll: bool,
 ) -> Result<Traced, String> {
     let wdir = dir.join("trace").join(&w.name);
     std::fs::create_dir_all(&wdir).map_err(|e| format!("create {}: {e}", wdir.display()))?;
@@ -705,39 +736,43 @@ fn trace(
         argv
     };
     let env = ctx.child_env(&ctx.work.join("guest-stage"));
-    let route = wdir.join("locate.csv");
-    let mut locate = base(polls[0] + LOCATE_MARGIN);
-    locate.extend(["--route-log".into(), path(&route)]);
-    let log = wdir.join("locate.log");
-    let done = ctx.machine("emu", || {
-        util::run_logged(&locate, &ctx.repo, &env, &log, None)
-    })?;
-    if done.code != 0 {
-        return Err(format!(
-            "the locating replay exited {}; log {}",
-            done.code,
-            log.display()
-        ));
-    }
-    let text =
-        std::fs::read_to_string(&route).map_err(|e| format!("read {}: {e}", route.display()))?;
-    let start = route_tick_at(&text, polls[0])?;
+    let route = wdir.join("route.csv");
+    let read_start = || {
+        let text = std::fs::read_to_string(&route)
+            .map_err(|e| format!("read {}: {e}", route.display()))?;
+        route_tick_at(&text, polls[0])
+    };
+    let located = if by_poll {
+        None
+    } else {
+        let mut locate = base(polls[0].saturating_add(LOCATE_MARGIN));
+        locate.extend(["--route-log".into(), path(&route)]);
+        let log = wdir.join("locate.log");
+        let done = ctx.machine("emu", || {
+            util::run_logged(&locate, &ctx.repo, &env, &log, None)
+        })?;
+        if done.code != 0 {
+            return Err(format!(
+                "the locating replay exited {}; log {}",
+                done.code,
+                log.display()
+            ));
+        }
+        Some(read_start()?)
+    };
     let out = dir.join("trace").join(format!("{}.trace", w.name));
     let counts = dir.join("trace").join(format!("{}.words", w.name));
     let mut traced = base(polls[1]);
-    traced.extend([
-        "--fetch-trace-log".into(),
-        path(&out),
-        "--fetch-trace-start-route-tick".into(),
-        start.to_string(),
-    ]);
+    traced.extend(["--fetch-trace-log".into(), path(&out)]);
+    if by_poll {
+        traced.extend(["--route-log".into(), path(&route)]);
+    }
+    traced.extend(trace_start_args(polls[0], located, words));
     if words {
         traced.extend([
             "--pc-log-words".into(),
             "--pc-line-log".into(),
             path(&counts),
-            "--pc-line-start-route-tick".into(),
-            start.to_string(),
         ]);
     }
     let log = wdir.join("trace.log");
@@ -754,6 +789,10 @@ fn trace(
     if std::fs::metadata(&out).map_or(true, |m| m.len() == 0) {
         return Err(format!("empty trace; log {}", log.display()));
     }
+    let start = match located {
+        Some(tick) => tick,
+        None => read_start()?,
+    };
     Ok(Traced {
         start,
         trace: out,
@@ -787,6 +826,31 @@ fn owned(args: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_and_optional_word_counts_share_one_boundary() {
+        assert!(supports_poll_start("  --profile-start-poll <POLL>"));
+        assert!(!supports_poll_start("--profile-start-poll-extra"));
+        for words in [true, false] {
+            assert_eq!(
+                trace_start_args(17, None, words),
+                ["--profile-start-poll", "17"]
+            );
+        }
+        assert_eq!(
+            trace_start_args(17, Some(31), true),
+            [
+                "--fetch-trace-start-route-tick",
+                "31",
+                "--pc-line-start-route-tick",
+                "31"
+            ]
+        );
+        assert_eq!(
+            trace_start_args(17, Some(31), false),
+            ["--fetch-trace-start-route-tick", "31"]
+        );
+    }
 
     const GAME: &str = r#"
 schema = 1
