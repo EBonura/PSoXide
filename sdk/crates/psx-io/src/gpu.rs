@@ -11,8 +11,8 @@ mod handoff;
 pub use handoff::set_direct_access_guard;
 pub use handoff::{
     arm_direct_access_guard, is_recording, pause_recording, run_direct_access_guard,
-    start_recording_raw, ActiveRecording, CommandRecording, RecordingOverflow, RecordingPause,
-    RECORDING_NODE_WORDS,
+    start_recording_raw, write_commands3, ActiveRecording, CommandRecording, RecordingOverflow,
+    RecordingPause, RECORDING_NODE_WORDS,
 };
 
 /// Push a drawing or VRAM command word, or one of its parameters, to the

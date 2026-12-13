@@ -99,6 +99,25 @@ fn set_slow(slow: bool) {
     unsafe { *addr_of_mut!(SLOW) = slow };
 }
 
+/// Write three consecutive GP0 words without a ready-wait.
+///
+/// The draw area and offset need only one guard check. Explicit stores avoid
+/// a stack array and loop on size-optimized MIPS. Reuse the single-word
+/// recording path so a game that records no slices need not link the slice writer.
+#[inline(always)]
+pub fn write_commands3([a, b, c]: [u32; 3]) {
+    if is_recording() {
+        write_command_slow(a);
+        write_command_slow(b);
+        write_command_slow(c);
+        return;
+    }
+    run_direct_access_guard();
+    super::write_command_unguarded(a);
+    super::write_command_unguarded(b);
+    super::write_command_unguarded(c);
+}
+
 /// The slow half of [`super::write_command`]: record the word, or run the
 /// guard before the port write. Out of line and cold, so each write site
 /// carries only the flag load and branch.

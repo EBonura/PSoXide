@@ -10,8 +10,8 @@
 //! presentation.
 #![allow(deprecated, reason = "the module implements the deprecated type")]
 
-use psx_hw::gpu::{gp0, gp1};
-use psx_io::gpu::{write_command, write_display_control};
+use psx_hw::gpu::gp1;
+use psx_io::gpu::write_display_control;
 
 /// Tracks display-start between two vertically stacked buffers.
 #[deprecated(note = "use `psx_gpu::display::DoubleBuffer`, whose methods take the `Gpu`")]
@@ -66,20 +66,8 @@ impl FrameBuffer {
     /// Push a display-start command for the buffer we're NOT currently
     /// drawing to -- flipping the display at the next VBlank.
     pub fn swap(&mut self) {
-        // Show the buffer we were drawing into; drain into the other.
-        let show = self.drawing;
-        self.drawing ^= 1;
-        let show_y = self.buffer_y(show);
-        write_display_control(gp1::display_start(0, show_y as u32));
-
-        // Re-set the draw-area / draw-offset to match the new target buffer.
-        let target_y = self.buffer_y(self.drawing);
-        write_command(gp0::draw_area_top_left(0, target_y as u32));
-        write_command(gp0::draw_area_bottom_right(
-            (self.width - 1) as u32,
-            (target_y + self.height - 1) as u32,
-        ));
-        write_command(gp0::draw_offset(0, target_y as i32));
+        write_display_control(self.begin_deferred_swap());
+        self.apply_draw_target();
     }
 
     /// Deferred-present half of [`FrameBuffer::swap`]: switch the DRAW side
@@ -120,13 +108,7 @@ impl FrameBuffer {
     /// a busy raster never turns these three state writes into a synchronous
     /// CPU wait at the start of the next frame.
     pub fn apply_draw_target(&self) {
-        let target_y = self.buffer_y(self.drawing);
-        write_command(gp0::draw_area_top_left(0, target_y as u32));
-        write_command(gp0::draw_area_bottom_right(
-            (self.width - 1) as u32,
-            (target_y + self.height - 1) as u32,
-        ));
-        write_command(gp0::draw_offset(0, target_y as i32));
+        crate::gpu::write_draw_target(self.buffer_y(self.drawing), self.width, self.height);
     }
 
     /// Clear the back-buffer (the one currently being drawn to) to `(r, g, b)`.
