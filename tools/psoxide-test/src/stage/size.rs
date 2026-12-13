@@ -12,6 +12,12 @@ use crate::util::{self, Key};
 pub fn measure(map_text: &str) -> Result<SizeBase, String> {
     let map = psoxide_size::map::parse(map_text);
     let ram = psoxide_size::ram::read(&map);
+    if let Some(bytes) = ram.headroom().filter(|&n| n < 0) {
+        return Err(format!(
+            "image exceeds the linker heap boundary by {} B",
+            -bytes
+        ));
+    }
     let free = ram.free;
     Ok(SizeBase {
         text: ram.text_total,
@@ -156,7 +162,7 @@ fn one(ctx: &Ctx<'_>, size: &crate::game::Size) -> Result<(Outcome, bool), Strin
     let map = size.map_path(ctx.game, &ctx.repo).ok_or("no map")?;
     let mut key = Key::new("size");
     // Earlier receipts counted reserved module pools as free heap.
-    key.part("heap accounting", "linker-end-v2");
+    key.part("heap accounting", "linker-end-v3");
     key.file("map", &map)?;
     let base = ctx
         .baseline
@@ -347,6 +353,22 @@ mod tests {
 80010100 80010100       10     4         a.o:(.text.k)
 80010100 80010100       10     1                 game::k
 ";
+
+    #[test]
+    fn an_overrun_cannot_be_blessed_as_an_unmeasured_heap() {
+        let text = format!("{OLD_MAP}801d9000 801d9000        0     1 __heap_start = .\n801d9000 801d9000        0     1 __heap_end = 0x801d8f00\n");
+        assert_eq!(
+            measure(&text).unwrap_err(),
+            "image exceeds the linker heap boundary by 256 B"
+        );
+        assert_eq!(
+            measure(&text.replace("0x801d8f00", "0x801d9000"))
+                .unwrap()
+                .free,
+            Some(0)
+        );
+        assert_eq!(measure(OLD_MAP).unwrap().free, None);
+    }
 
     #[test]
     fn symdiff_names_grown_new_and_removed_functions() {
