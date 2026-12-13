@@ -328,11 +328,7 @@ impl FixedClock {
             if !self.drop_excess {
                 return false;
             }
-            let behind = now.wrapping_sub(self.next_due) / u32::from(self.rate) + 1;
-            self.stats.dropped = self.stats.dropped.saturating_add(behind);
-            self.next_due = self
-                .next_due
-                .wrapping_add(behind.wrapping_mul(u32::from(self.rate)));
+            self.advance(0, self.owed(now));
             return false;
         }
         self.consume();
@@ -350,10 +346,49 @@ impl FixedClock {
     /// Record one tick as run: advance the deadline and the counters. The
     /// caller has already decided it was due (see [`is_due`](Self::is_due)).
     pub fn consume(&mut self) {
-        self.next_due = self.next_due.wrapping_add(u32::from(self.rate));
-        self.tick = self.tick.wrapping_add(1);
-        self.frame_ticks = self.frame_ticks.saturating_add(1);
-        self.stats.ticks = self.stats.ticks.saturating_add(1);
+        self.advance(1, 0);
+    }
+
+    /// Caller has checked that the first tick is due.
+    #[inline(always)]
+    fn owed(&self, now: u32) -> u32 {
+        now.wrapping_sub(self.next_due) / u32::from(self.rate) + 1
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, count: u32, skipped: u32) {
+        self.next_due = self
+            .next_due
+            .wrapping_add((count + skipped).wrapping_mul(u32::from(self.rate)));
+        self.tick = self.tick.wrapping_add(count);
+        self.frame_ticks = u32::from(self.frame_ticks)
+            .saturating_add(count)
+            .min(u32::from(u16::MAX)) as u16;
+        self.stats.ticks = self.stats.ticks.saturating_add(count);
+        self.stats.dropped = self.stats.dropped.saturating_add(skipped);
+    }
+
+    /// Consume the remaining ticks due at a single VBlank sample and close
+    /// the frame. Returns the number consumed by this call. Equivalent to
+    /// counting `while self.due(now) {}` and calling [`Self::end_frame`].
+    ///
+    /// Use when the game runs a batch from one clock sample. Keep using
+    /// [`Self::due`] if each step reads a new time or can interrupt catch-up.
+    #[inline(always)]
+    pub fn finish_frame(&mut self, now: u32) -> u32 {
+        let mut count = 0;
+        if self.is_due(now) {
+            let owed = self.owed(now);
+            count = if self.cap == 0 {
+                owed
+            } else {
+                owed.min(u32::from(self.cap.saturating_sub(self.frame_ticks)))
+            };
+            let skipped = if self.drop_excess { owed - count } else { 0 };
+            self.advance(count, skipped);
+        }
+        self.end_frame();
+        count
     }
 
     /// Close the current frame: record how many ticks it ran and start
@@ -424,6 +459,30 @@ mod tests {
         }
         clock.end_frame();
         n
+    }
+
+    #[test]
+    fn finishing_a_batch_matches_individual_ticks_including_partial_frames() {
+        for rate in [1, 2, 3, 17, u16::MAX] {
+            let cfg = TickConfig::new(TickRate::every_vblanks(rate));
+            for config in [cfg, cfg.with_cap(3), cfg.with_interleave(4)] {
+                for partial in [0, 1, 3, 5] {
+                    let mut batch = FixedClock::new(config, u32::MAX - 3);
+                    batch.tick = u32::MAX - 2;
+                    batch.stats.ticks = u32::MAX - 3;
+                    batch.stats.dropped = u32::MAX - 10;
+                    for _ in 0..partial {
+                        batch.consume();
+                    }
+                    let mut single = batch;
+                    for delta in [u32::MAX, 0, 1, 3, 7, 101, 70_000] {
+                        let now = batch.next_due().wrapping_add(delta);
+                        assert_eq!(batch.finish_frame(now), run(&mut single, now));
+                        assert_eq!(batch, single);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
