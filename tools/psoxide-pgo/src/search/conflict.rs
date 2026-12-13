@@ -563,6 +563,32 @@ pub struct Refine {
     pub progress: bool,
 }
 
+/// Try two free cold sections when largest-first fill falls short.
+/// Index the end of the first section by bytes filled. The second must
+/// start there without padding, so we can check its alignment directly.
+/// Only refinement uses this fallback, where exact replay decides the move.
+fn exact_pair(link: &Link, pool: &Pool, used: &[bool], at: u32, want: u32) -> Option<[usize; 2]> {
+    let mut first = [usize::MAX; CACHE as usize / 4];
+    for (slot, &k) in pool.0.iter().enumerate() {
+        let size = link.sections[k].size;
+        if used[slot] || size >= want {
+            continue;
+        }
+        let start = want - size;
+        if start.is_multiple_of(4) && (at + start).is_multiple_of(link.align[k]) {
+            let prior = first[start as usize / 4];
+            if prior != usize::MAX {
+                return Some([prior, slot]);
+            }
+        }
+        let end = at.next_multiple_of(link.align[k]) - at + size;
+        if end < want && end.is_multiple_of(4) && first[end as usize / 4] == usize::MAX {
+            first[end as usize / 4] = slot;
+        }
+    }
+    None
+}
+
 /// A plan laid out with the fill of each gap kept, so a move refills only
 /// the gaps beside the function it moves and the rest of the layout stays
 /// where it was (a replay of the sets it touched then scores it).
@@ -584,7 +610,7 @@ impl Laid {
         };
         let mut at = link.start;
         for i in 0..laid.plan.hot.len() {
-            at = laid.refill(link, pool, i, at);
+            at = laid.refill(link, pool, i, at, false);
         }
         laid
     }
@@ -625,10 +651,16 @@ impl Laid {
 
     /// Fill the gap in front of entry `i` from free slots, its function
     /// starting no earlier than `at`; where its function ends.
-    fn refill(&mut self, link: &Link, pool: &Pool, i: usize, at: u32) -> u32 {
+    fn refill(&mut self, link: &Link, pool: &Pool, i: usize, at: u32, try_pair: bool) -> u32 {
         let f = self.plan.hot[i];
         let want = self.plan.target[i].wrapping_sub(at.next_multiple_of(link.align[f])) % CACHE;
-        let (slots, filled) = pool.fill(link, &self.used, at, want);
+        let (mut slots, mut filled) = pool.fill(link, &self.used, at, want);
+        if try_pair && filled < want {
+            if let Some(pair) = exact_pair(link, pool, &self.used, at, want) {
+                slots = pair.to_vec();
+                filled = want;
+            }
+        }
         for &slot in &slots {
             self.used[slot] = true;
         }
@@ -661,7 +693,7 @@ impl Laid {
             if j > i + 1 {
                 next.free(j);
             }
-            at = next.refill(link, pool, j, at);
+            at = next.refill(link, pool, j, at, j == i);
         }
         next
     }
@@ -1197,6 +1229,30 @@ mod tests {
             },
         );
         assert_eq!(three.listed, one.listed);
+    }
+
+    #[test]
+    fn refinement_reaches_a_gap_that_greedy_fill_misses() {
+        let link = link(&[32, 60, 36, 32]);
+        let traces = traces_for(
+            &link,
+            &[Event::Run {
+                pc: link.start,
+                words: 8,
+            }],
+        );
+        let pool = Pool::new(&link, &traces);
+        let plan = Plan {
+            hot: vec![0],
+            target: vec![0],
+        };
+        let laid = Laid::new(plan, &link, &pool);
+        assert_eq!(pool.fill(&link, &laid.used, link.start, 68).1, 60);
+        let moved = laid.moved(&link, &pool, 0, 68);
+        assert_eq!(moved.listed(&pool), [2, 3, 0]);
+        assert_eq!(link.realize(&moved.listed(&pool))[0], link.start + 68);
+        assert_eq!(exact_pair(&link, &pool, &moved.used, link.start, 68), None);
+        assert_eq!(exact_pair(&link, &pool, &laid.used, link.start, 64), None);
     }
 
     #[test]
