@@ -25,6 +25,33 @@ Machine-local paths (gate, frontend, ReARMed core, Redux, library, original game
 budget) live in the user config, never in the repo: `~/.config/psoxide-test/config.toml` or
 `PSOXIDE_TEST_CONFIG`; `config.example.toml` lists every key.
 
+## Fast iteration
+
+```sh
+psoxide-test plan                         # preview local quick routes without building
+psoxide-test run --journey boot --journey shop
+psoxide-test plan --changed-since HEAD
+psoxide-test run --changed-since origin/main
+```
+
+Use file stems without `.toml`. Named runs default to build and journeys and skip parsing
+unselected routes. A template name selects all its instances. Plans count local files, so
+generate build outputs first if they are missing. The built run checks each requested name.
+
+`--changed-since` keeps the regular quick checks and adds journeys whose files, tapes, card
+fixtures or golden images changed. It compares the working tree to the given commit, including
+staged changes and untracked files outside ignore rules. It can read every route to find inputs.
+Map additional repository paths to affected journeys in `psoxide-test.toml` as needed.
+
+```toml
+[journeys.impact]
+"src/inventory" = ["shop", "pickup"]
+"src/title.rs" = ["boot"]
+```
+
+These rules match whole path components. They cannot infer arbitrary code dependencies.
+Use full runs for release evidence. Full runs, bless and install reject both selectors.
+
 ## What a repo declares
 
 | Section | Says |
@@ -44,14 +71,20 @@ Unknown keys are errors. A tolerance or an exception needs its reason in the fil
 a bar by editing the file, never the baseline). Journeys say `pad` explicitly and wait on game
 state, not on time: open-loop steps are a ratchet in the baseline that only goes down.
 
-A journey file that breaks a rule (no `pad`, a disc no build writes, a golden frame, tape or card
-fixture that is not there, a raised open-loop count) fails the journeys stage of a `run`, which
-still builds and reports every stage; that journey gets no rows. `bless` refuses such a file before
-anything is built, for the journey files no build writes; a path git ignores is a build output, and
-`bless` reads those once it has built, before the host checks and the journeys. A bless that would
-raise a journey's open-loop count is refused there too: the count is read from the journey file,
-not from a run. A bless also starts no
-further journey after the first red (the ones already running finish); `run` plays every journey.
+When journeys are selected, both tiers check source files before building. A missing pad,
+undeclared disc, missing fixture or raised open-loop count can stop the run immediately.
+Generated inputs and templates are checked against the build. After the first failed journey,
+active jobs finish and unclaimed rows appear as skips, including dependent hardware models.
+Use `run --keep-going` to defer validation to the journeys stage and collect every runnable
+result. `bless` always stops on failure.
+
+Set `journey_timeout_s` in the local `[budget]` to limit each gate process (positive seconds,
+default 7200). The clock starts after a worker acquires an emulator slot. A timeout fails the
+row and leaves the gate log for diagnosis.
+
+When a shared slot directory is configured, `queue_timeout_s` limits the wait for slots
+(default 1800 seconds). An unusable directory fails the job. The timing file records
+`queue:emu` and `queue:redux` inside job durations so contention can be measured separately.
 
 ## RAM checks count only once the program has started
 
@@ -279,3 +312,29 @@ SDK main's: the `sdk` stage checks it first (`psoxide-test pin`).
 Original game files (`{input:NAME}`) enter keys by content (a git checkout by commit plus its
 dirty files). Every child the harness starts leads its own process group and is killed when its
 job returns, on a signal, or by a small reaper if the harness itself is killed.
+
+### Naming a wait loop in a speed window
+
+When the automatic wait detector misses a verified idle loop, add a declaration
+inside the existing `[[speed]]` window. For example, to name three instructions
+starting 16 bytes into a function in the build's main link map, use
+
+```toml
+wait_ranges = [{ sym = "game::poll_ready", offset = 16, bytes = 12 }]
+```
+
+Use the full symbol name from the map. Add `image = "core"` inside the inline
+table to select a named build image. Offsets default to zero. Both counts must
+be multiples of four and the length must be positive. Each span must fit in
+one unambiguous `.text` symbol. Overlapping spans fail before replay.
+
+The runner resolves addresses once per window and passes each half-open
+`--wait-range START..END` to `psoxide-pgo measure` at every offset and model.
+The classifier still checks the instructions and fails if the range never
+executes. Review the disassembly after changing the loop, especially if code
+moves within a function or overlays share addresses. A change in classified
+work alone does not establish a frame rate improvement.
+
+Run a fresh `psoxide-test bless` when adding, changing or removing declarations.
+Window identity includes the declarations. Replay receipts also include the
+resolved addresses. Windows without annotations keep their existing keys.

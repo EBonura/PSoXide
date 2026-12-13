@@ -7,6 +7,7 @@
 
 mod baseline;
 mod config;
+mod focus;
 mod game;
 mod journey;
 mod originals;
@@ -37,9 +38,16 @@ use stage::{Ctx, Tier};
 
 const USAGE: &str = "\
 usage:
+  psoxide-test run --journey NAME [--journey NAME ...] [--repo DIR]
+      build and run only the named journeys on the console model (quick tier only)
+  psoxide-test run --changed-since REV [--repo DIR]
+      include affected journeys in the quick tier
+  psoxide-test plan [--changed-since REV | --journey NAME ...] [--repo DIR]
+      preview quick journey selection from local files, without building
   psoxide-test run [--repo DIR] [--tier quick|full] [--profile install|landing] [--stage NAME]... [--all-models] [--keep-going]
       the pipeline (stages, in run order: build size host stack speed journeys cross clean); stops
-      a full tier at the first failed stage unless --keep-going; exit 0 only when every check that ran passed,
+      a full tier at the first failed stage and either tier at the first failed journey unless
+      --keep-going; exit 0 only when every check that ran passed,
       and for --tier full only when the landing verdict is complete. --profile landing (full tier
       only, needs the owner's approval before lanes use it): journeys on real only, the speed
       bar's landing slack; never installable. No --profile is install: the full tier unchanged
@@ -106,10 +114,13 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Clone)]
 struct Options {
     repo: PathBuf,
     tier: Tier,
     stages: Vec<String>,
+    journeys: Vec<String>,
+    changed_since: Option<String>,
     /// `--all-models`: play every model of every journey, none standing on `real` (audit).
     all_models: bool,
     /// `--keep-going`: play every stage even after one has failed (the old behaviour). By default
@@ -135,6 +146,8 @@ fn options(args: &[String]) -> Result<Options, String> {
         repo: std::env::current_dir().map_err(|e| e.to_string())?,
         tier: Tier::Quick,
         stages: Vec::new(),
+        journeys: Vec::new(),
+        changed_since: None,
         all_models: false,
         keep_going: false,
         keep_speed: false,
@@ -148,6 +161,8 @@ fn options(args: &[String]) -> Result<Options, String> {
         let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "--repo" => o.repo = PathBuf::from(value()?),
+            "--journey" => o.journeys.push(value()?),
+            "--changed-since" if o.changed_since.is_none() => o.changed_since = Some(value()?),
             "--all-models" => o.all_models = true,
             "--keep-going" => o.keep_going = true,
             "--keep-speed" => o.keep_speed = true,
@@ -207,9 +222,18 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
     }
     match command {
         Some("run") => {
-            let o = options(&args[1..])?;
+            let mut o = options(&args[1..])?;
             check_profile(&o, true)?;
+            if !o.journeys.is_empty() && o.stages.is_empty() {
+                o.stages.push("journeys".into());
+            }
             run(&no_rebase(o)?)
+        }
+        Some("plan") => {
+            let o = no_rebase(options(&args[1..])?)?;
+            check_profile(&o, true)?;
+            focus::plan(&o)?;
+            Ok(ExitCode::SUCCESS)
         }
         Some("bless") => bless(&no_rebase(checked(&args[1..])?)?),
         Some("lint") => lint(&no_rebase(checked(&args[1..])?)?),
@@ -248,6 +272,17 @@ fn checked(args: &[String]) -> Result<Options, String> {
 
 /// `--profile landing` is a full-tier `run` option only, and not an audit (`--all-models`).
 fn check_profile(o: &Options, is_run: bool) -> Result<(), String> {
+    if !o.journeys.is_empty() || o.changed_since.is_some() {
+        if !is_run || o.tier != Tier::Quick || o.all_models {
+            return Err("journey selection is for quick runs and plans only".into());
+        }
+        if o.changed_since.is_some() && !o.journeys.is_empty() {
+            return Err("choose --journey or --changed-since".into());
+        }
+        if !o.stages.is_empty() && !o.stages.iter().any(|s| s == "journeys") {
+            return Err("journey selection requires the journeys stage".into());
+        }
+    }
     if o.profile == stage::Profile::Install {
         return Ok(());
     }
@@ -433,9 +468,12 @@ fn clean_stage(args: &[String]) -> Result<ExitCode, String> {
 
 fn run(o: &Options) -> Result<ExitCode, String> {
     let config = Config::load()?;
-    let game = Game::load(&o.repo)?;
-    if let Some(problem) = stage::speed::pgo_source_problem(&o.repo, &game, &config) {
-        return Err(problem);
+    let mut game = Game::load(&o.repo)?;
+    focus::configure(o, &mut game)?;
+    if o.stages.is_empty() || o.stages.iter().any(|s| s == "speed") {
+        if let Some(problem) = stage::speed::pgo_source_problem(&o.repo, &game, &config) {
+            return Err(problem);
+        }
     }
     let mut ctx = context(o, &game, &config)?;
     let wanted = |s: &str| {
@@ -446,12 +484,27 @@ fn run(o: &Options) -> Result<ExitCode, String> {
     // The SDK pin rule first: it is not a receipt (SDK main moves), and a run that cannot
     // show it is not a landing.
     let (sdk, sdk_guest) = ctx.timed("sdk", || sdk_stage(&o.repo, &game, config.work.as_path()));
-    // The first failed stage, once the run stops at it. Only a full tier stops: a quick tier is
+    // The first failed stage, once the run stops at it. Outside journeys only a full tier stops: a quick tier is
     // already cheap, and repin flows run it expecting a size or speed red before they bless.
     // `--keep-going` never stops. A failed SDK pin does not stop the run: it judges the pin, not
     // these bytes, and a lane may prove its bytes on an older pin on purpose.
     let mut stopped: Option<String> = None;
     stages.push(sdk);
+    // Only inspect source inputs here. Generated journeys and their fixtures must wait for
+    // this build. Preserve the successful result schema and the diagnostic --keep-going path.
+    if wanted("journeys") && !o.keep_going && game.journeys.is_some() {
+        if let Err(problems) = ctx.timed("journey-precheck", || {
+            stage::journeys::precheck(&ctx, false, Reach::Sources)
+        }) {
+            stopped = Some("journey-precheck".into());
+            stages.push(StageResult {
+                name: "journey-precheck".into(),
+                source: Source::Run,
+                key: String::new(),
+                outcome: Outcome::error("journey files", problems.join("; ")),
+            });
+        }
+    }
     // A full tier whose clean clone cannot fetch this commit fails at its very end, after every
     // journey: ask GitHub first. Only a definite "not there" stops the run.
     if stopped.is_none() && o.tier == Tier::Full && wanted("clean") && !game.cleans.is_empty() {
@@ -544,13 +597,20 @@ fn run(o: &Options) -> Result<ExitCode, String> {
             "stack" => stage::stack::run(&ctx, false),
             "size" => stage::size::run(&ctx),
             "host" => stage::host::run(&ctx, false),
-            "journeys" => stage::journeys::run(&ctx, false),
+            "journeys" => stage::journeys::run(
+                &ctx,
+                if o.keep_going {
+                    stage::journeys::Mode::KeepGoing
+                } else {
+                    stage::journeys::Mode::Run
+                },
+            ),
             "speed" => stage::speed::run(&ctx, false),
             "cross" => stage::cross::run(&ctx),
             "clean" => stage::clean::run(&ctx),
             _ => unreachable!("RUN_ORDER lists only these"),
         });
-        if !r.passed() && !o.keep_going && o.tier == Tier::Full {
+        if !r.passed() && !o.keep_going && (o.tier == Tier::Full || *name == "journeys") {
             stopped = Some(name.to_string());
         }
         stages.push(r);
@@ -654,10 +714,8 @@ fn bless(o: &Options) -> Result<ExitCode, String> {
     let o = if o.keep_speed {
         landing = Options {
             profile: stage::Profile::Landing,
-            repo: o.repo.clone(),
-            stages: o.stages.clone(),
             accept_slower: None,
-            ..*o
+            ..o.clone()
         };
         &landing
     } else {
@@ -714,7 +772,7 @@ fn bless(o: &Options) -> Result<ExitCode, String> {
             base.host.insert(name.to_string(), v.parse().unwrap_or(0));
         }
     }
-    let journeys = stage::journeys::run(&ctx, true);
+    let journeys = stage::journeys::run(&ctx, stage::journeys::Mode::Bless);
     print_stage(&journeys);
     if !journeys.passed() {
         return Err("a journey failed on `real`: a red is never blessed".into());
@@ -809,6 +867,9 @@ fn bless(o: &Options) -> Result<ExitCode, String> {
     let identities = stage::install::window_identities(&o.repo, &commit, &game, GATE_REVISION)
         .map_err(|e| eprintln!("warning: no window identity recorded: {e}"))
         .ok();
+    if identities.is_none() && game.windows.iter().any(|w| !w.wait_ranges.is_empty()) {
+        return Err("cannot bless annotated waits without window identities".into());
+    }
     for (row, w) in rows {
         let layouts = game
             .build(&w.build)

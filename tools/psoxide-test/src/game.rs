@@ -279,12 +279,36 @@ pub struct Size {
     pub reason: Option<String>,
 }
 
+/// A wait loop in one linked function. Both offset and length are byte counts.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WaitRange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    pub sym: String,
+    #[serde(default)]
+    pub offset: u32,
+    pub bytes: u32,
+}
+
+impl WaitRange {
+    pub fn map_name<'a>(&self, build: &'a Build) -> Option<&'a str> {
+        match &self.image {
+            Some(name) => Some(&build.image(name)?.map),
+            None => build.map.as_deref(),
+        }
+    }
+}
+
 /// One speed window on a poll-bound tape.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Window {
     pub name: String,
     pub build: String,
+    /// Additional idle loops for psoxide-pgo measure, resolved on this build.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_ranges: Vec<WaitRange>,
     /// Poll-bound tape the window replays, relative to the repo root.
     #[serde(default)]
     pub tape: Option<String>,
@@ -422,6 +446,12 @@ pub struct Journeys {
     /// Journey names (file stems) the quick tier runs on `real`.
     #[serde(default)]
     pub precheck: Vec<String>,
+    /// Repository-relative file or directory -> additional quick journeys for --changed-since.
+    #[serde(default)]
+    pub impact: BTreeMap<String, Vec<String>>,
+    /// Local CLI selection can never be supplied by a game or used by a full proof.
+    #[serde(skip)]
+    pub selection: Option<crate::focus::Selection>,
     /// Conformance rules enforced on every run.
     #[serde(default = "default_conformance")]
     pub conformance: Vec<String>,
@@ -742,6 +772,32 @@ impl Game {
             .chain(self.traces.iter().map(|w| (w, "[[trace]]")));
         for (w, what) in rows {
             known(&w.build, what)?;
+            for r in &w.wait_ranges {
+                if what != "[[speed]]" {
+                    return Err(format!(
+                        "{what} `{}`: wait_ranges only apply to [[speed]]",
+                        w.name
+                    ));
+                }
+                if r.sym.trim().is_empty()
+                    || r.bytes == 0
+                    || !r.bytes.is_multiple_of(4)
+                    || !r.offset.is_multiple_of(4)
+                    || r.offset.checked_add(r.bytes).is_none()
+                {
+                    return Err(format!("{what} `{}`: wait_ranges need a symbol, word-aligned offset and positive word-aligned size within u32", w.name));
+                }
+                if self
+                    .build(&w.build)
+                    .and_then(|build| r.map_name(build))
+                    .is_none()
+                {
+                    return Err(format!(
+                        "{what} `{}`: no link map for wait_ranges symbol `{}` in build `{}`",
+                        w.name, r.sym, w.build
+                    ));
+                }
+            }
             if let Some(m) = w
                 .models
                 .iter()
@@ -1376,6 +1432,37 @@ map = "link.map"
     fn a_stage_must_name_a_declared_build() {
         let text = format!("{MINIMAL}[[size]]\nbuild = \"gate\"\n");
         assert!(Game::parse(&text).unwrap_err().contains("`gate`"));
+    }
+
+    #[test]
+    fn waits_need_a_map_and_whole_instructions_in_a_speed_window() {
+        let text = format!(
+            r#"{MINIMAL}[[speed]]
+name = "t"
+build = "ship"
+tape = "t.pxtape"
+polls = [1, 9]
+wait_ranges = [{{ sym = "spin", bytes = 8 }}]
+"#
+        );
+        assert_eq!(
+            Game::parse(&text).unwrap().windows[0].wait_ranges[0].offset,
+            0
+        );
+        for bad in [
+            "bytes = 0",
+            "bytes = 2",
+            "offset = 1, bytes = 4",
+            "offset = 4294967292, bytes = 4",
+            "image = \"absent\", bytes = 4",
+        ] {
+            assert!(
+                Game::parse(&text.replace("bytes = 8", bad)).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(Game::parse(&text.replace("map = \"link.map\"", "")).is_err());
+        assert!(Game::parse(&text.replace("[[speed]]", "[[trace]]")).is_err());
     }
 
     #[test]

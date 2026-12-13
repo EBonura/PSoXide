@@ -102,6 +102,9 @@ pub struct WindowIdentity {
     pub offsets: Vec<i32>,
     /// The frontend arguments of the replay (hold-last included).
     pub launch_args: Vec<String>,
+    /// Symbol-relative annotations survive layout changes. Omitted on older rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_ranges: Vec<crate::game::WaitRange>,
     /// The emulator gate revision the result was judged with.
     pub gate_revision: String,
 }
@@ -205,6 +208,11 @@ impl WindowIdentity {
         );
         field("window", this.window.clone(), other.window.clone());
         field(
+            "wait ranges",
+            format!("{:?}", this.wait_ranges),
+            format!("{:?}", other.wait_ranges),
+        );
+        field(
             "offsets",
             format!("{:?}", this.offsets),
             format!("{:?}", other.offsets),
@@ -300,6 +308,7 @@ pub fn window_identities(
             window,
             offsets: w.offsets.clone(),
             launch_args,
+            wait_ranges: w.wait_ranges.clone(),
             gate_revision: gate_revision.to_string(),
         };
         for (row, _) in w.rows() {
@@ -337,6 +346,7 @@ pub fn load_identities(
                 window: crate::stage::load::identity(l),
                 offsets: Vec::new(),
                 launch_args: l.launch_args.clone(),
+                wait_ranges: Vec::new(),
                 gate_revision: gate_revision.to_string(),
             },
         );
@@ -1683,6 +1693,7 @@ mod tests {
             window: "polls 10..20".into(),
             offsets: vec![-12, 0, 12],
             launch_args: Vec::new(),
+            wait_ranges: Vec::new(),
             gate_revision: "r".repeat(40),
         }
     }
@@ -2408,6 +2419,7 @@ mod tests {
                 window: "polls 10..20".into(),
                 offsets: vec![-12, 0, 12],
                 launch_args: Vec::new(),
+                wait_ranges: Vec::new(),
                 gate_revision: "gate".into(),
             }
         );
@@ -2464,6 +2476,26 @@ mod tests {
         let (repo, commit) = game_repo(dir.path(), game_text, &[]);
         let game = game_at(&repo, &commit).unwrap();
         window_identities(&repo, &commit, &game, "gate").unwrap()["w"].clone()
+    }
+
+    #[test]
+    fn wait_ranges_are_part_of_the_window_even_when_state_anchored() {
+        let old = state_identity(STATE_WINDOW);
+        let legacy = serde_json::to_string(&old).unwrap();
+        assert!(!legacy.contains("wait_ranges"));
+        assert_eq!(
+            serde_json::from_str::<WindowIdentity>(&legacy).unwrap(),
+            old
+        );
+        let text =
+            format!("{STATE_WINDOW}wait_ranges = [{{ sym = 'spin', offset = 4, bytes = 8 }}]\n");
+        let annotated = state_identity(&text);
+        assert!(!annotated.same_window(&old));
+        assert!(!annotated.same_window(&state_identity(&text.replace("offset = 4", "offset = 8"))));
+        assert_eq!(
+            toml::from_str::<WindowIdentity>(&toml::to_string(&annotated).unwrap()).unwrap(),
+            annotated
+        );
     }
 
     #[test]

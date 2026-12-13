@@ -44,6 +44,12 @@ pub struct Budget {
     /// Emulator processes at once (PSoXide gate, psoxide-pgo replays, ReARMed).
     #[serde(default = "two")]
     pub emulators: usize,
+    /// Wall time allowed per gate process, after it acquires an emulator slot.
+    #[serde(default = "journey_timeout")]
+    pub journey_timeout_s: std::num::NonZeroU64,
+    /// Maximum time to acquire shared emulator slots.
+    #[serde(default = "queue_timeout")]
+    pub queue_timeout_s: std::num::NonZeroU64,
     /// PCSX-Redux processes at once (counted inside `emulators` too).
     #[serde(default = "one")]
     pub redux: usize,
@@ -60,6 +66,14 @@ pub struct Budget {
     pub overlap_min_free_gb: u64,
     #[serde(default = "one")]
     pub machine_redux: usize,
+}
+
+fn queue_timeout() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(1800).unwrap()
+}
+
+fn journey_timeout() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(7200).unwrap()
 }
 
 fn nine() -> u64 {
@@ -85,6 +99,8 @@ impl Default for Budget {
         Budget {
             jobs: 3,
             emulators: 2,
+            journey_timeout_s: journey_timeout(),
+            queue_timeout_s: queue_timeout(),
             redux: 1,
             shared_dir: None,
             machine_emulators: 4,
@@ -200,8 +216,16 @@ mod tests {
     fn a_minimal_config_takes_the_default_budget() {
         let config: Config = toml::from_str("work = \"/w\"").unwrap();
         assert_eq!(config.budget.emulators, 2);
+        assert_eq!(config.budget.journey_timeout_s.get(), 7200);
         assert_eq!(config.budget.redux, 1);
         assert!(config.tools.gate.is_none());
+    }
+
+    #[test]
+    fn journey_timeout_must_be_positive() {
+        assert!(toml::from_str::<Budget>("journey_timeout_s = 0").is_err());
+        let budget: Budget = toml::from_str("journey_timeout_s = 30").unwrap();
+        assert_eq!(budget.journey_timeout_s.get(), 30);
     }
 
     #[test]

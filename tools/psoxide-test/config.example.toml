@@ -9,6 +9,8 @@ library = "/path/to/ps1-games"
 [budget]
 jobs = 3        # CARGO_BUILD_JOBS for builds
 emulators = 2   # emulator processes at once (gate, psoxide-pgo replays, ReARMed)
+journey_timeout_s = 7200 # wall time per gate process, excluding the queue
+queue_timeout_s = 1800   # maximum wait for shared emulator slots
 redux = 1       # PCSX-Redux processes at once
 # One directory every harness run on the machine shares (lock files only): emulator and Redux
 # jobs then also hold one of machine_emulators / machine_redux slots, across all runs together.

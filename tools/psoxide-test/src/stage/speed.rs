@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::baseline::WindowBase;
-use crate::game::Window;
+use crate::game::{Build, WaitRange, Window};
 use crate::report::{Check, Outcome, Source, StageResult, Status};
 use crate::sched;
 use crate::stage::{Ctx, Profile, Tier};
 use crate::util::{self, Key};
+use psoxide_size::map::{self, LinkMap};
 
 /// The metrics read from one replay.
 pub const METRICS: &[&str] = &[
@@ -154,6 +155,83 @@ struct Job<'w> {
     offset: i32,
     disc: PathBuf,
     disc_digest: String,
+    wait_ranges: Vec<String>,
+}
+
+/// Resolve after linking, before any replay. Never silently classify an adjacent
+/// function as idle if the compiler moved, shortened or duplicated the loop.
+fn resolve_wait(map: &LinkMap, range: &WaitRange) -> Result<(u32, u32), String> {
+    let mut matches = map
+        .sections
+        .iter()
+        .flat_map(|section| section.syms.iter().map(move |sym| (section, sym)))
+        .filter(|(_, sym)| {
+            sym.name == range.sym || super::build::strip_section_suffix(&sym.name) == range.sym
+        });
+    let Some((section, sym)) = matches.next() else {
+        return Err(format!("missing symbol {}", range.sym));
+    };
+    if matches.next().is_some() {
+        return Err(format!("ambiguous symbol {}", range.sym));
+    }
+    let invalid = || {
+        format!(
+            "wait must span whole instructions inside .text symbol {} ({} bytes)",
+            sym.name, sym.size
+        )
+    };
+    let start = sym.vma.checked_add(range.offset).ok_or_else(invalid)?;
+    let end = start.checked_add(range.bytes).ok_or_else(invalid)?;
+    if section.out != ".text"
+        || !start.is_multiple_of(4)
+        || !end.is_multiple_of(4)
+        || start == end
+        || start < section.vma
+        || end > section.vma.checked_add(section.size).ok_or_else(invalid)?
+        || end > sym.vma.checked_add(sym.size).ok_or_else(invalid)?
+    {
+        return Err(invalid());
+    }
+    Ok((start, end))
+}
+
+fn wait_ranges(
+    repo: &Path,
+    build: &Build,
+    ranges: &[WaitRange],
+    maps: &mut BTreeMap<PathBuf, LinkMap>,
+) -> Result<Vec<String>, String> {
+    let mut spans = Vec::new();
+    for r in ranges {
+        let name = r
+            .map_name(build)
+            .ok_or_else(|| format!("no map for {}", r.sym))?;
+        let path = build.out_dir(repo).join(name);
+        let map = match maps.entry(path) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let text = std::fs::read_to_string(e.key())
+                    .map_err(|err| format!("{}: {err}", e.key().display()))?;
+                e.insert(map::parse(&text))
+            }
+        };
+        spans.push(resolve_wait(map, r).map_err(|err| format!("{name}: {err}"))?);
+    }
+    spans.sort_unstable();
+    if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err("overlapping wait ranges".into());
+    }
+    Ok(spans
+        .into_iter()
+        .map(|(a, b)| format!("{a:#010x}..{b:#010x}"))
+        .collect())
+}
+
+fn key_wait_ranges(key: &mut Key, declared: &[WaitRange], resolved: &[String]) {
+    if !declared.is_empty() {
+        key.part("wait declarations", &format!("{declared:?}"));
+        key.part("wait addresses", &resolved.join(","));
+    }
 }
 
 /// The speed stage. `all_offsets` is set by `bless` and by the full tier.
@@ -222,9 +300,17 @@ pub fn run(ctx: &Ctx<'_>, all_offsets: bool) -> StageResult {
     let mut jobs = Vec::new();
     let mut unmeasurable = Vec::new();
     let mut located_facts = BTreeMap::new();
+    let mut maps = BTreeMap::new();
     for w in windows {
         let Some(build) = ctx.game.build(&w.build) else {
             continue;
+        };
+        let waits = match wait_ranges(&ctx.repo, build, &w.wait_ranges, &mut maps) {
+            Ok(waits) => waits,
+            Err(e) => {
+                unmeasurable.push(Check::fail(format!("{} wait ranges", w.name), e));
+                continue;
+            }
         };
         let disc = build.cue(&ctx.repo);
         let disc_digest = ctx
@@ -274,10 +360,12 @@ pub fn run(ctx: &Ctx<'_>, all_offsets: bool) -> StageResult {
                     offset,
                     disc: disc.clone(),
                     disc_digest: disc_digest.clone(),
+                    wait_ranges: waits.clone(),
                 });
             }
         }
     }
+    drop(maps);
     let width = ctx.config.budget.emulators;
     let outcomes = sched::run_all(&jobs, width, |job| {
         ctx.timed(&format!("speed:{}@{}", job.row, job.offset), || {
@@ -323,6 +411,17 @@ pub fn run(ctx: &Ctx<'_>, all_offsets: bool) -> StageResult {
             ));
             continue;
         };
+        let blessed = base
+            .identity
+            .as_ref()
+            .map_or(&[][..], |id| id.wait_ranges.as_slice());
+        if blessed != windows_by_row[*name].wait_ranges.as_slice() {
+            checks.push(Check::fail(
+                format!("{name} baseline"),
+                "wait_ranges changed, run a plain `psoxide-test bless` before comparing work",
+            ));
+            continue;
+        }
         let series = |key: &str| -> Vec<(i32, u64)> {
             rows.iter()
                 .filter_map(|(o, m)| m.get(key).and_then(|v| v.parse().ok()).map(|v| (*o, v)))
@@ -501,6 +600,7 @@ fn measure_one(
     key.part("disc", &job.disc_digest);
     key.part("tools", tools_digest);
     key.part("window", &format!("{from}..{to} {:?}", w.frontend_args()));
+    key_wait_ranges(&mut key, &w.wait_ranges, &job.wait_ranges);
     if let Some(model) = &job.model {
         key.part("model", model);
     }
@@ -546,6 +646,9 @@ fn measure_one(
         "--name".into(),
         "m".into(),
     ]);
+    for range in &job.wait_ranges {
+        argv.extend(["--wait-range".into(), range.clone()]);
+    }
     for a in &w.frontend_args() {
         argv.push("--launch-arg".into());
         argv.push(a.clone());
@@ -1062,6 +1165,84 @@ fn find_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_receipts_preserve_legacy_keys_and_track_relinks_and_declarations() {
+        let key = |declared: &[WaitRange], resolved: &[String]| {
+            let mut key = Key::new("speed");
+            key_wait_ranges(&mut key, declared, resolved);
+            key.finish()
+        };
+        assert_eq!(key(&[], &[]), Key::new("speed").finish());
+        let mut ranges = [WaitRange {
+            image: None,
+            sym: "spin".into(),
+            offset: 0,
+            bytes: 8,
+        }];
+        let addresses = ["0x80010000..0x80010008".into()];
+        let initial = key(&ranges, &addresses);
+        assert_ne!(initial, key(&[], &[]));
+        assert_ne!(initial, key(&ranges, &["0x80020000..0x80020008".into()]));
+        ranges[0].sym = "other".into();
+        assert_ne!(initial, key(&ranges, &addresses));
+    }
+
+    #[test]
+    fn waits_follow_the_selected_map_and_stay_inside_one_function() {
+        let build: Build = toml::from_str(
+            r#"
+name = "ship"
+out = "out"
+commands = []
+map = "missing.map"
+images = [{ name = "core", map = "core.map" }]
+"#,
+        )
+        .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let dir = build.out_dir(repo.path());
+        let mut maps = BTreeMap::new();
+        let range = WaitRange {
+            image: Some("core".into()),
+            sym: "game::f".into(),
+            offset: 48,
+            bytes: 16,
+        };
+        assert!(wait_ranges(repo.path(), &build, &[], &mut maps)
+            .unwrap()
+            .is_empty());
+        assert!(wait_ranges(repo.path(), &build, std::slice::from_ref(&range), &mut maps).is_err());
+        let text = "80010000 80010000      100    16 .text
+80010000 80010000       40     4         a.o:(.text.f)
+80010000 80010000       40     1                 game::f
+";
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("core.map"), text).unwrap();
+        let spans =
+            wait_ranges(repo.path(), &build, std::slice::from_ref(&range), &mut maps).unwrap();
+        assert_eq!(spans, ["0x80010030..0x80010040"]);
+        assert!(wait_ranges(
+            repo.path(),
+            &build,
+            &[range.clone(), range.clone()],
+            &mut maps
+        )
+        .is_err());
+        for invalid in [
+            text.replace("game::f", "other"),
+            text.repeat(2),
+            text.replace(".text", ".data"),
+            text.replace("80010000", "ffffffe0"),
+            text.replace("40     1", "3c     1"),
+            text.replace("40     4", "3c     4"),
+        ] {
+            assert!(
+                resolve_wait(&map::parse(&invalid), &range).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     fn probe(addr: u32, size: u8, op: &str, value: i64) -> crate::journey::Probe {
         crate::journey::Probe {

@@ -331,10 +331,7 @@ fn execute(
         .map_or_else(|| ctx.repo.clone(), |d| ctx.repo.join(d));
     let run = || util::run_logged(command, &dir, env, &log, None);
     let done = match host.emulators {
-        Some(n) if n > 0 => {
-            let b = &ctx.config.budget;
-            crate::sched::machine_slots(b.shared_dir.as_deref(), "emu", b.machine_emulators, n, run)
-        }
+        Some(n) if n > 0 => ctx.machine_slots("emu", n, run),
         _ => run(),
     };
     let mut facts = std::collections::BTreeMap::new();

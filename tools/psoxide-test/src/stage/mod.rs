@@ -144,14 +144,39 @@ impl Ctx<'_> {
     }
 
     /// Run one emulator job inside the machine-wide budget (`kind` "emu" or "redux").
-    pub fn machine<R>(&self, kind: &str, work: impl FnOnce() -> R) -> R {
+    pub fn machine<R>(
+        &self,
+        kind: &str,
+        work: impl FnOnce() -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.machine_slots(kind, 1, work)
+    }
+
+    pub fn machine_slots<R>(
+        &self,
+        kind: &str,
+        n: usize,
+        work: impl FnOnce() -> Result<R, String>,
+    ) -> Result<R, String> {
         let b = &self.config.budget;
+        let Some(dir) = b.shared_dir.as_deref() else {
+            return work();
+        };
         let count = if kind == "redux" {
             b.machine_redux
         } else {
             b.machine_emulators
         };
-        crate::sched::machine_slot(b.shared_dir.as_deref(), kind, count, work)
+        let _slots = self.timed(&format!("queue:{kind}"), || {
+            crate::sched::acquire(
+                dir,
+                kind,
+                count,
+                n,
+                std::time::Duration::from_secs(b.queue_timeout_s.get()),
+            )
+        })?;
+        work()
     }
 
     /// A directory under the work tree, created.

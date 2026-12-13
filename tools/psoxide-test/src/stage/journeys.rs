@@ -237,6 +237,16 @@ fn prepare(ctx: &Ctx<'_>, spec: &Journeys, bless: bool, reach: Reach) -> Result<
     let mut open_total = 0;
     let mut clock_total = 0;
     for path in expanded.iter().map(|(p, _)| p) {
+        // Some generated walks are hundreds of MiB. Named quick runs can
+        // reject them by stem before allocating a TOML tree.
+        if ctx.tier == Tier::Quick && !bless {
+            if let Some(selection) = &spec.selection {
+                let id = path.file_stem().unwrap_or_default().to_string_lossy();
+                if !selection.needs_inputs() && !selection.named(spec, &id) {
+                    continue;
+                }
+            }
+        }
         let info = match journey::inspect(path, &spec.clocks) {
             Ok(i) => i,
             Err(e) => {
@@ -312,9 +322,15 @@ fn prepare(ctx: &Ctx<'_>, spec: &Journeys, bless: bool, reach: Reach) -> Result<
     let mut jobs = Vec::new();
     for (info, ticks) in runnable {
         // A template named in `precheck` stands for all of its instances.
-        let prechecked = spec.precheck.iter().any(|p| {
-            *p == info.id || spec.instances.contains(p) && info.id.starts_with(&format!("{p}-"))
-        });
+        let prechecked = spec.selection.as_ref().map_or_else(
+            || {
+                spec.precheck.iter().any(|p| {
+                    *p == info.id
+                        || spec.instances.contains(p) && info.id.starts_with(&format!("{p}-"))
+                })
+            },
+            |selection| selection.includes(&ctx.repo, spec, &info),
+        );
         if ctx.tier == Tier::Quick && !bless && !prechecked {
             continue;
         }
@@ -361,6 +377,14 @@ fn prepare(ctx: &Ctx<'_>, spec: &Journeys, bless: bool, reach: Reach) -> Result<
         }
         jobs.extend(rows);
     }
+    if reach == Reach::Built && ctx.tier == Tier::Quick && !bless {
+        if let Some(selection) = &spec.selection {
+            let ids = jobs.iter().map(|job| job.info.id.as_str()).collect();
+            if let Err(problem) = selection.verify(spec, &ids) {
+                checks.push(Check::fail("journey selection", problem));
+            }
+        }
+    }
     // Longest first: the critical path is the longest journey, not the sum.
     jobs.sort_by(|a, b| {
         b.expected_ticks
@@ -377,10 +401,8 @@ fn prepare(ctx: &Ctx<'_>, spec: &Journeys, bless: bool, reach: Reach) -> Result<
     })
 }
 
-/// The journey checks no gate process is needed for (`prepare`), on their own: a bless calls it
-/// before it builds and again after, so a journey file that breaks a rule refuses in seconds
-/// instead of after the build, the host checks and every other journey. A run does not: there
-/// the same checks fail the journeys stage and the other stages still report. Returns the
+/// The journey checks that need no gate process. Both run and bless inspect sources before
+/// building. The diagnostic --keep-going path checks the built files only. Returns the
 /// stage facts (open-loop counts per journey), or each failed check as `name: detail`.
 pub fn precheck(
     ctx: &Ctx<'_>,
@@ -414,7 +436,7 @@ fn missing_files(ctx: &Ctx<'_>, spec: &Journeys, info: &Info, reach: Reach) -> V
     let root = journey::root(&info.path);
     let mut wanted: Vec<PathBuf> = info.inputs.iter().map(|f| root.join(f)).collect();
     if info.name.is_some() {
-        let golden = golden_dir(ctx, spec, info);
+        let golden = golden_dir(&ctx.repo, spec, info);
         wanted.extend(info.goldens.iter().map(|c| golden.join(format!("{c}.png"))));
     }
     wanted.retain(|p| !p.is_file());
@@ -455,9 +477,9 @@ fn is_template(path: &Path, templates: &[String]) -> bool {
 
 /// Where the gate reads `info`'s golden frames: the game file's `golden_dir`, else `golden/<name>`
 /// beside the journey (the gate's default).
-fn golden_dir(ctx: &Ctx<'_>, spec: &Journeys, info: &Info) -> PathBuf {
+pub(crate) fn golden_dir(repo: &Path, spec: &Journeys, info: &Info) -> PathBuf {
     match (&spec.golden_dir, &info.name) {
-        (Some(dir), Some(name)) => ctx.repo.join(dir.replace("{name}", name)),
+        (Some(dir), Some(name)) => repo.join(dir.replace("{name}", name)),
         (None, Some(name)) => info
             .path
             .parent()
@@ -466,8 +488,46 @@ fn golden_dir(ctx: &Ctx<'_>, spec: &Journeys, info: &Info) -> PathBuf {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Run,
+    KeepGoing,
+    Bless,
+}
+
+type Row = (Check, Option<GateLine>);
+
+/// A failed primary row must also stop the dependent model queue. Leave an explicit
+/// skip for every unclaimed job so the report still pairs each verdict with its job.
+fn phase(
+    jobs: &[Job],
+    width: usize,
+    mode: Mode,
+    failed: bool,
+    play: impl Fn(&Job) -> Row + Sync,
+) -> Vec<Row> {
+    let stop = mode != Mode::KeepGoing;
+    let rows = if stop && failed {
+        vec![None; jobs.len()]
+    } else {
+        sched::run_until(jobs, width, play, |(check, _)| {
+            stop && check.status == Status::Fail
+        })
+    };
+    rows.into_iter()
+        .zip(jobs)
+        .map(|(row, job)| {
+            row.unwrap_or_else(|| {
+                let name = format!("{}@{}", job.info.id, job.label());
+                (Check::skip(name, "not run after a journey failure"), None)
+            })
+        })
+        .collect()
+}
+
 /// The journeys stage. `bless` runs every journey on `real` and does not enforce the ratchet.
-pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
+pub fn run(ctx: &Ctx<'_>, mode: Mode) -> StageResult {
+    let bless = mode == Mode::Bless;
     let result = |source, outcome| StageResult {
         name: "journeys".into(),
         source,
@@ -505,6 +565,9 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
             )
         }
     };
+    if mode != Mode::KeepGoing && checks.iter().any(|c| c.status == Status::Fail) {
+        return result(Source::Run, Outcome { checks, facts });
+    }
     let conformance = format!("--conformance={}", spec.conformance.join(","));
     let receipts = ctx.work.join("gate-receipts");
     let width = ctx.config.budget.emulators;
@@ -528,7 +591,7 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
                 flags.push("--pad".into());
                 flags.push(pad.clone());
             }
-            let golden = golden_dir(ctx, spec, &job.info);
+            let golden = golden_dir(&ctx.repo, spec, &job.info);
             if spec.golden_dir.is_some() {
                 flags.push("--golden-dir".into());
                 flags.push(golden.display().to_string());
@@ -614,20 +677,7 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
     };
     // Phase 1 every `real` row, phase 2 the other models (which may carry from phase 1).
     let (first, second): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| j.model == "real");
-    // A bless never blesses a red, so once one is in it starts no further journey: the ones
-    // already running finish and are reported, the rest are listed as not run. `run` plays all.
-    let red = |(check, _): &(Check, Option<GateLine>)| bless && check.status == Status::Fail;
-    let mut outcomes: Vec<(Check, Option<GateLine>)> = sched::run_until(&first, width, play, red)
-        .into_iter()
-        .zip(&first)
-        .map(|(outcome, job)| {
-            outcome.unwrap_or_else(|| {
-                let name = format!("{}@{}", job.info.id, job.label());
-                let why = "not run: the bless stopped at the first red, which is never blessed";
-                (Check::skip(name, why), None)
-            })
-        })
-        .collect();
+    let mut outcomes = phase(&first, width, mode, false, play);
     // A row of another model stands on its journey's `real` row when the real run met none of
     // the events that model treats differently (equiv.rs); `--all-models` plays them all.
     let reals: std::collections::BTreeMap<(String, Option<String>), GateLine> = first
@@ -662,7 +712,10 @@ pub fn run(ctx: &Ctx<'_>, bless: bool) -> StageResult {
         Some((check, Some(line)))
     };
     let dependent = |job: &Job| stand(job).unwrap_or_else(|| play(job));
-    outcomes.extend(sched::run_all(&second, width, dependent));
+    let failed = outcomes
+        .iter()
+        .any(|(check, _)| check.status == Status::Fail);
+    outcomes.extend(phase(&second, width, mode, failed, dependent));
     let jobs: Vec<Job> = first.into_iter().chain(second).collect();
     let mut hits = 0;
     let (mut harness_hits, mut gate_runs, mut gate_receipts) = (0usize, 0usize, 0usize);
@@ -912,9 +965,22 @@ fn one(
     .chain(flags[1..].iter().cloned())
     .collect();
     let env = ctx.child_env(&ctx.work.join("guest-stage"));
+    let timeout = ctx.config.budget.journey_timeout_s.get();
     let done = match ctx.machine("emu", || {
-        util::run_logged(&argv, &ctx.repo, &env, &log, None)
+        util::run_logged(&argv, &ctx.repo, &env, &log, Some(timeout))
     }) {
+        Ok(d) if d.timed_out => {
+            return (
+                Check::fail(
+                    name,
+                    format!(
+                        "gate exceeded {timeout}s (budget.journey_timeout_s), log {}",
+                        log.display()
+                    ),
+                ),
+                None,
+            )
+        }
         Ok(d) => d,
         Err(e) => return (Check::fail(name, e), None),
     };
@@ -1047,6 +1113,35 @@ mod tests {
             .unwrap();
         assert!(status.success());
         dir
+    }
+
+    #[test]
+    fn failed_rows_stop_both_queues_unless_collecting_diagnostics() {
+        let dir = repo();
+        let info = journey::inspect(&dir.path().join("tests/walk.toml"), &[]).unwrap();
+        let jobs: Vec<_> = ["real", "mister"]
+            .into_iter()
+            .map(|model| Job {
+                info: info.clone(),
+                model: model.into(),
+                pad: None,
+                expected_ticks: 0,
+            })
+            .collect();
+        let fail = |job: &Job| (Check::fail(job.label(), "failure"), None);
+        for mode in [Mode::Run, Mode::Bless] {
+            let rows = phase(&jobs, 1, mode, false, fail);
+            assert_eq!(rows[0].0.status, Status::Fail);
+            assert_eq!(rows[1].0.status, Status::Skip);
+            assert_eq!(rows[1].0.name, "walk@mister");
+            let skipped = phase(&jobs, 2, mode, true, |_| panic!("started dependent job"));
+            assert_eq!(skipped.len(), jobs.len());
+            assert!(skipped
+                .iter()
+                .all(|r| r.0.status == Status::Skip && r.1.is_none()));
+        }
+        let rows = phase(&jobs, 1, Mode::KeepGoing, true, fail);
+        assert!(rows.iter().all(|r| r.0.status == Status::Fail));
     }
 
     fn precheck_in(

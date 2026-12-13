@@ -230,6 +230,12 @@ pub fn kept_speed(
                     .into(),
             );
         }
+        if now.values().any(|id| !id.wait_ranges.is_empty()) {
+            return Err(
+                "legacy rows have no wait ranges; run a plain bless with the declared wait_ranges"
+                    .into(),
+            );
+        }
         let mut rows = old.speed.clone();
         for (row, w) in rows.iter_mut() {
             w.identity = now.get(row).cloned();
@@ -359,6 +365,7 @@ mod tests {
             window: "polls 10..20".into(),
             offsets: vec![-12, 0, 12],
             launch_args: Vec::new(),
+            wait_ranges: Vec::new(),
             gate_revision: "g".repeat(40),
         }
     }
@@ -415,6 +422,20 @@ mod tests {
         let e = kept_speed(&old, &now(&["w"], "t1"), false).unwrap_err();
         assert!(e.contains("--trust-legacy-rows"), "{e}");
         let kept = kept_speed(&old, &now(&["w"], "t1"), true).unwrap();
+        let mut annotated = now(&["w"], "t1");
+        annotated
+            .get_mut("w")
+            .unwrap()
+            .wait_ranges
+            .push(crate::game::WaitRange {
+                image: None,
+                sym: "spin".into(),
+                offset: 0,
+                bytes: 8,
+            });
+        assert!(kept_speed(&old, &annotated, true)
+            .unwrap_err()
+            .contains("wait ranges"));
         assert_eq!(kept["w"].legacy_trusted.as_deref(), Some("abc"));
         assert_eq!(kept["w"].identity, Some(identity("t1")));
         assert_eq!(kept["w"].work_per_frame, old.speed["w"].work_per_frame);
