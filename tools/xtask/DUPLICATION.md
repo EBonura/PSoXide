@@ -27,7 +27,7 @@ change against the linked maps with `psoxide-size ram MAP --json`.
 
 The scan reads the current working files, including untracked Rust source.
 Directory traversal skips symlinks, hidden directories (including `.git` and
-`.psoxide`), build outputs, test and fixture directories, vendor trees, and
+`.psoxide`), build outputs, test and fixture directories, vendor trees, third_party, third-party, cleanup-preserved, and
 conventional generated and test file names. A leading `// @generated` marker
 also excludes a file. Direct `#[test]` and `#[cfg(test)]` items are excluded.
 Other feature combinations are scanned together. Macros are not expanded and
