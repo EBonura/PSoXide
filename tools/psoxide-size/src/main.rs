@@ -16,7 +16,7 @@
 //! class exceeds the budget, so a CI step can hold a size line.
 
 use psoxide_size::classify::{classify, generic_base, Class, Item, Kind};
-use psoxide_size::map::{self, parse, Image, LinkMap};
+use psoxide_size::map::{self, is_overlay, parse, Image, LinkMap};
 use psoxide_size::{block, fault, ram};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -28,10 +28,6 @@ struct Audit<'a> {
     items: Vec<Item<'a>>,
     resident: Vec<usize>,
     overlay_bytes: u64,
-}
-
-fn is_overlay(out: &str) -> bool {
-    out.contains("overlay")
 }
 
 fn audit<'a>(map: &'a LinkMap, image: Option<&Image>) -> Audit<'a> {
@@ -568,5 +564,43 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_code_data_and_padding_stay_out_of_resident_budgets() {
+        let map = parse(
+            "80408000 80408000       14     4 .mod_boss
+80408000 80408000        4     4         game.o:(.text.boss)
+80408010 80408010        4     4         game.o:(.text.tick)
+80408014 80408014        8     4 .mod_boss_rodata
+80408014 80408014        8     4         game.o:(.rodata.table)
+80418000 80418000       10     4 .overlay.1
+80418000 80418000       10     4         game.o:(.text.title)
+80010000 80010000        c     4 .text
+80010000 80010000        4     4         game.o:(.text.mod_loader)
+80010008 80010008        4     4         game.o:(.text.tick)
+",
+        );
+        let (json, _) = report(&map, None, 0, true);
+        let audit: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(audit["text"], 8);
+        assert_eq!(audit["rodata"], 0);
+        assert_eq!(audit["padding"], 4);
+        assert_eq!(audit["overlay"], 32);
+
+        let ram = ram::read(&map);
+        let overlay: u32 = ram
+            .items
+            .iter()
+            .filter(|item| item.kind == ram::Kind::Overlay)
+            .map(|item| item.size)
+            .sum();
+        assert_eq!(audit["overlay"], overlay);
+        assert_eq!(ram.text_total, 12);
     }
 }

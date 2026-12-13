@@ -5,6 +5,14 @@
 //! name at indent 0, input sections at indent 8 (`object:(section)`), and
 //! symbols at indent 16.
 
+/// Does this output section belong to an overlay? Loadable modules can
+/// contain ordinary `.text.*` and `.rodata.*` inputs. Only their placement
+/// distinguishes them from the resident image.
+#[must_use]
+pub fn is_overlay(out: &str) -> bool {
+    out.contains("overlay") || out.starts_with(".mod_")
+}
+
 /// One symbol line under an input section.
 #[derive(Debug, Clone)]
 #[non_exhaustive]

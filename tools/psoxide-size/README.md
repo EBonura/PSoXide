@@ -29,6 +29,13 @@ all-zero `.data`. `heap_free` is `__heap_end - __heap_start`, the figure builder
 `--budget panic_machinery=2048` (or any class name) exits 1 when the class is over, for a CI size line.
 The classifier works on a map alone; `--exe` only sharpens strings, locations and duplicates.
 
+Both `audit` and `ram` identify overlays by the **output section**. Names containing
+`overlay` and names starting with `.mod_` include loadable code and read-only data,
+even when input sections have ordinary names like `.text.tick` and `.rodata.table`.
+`audit --json` sums their input bytes in `overlay` and excludes their alignment gaps
+from resident `padding`. A reserved module pool counts separately in `ram --json`,
+since multiple modules can reuse the same memory.
+
 ## Panic policy
 
 A shipping guest has nowhere to print a panic message, so it is built with `-Cpanic=immediate-abort`:
@@ -53,7 +60,7 @@ An explicit `__heap_end = POOL_BASE` excludes the module pool below the stack.
 the image split into `.text`, `.data` (with the read-only data) and `.bss`, and per output section
 the bytes by crate, by module (the first two path segments of the symbol; the link is fat-LTO, so
 the symbol path, not the object file, says where code came from) and the 30 largest symbols.
-`.overlay.*` sections are listed apart, since they are stored on the disc and do not occupy the
+Overlay sections are listed apart, since they do not occupy the resident
 image. `--items` prints every placed input section as `kind size crate name`, largest first, for
 diffing two links. `--floor` takes a byte count or a file whose first number on its first
 non-comment line is the floor, prints the margin and exits 1 when the link is under it.
@@ -65,7 +72,8 @@ when the linker wrote a map for an oversized image. Addresses are unsigned integ
 Sizes are bytes. An unavailable boundary or measurement is `null`.
 
 * `resident.total` sums the `text`, `data` and `bss` output section sizes, including
-  padding. It excludes overlays, gaps between sections and reserved pools.
+  padding and all ranges if a script splits one class into multiple output sections
+  with the same name. It excludes overlays, gaps between sections and reserved pools.
   `by_owner` breaks down those same bytes by crate. `resident.unattributed`
   is the remainder, including alignment within each section.
 * `largest_symbols` lists up to 30 resident input sections in descending size order.

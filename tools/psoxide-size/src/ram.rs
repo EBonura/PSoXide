@@ -1,13 +1,13 @@
 //! RAM accounting of a linked guest, read from its lld link map: the free RAM
 //! a game keeps, per output section (`.text`, `.data` with the read-only data,
 //! `.bss`), per crate, per module and the largest symbols. The overlay images
-//! (`.overlay.*`, linked above main RAM and stored on the disc) are listed
+//! (including `.overlay.*` and `.mod_*` output sections) are listed
 //! apart because they do not occupy the image.
 //!
 //! Free RAM is the heap the linker leaves after all reservations, including
 //! any module pool below the stack.
 
-use crate::map::{LinkMap, Section};
+use crate::map::{is_overlay, LinkMap, Section};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -28,7 +28,7 @@ pub enum Kind {
     Data,
     /// `.bss`.
     Bss,
-    /// An `.overlay.*` section, stored on the disc.
+    /// An overlay or loadable module.
     Overlay,
 }
 
@@ -40,7 +40,7 @@ impl Kind {
             ".text" => Some(Kind::Text),
             ".data" => Some(Kind::Data),
             ".bss" => Some(Kind::Bss),
-            name if name.starts_with(".overlay.") => Some(Kind::Overlay),
+            name if is_overlay(name) => Some(Kind::Overlay),
             _ => None,
         }
     }
@@ -139,11 +139,13 @@ fn item_name(sec: &Section) -> String {
 #[must_use]
 pub fn read(map: &LinkMap) -> Ram {
     let mut ram = Ram::default();
+    // A linker script can split one resident class across several output
+    // sections with the same name (for example, a page-aligned race loop).
     for out in &map.outputs {
         match out.name.as_str() {
-            ".text" => ram.text_total = out.size,
-            ".data" => ram.data_total = out.size,
-            ".bss" => ram.bss_total = out.size,
+            ".text" => ram.text_total += out.size,
+            ".data" => ram.data_total += out.size,
+            ".bss" => ram.bss_total += out.size,
             _ => {}
         }
     }
@@ -430,6 +432,20 @@ mod tests {
         assert_eq!(module_of(pose), "game_core::entity");
         assert_eq!(module_of(find("BIG")), "game::asset");
         assert_eq!(module_of(find("unnamed")), "game (unnamed)");
+    }
+
+    #[test]
+    fn split_text_keeps_both_ranges_and_the_first_ranges_padding() {
+        let map = parse(
+            "80022410 80022410    18000     4 .text
+80022410 80022410    171e8     4         game.o:(.text.race)
+8003a410 8003a410    46c54     4 .text
+8003a410 8003a410    46c54     4         game.o:(.text.render)
+",
+        );
+        let report = json_report(&read(&map));
+        assert_eq!(report["resident"]["text"], 0x18000 + 0x46c54);
+        assert_eq!(report["resident"]["unattributed"], 0xe18);
     }
 
     #[test]
