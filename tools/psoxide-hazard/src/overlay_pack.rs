@@ -428,12 +428,25 @@ pub fn pack_placed<'a>(
                         && s.address <= relocation.address
                         && relocation.address < s.address.saturating_add(s.bytes)
                 })
-                .ok_or("incoming caller owner")?;
+                .ok_or_else(|| {
+                    format!(
+                        "incoming caller owner missing in {} at {:#010x} targeting {target:#010x}",
+                        section.name, relocation.address
+                    )
+                })?;
             let mut declarations = calls.iter().enumerate().filter(|(_, (c, e))| {
                 *c == caller.name && exports.iter().any(|s| s.name == *e && s.address == target)
             });
-            let (selector, (_, export_name)) =
-                declarations.next().ok_or("undeclared typed cold call")?;
+            let (selector, (_, export_name)) = declarations.next().ok_or_else(|| {
+                cold_call_error(
+                    section.name,
+                    caller.name,
+                    relocation.address,
+                    code,
+                    target,
+                    &exports,
+                )
+            })?;
             if declarations.next().is_some() {
                 return Err("ambiguous aliased entries in one caller".into());
             }
@@ -502,6 +515,29 @@ pub struct ExecutableImages {
     pub guard: Vec<u8>,
     /// Appended module image address for the existing --module tools.
     pub module_at: u32,
+}
+
+fn cold_call_error(
+    section: &str,
+    caller: &str,
+    site: u32,
+    code: &str,
+    target: u32,
+    exports: &[Symbol<'_>],
+) -> String {
+    let mut names: Vec<_> = exports
+        .iter()
+        .filter(|s| s.address == target)
+        .map(|s| s.name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let dest = if names.is_empty() {
+        "<no entry symbol>".to_owned()
+    } else {
+        names.join(" | ")
+    };
+    format!("undeclared typed cold call at {site:#010x}: {section} {caller} -> {code} {dest} at {target:#010x}")
 }
 
 fn unique_symbol<'a>(symbols: &[Symbol<'a>], name: &str) -> Result<Symbol<'a>, String> {
@@ -1655,6 +1691,29 @@ fn base_reaches_low(linked: u32, image: &[u32], high: &Relocation, low: &Relocat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_cold_call_names_both_sides_and_only_exact_entries() {
+        let entry = Symbol {
+            name: "draw",
+            address: 0x80100000,
+            bytes: 32,
+            kind: 2,
+            section: 3,
+        };
+        let exports = [
+            entry,
+            Symbol {
+                name: "alias",
+                ..entry
+            },
+            entry,
+        ];
+        let report =
+            |target| cold_call_error(".text", "helper", 0x80010124, ".room", target, &exports);
+        assert_eq!(report(entry.address), "undeclared typed cold call at 0x80010124: .text helper -> .room alias | draw at 0x80100000");
+        assert!(report(entry.address + 4).contains("<no entry symbol> at 0x80100004"));
+    }
     fn hi(address: u32) -> Relocation {
         Relocation {
             address,
