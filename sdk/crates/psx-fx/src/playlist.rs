@@ -265,9 +265,13 @@ mod tests {
             state ^= state << 5;
             state
         };
+        // Under Miri keep every playlist length, all three edge seeds, and
+        // enough random navigation to wrap even the longest playlist repeatedly.
+        const SEEDS: usize = if cfg!(miri) { 6 } else { 64 };
+        const MOVES: u32 = if cfg!(miri) { 96 } else { 400 };
         let mut steps = 0u32;
         for count in 1..=9usize {
-            let mut seeds = [0u32; 64];
+            let mut seeds = [0u32; SEEDS];
             seeds[1] = 1;
             seeds[2] = u32::MAX;
             for s in seeds.iter_mut().skip(3) {
@@ -277,7 +281,7 @@ mod tests {
                 let mut old = Nitroxide::new(count, seed);
                 let mut new = Playlist::new(count, seed, OffSlot::Without);
                 assert_eq!(new.slot(), Slot::Song(old.current() as u8));
-                for _ in 0..400 {
+                for _ in 0..MOVES {
                     let (a, b) = match next() % 4 {
                         0 => (old.next(), new.skip_forward()),
                         1 => (old.next(), new.song_finished()),
@@ -288,7 +292,7 @@ mod tests {
                 }
             }
         }
-        assert!(steps > 200_000);
+        assert_eq!(steps, 9 * SEEDS as u32 * MOVES);
     }
 
     #[test]
@@ -354,7 +358,8 @@ mod tests {
     #[test]
     fn every_song_plays_once_before_any_repeats() {
         for off in [OffSlot::Without, OffSlot::After] {
-            for seed in 1..300u32 {
+            let limit = if cfg!(miri) { 33 } else { 300u32 };
+            for seed in 1..limit {
                 let mut list = Playlist::new(6, seed.wrapping_mul(0x9e37_79b1), off);
                 for _ in 0..4 {
                     let round = songs(&mut list, 6);
@@ -372,7 +377,8 @@ mod tests {
     #[test]
     fn a_new_shuffle_never_opens_with_the_song_just_heard() {
         for off in [OffSlot::Without, OffSlot::After] {
-            for seed in 1..2000u32 {
+            let limit = if cfg!(miri) { 33 } else { 2000u32 };
+            for seed in 1..limit {
                 let mut list = Playlist::new(6, seed, off);
                 let Slot::Song(mut last) = list.slot() else {
                     panic!()
