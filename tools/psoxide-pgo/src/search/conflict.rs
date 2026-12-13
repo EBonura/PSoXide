@@ -666,6 +666,29 @@ impl Laid {
         next
     }
 
+    /// The linker can realize several targets with the same hot addresses.
+    /// Unexecuted fill cannot affect replay, so spend the budget on distinct
+    /// placements, preserving the first (highest ranked) target for each.
+    fn distinct_moves(
+        &self,
+        link: &Link,
+        pool: &Pool,
+        i: usize,
+        gains: &[(f64, u32)],
+        limit: usize,
+    ) -> Vec<Self> {
+        if gains.is_empty() || limit == 0 || pool.0.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::from([self.ends(link, pool)]);
+        gains
+            .iter()
+            .map(|&(_, at)| self.moved(link, pool, i, at))
+            .filter(|candidate| seen.insert(candidate.ends(link, pool)))
+            .take(limit)
+            .collect()
+    }
+
     /// Where each entry's function ends.
     fn ends(&self, link: &Link, pool: &Pool) -> Vec<u32> {
         let mut at = link.start;
@@ -806,19 +829,11 @@ pub(super) fn refine(
                 .filter(|&(gain, _)| gain < 0.0)
                 .collect();
             gains.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            let targets: Vec<u32> = gains
-                .iter()
-                .take(settings.offsets)
-                .map(|&(_, at)| at)
-                .collect();
-            if targets.is_empty() {
+            let candidates = laid.distinct_moves(link, pool, i, &gains, settings.offsets);
+            if candidates.is_empty() {
                 continue;
             }
-            replayed += targets.len();
-            let candidates: Vec<Laid> = targets
-                .iter()
-                .map(|&at| laid.moved(link, pool, i, at))
-                .collect();
+            replayed += candidates.len();
             let results = score(
                 link,
                 traces,
@@ -1182,6 +1197,33 @@ mod tests {
             },
         );
         assert_eq!(three.listed, one.listed);
+    }
+
+    #[test]
+    fn equivalent_targets_do_not_consume_replay_slots() {
+        let link = link(&[32, 32, 64]);
+        let traces = traces_for(
+            &link,
+            &[Event::Run {
+                pc: link.start,
+                words: 8,
+            }],
+        );
+        let pool = Pool::new(&link, &traces);
+        let plan = Plan {
+            hot: vec![0],
+            target: vec![0],
+        };
+        let laid = Laid::new(plan, &link, &pool);
+        // 4 and 8 leave the original placement, 32 and 36 both use
+        // the 32-byte section. The second useful move is at 64.
+        let gains = [4, 8, 32, 36, 64].map(|at| (0.0, at));
+        let moves = laid.distinct_moves(&link, &pool, 0, &gains, 2);
+        assert_eq!(
+            moves.iter().map(|m| m.plan.target[0]).collect::<Vec<_>>(),
+            [32, 64]
+        );
+        assert!(laid.distinct_moves(&link, &pool, 0, &gains, 0).is_empty());
     }
 
     #[test]
