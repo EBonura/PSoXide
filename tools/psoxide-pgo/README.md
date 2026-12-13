@@ -163,10 +163,11 @@ psoxide-pgo choose  [GUEST] --profile PROFILE [--layout LAYOUT] --gate CMD [--va
                     [--pack CMD] [--frame-budget VBLANKS] [--rank deadline|work]
                     [--ram-floor BYTES] -- CARGO-ARGS...
 psoxide-pgo measure --frontend PATH --image PATH [--tape PATH] --polls A..B
-                    [--launch-arg ARG]... [--name NAME] [--wait-range START..END]...
+                    [--launch-arg ARG]... [--name NAME] [--wait-range START..END]... [--save-logs DIR]
+psoxide-pgo measure --read-logs DIR [--name NAME] [--wait-range START..END]...
 psoxide-pgo search  IN.layout LINK.map IMAGE.exe LINKER-SCRIPT OUT.layout
                     (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--threads N]
-                    [--start greedy|link|recorded] [--share F] [--passes N] [--top N] [--offsets N]
+                    [--start greedy|link|recorded|resume|refill] [--share F] [--passes N] [--top N] [--offsets N]
                     [--overlays MANIFEST]
 psoxide-pgo icache  LINK.map IMAGE.exe LINKER-SCRIPT (--trace NAME MAP EXE TRACE)...
                     [--order FILE]... [--at MAP EXE]... [--layout FILE]... [--functions]
@@ -694,6 +695,24 @@ hashes alone mislead. Commit the winner as the game's `PGO_VARIANT`, `off`
 included.
 
 ### measure
+
+For repeated analysis, append `--save-logs DIR` to a normal measurement.
+Use a new local directory per image, tape and phase. The directory holds
+raw RAM, the locating and full route logs, counts, samples, and a manifest.
+Keep it out of source control. A 948-frame VoXide run used 106 MiB. A failed capture can leave an incomplete
+directory. Only a successful run writes the manifest.
+
+```sh
+psoxide-pgo measure --frontend "$frontend" --image "$image" --tape "$tape" \
+    --polls 252..1200 --name scene --save-logs target/scene-0
+psoxide-pgo measure --read-logs target/scene-0 --name scene
+```
+
+The second command checks the saved files and recomputes scores without
+running the emulator. Supply any `--wait-range` arguments again to use
+them. The saved window and final hashes are fixed. This is analysis of
+one prior replay. A different image, tape, configuration or phase needs
+fresh measurement. The checksums detect accidental changes. They cannot establish provenance.
 
 Replays `--image` and prints `NAME.key=value` lines for a gate. The first
 group covers the route ticks that ran wholly inside the `--polls` window

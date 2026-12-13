@@ -68,7 +68,8 @@ pub const USAGE: &str = "\
                            [--baseline FILE [--baseline-tolerance PERCENT]]
                            [--link CMD] [--pack CMD] [--bench CMD] [--out TABLE] [-- CARGO-ARGS...]
        psoxide-pgo measure --frontend PATH --image PATH [--tape PATH] --polls A..B
-                           [--launch-arg ARG]... [--name NAME] [--wait-range START..END]...
+                           [--launch-arg ARG]... [--name NAME] [--wait-range START..END]... [--save-logs DIR]
+       psoxide-pgo measure --read-logs DIR [--name NAME] [--wait-range START..END]...
   GUEST: [--crate DIR] [--work DIR] [--patcher PATH] [--scanner PATH] [--stack-guard PATH]
          [--linker-script PATH]
   CARGO-ARGS: what follows `cargo` in the guest's own build, starting with `build`
@@ -153,6 +154,8 @@ struct Options {
     image: Option<PathBuf>,
     name: Option<String>,
     wait_ranges: Vec<(u32, u32)>,
+    save_logs: Option<PathBuf>,
+    read_logs: Option<PathBuf>,
     frame_budget: Option<u64>,
     ram_floor: Option<u32>,
     ram_fallbacks: Vec<String>,
@@ -234,6 +237,8 @@ fn parse(mode: &str, args: &[String]) -> Result<Options> {
                 }
             }
             "--image" => options.image = Some(path(value()?)?),
+            "--save-logs" if mode == "measure" => options.save_logs = Some(path(value()?)?),
+            "--read-logs" if mode == "measure" => options.read_logs = Some(path(value()?)?),
             "--name" => options.name = Some(value()?),
             "--wait-range" => options.wait_ranges.push(parse_range(&value()?)?),
             "--launch-arg" => options.launch_args.push(value()?),
@@ -1313,7 +1318,9 @@ fn split_work(
     let (Some(end_instructions), Some(end_cycles)) = (report.instructions, report.cycles) else {
         return Err("the frontend printed no final tick= and cycles=".into());
     };
-    let span_instructions = end_instructions - ticks[start].instructions_total;
+    let span_instructions = end_instructions
+        .checked_sub(ticks[start].instructions_total)
+        .ok_or("instruction count went backwards")?;
     let counted: u64 = counts.values().sum();
     if counted != span_instructions {
         return Err(format!(
@@ -1366,7 +1373,9 @@ fn split_work(
     let wait = split.wait;
     let wait_instructions: u64 = wait.values().sum();
     let wait_cycles = wait_cycles(&wait, &counts, &stalls);
-    let span_cycles = end_cycles - ticks[start].cycles_total;
+    let span_cycles = end_cycles
+        .checked_sub(ticks[start].cycles_total)
+        .ok_or("cycle count went backwards")?;
     // Frames presented in the span: the flips in its whole ticks, and the
     // one the replay stops on once it has passed poll `to`.
     let tail = &ticks[start + 1..];
@@ -1409,7 +1418,9 @@ fn split_work(
     })
 }
 
-/// The files one measuring replay writes, removed afterwards.
+mod capture;
+
+/// The files one measuring replay writes. Retained only with --save-logs.
 struct MeasureLogs {
     locate: PathBuf,
     route: PathBuf,
@@ -1423,8 +1434,12 @@ struct MeasureLogs {
 
 impl MeasureLogs {
     fn new() -> Self {
-        let file =
-            |name: &str| env::temp_dir().join(format!("psoxide-pgo-{}-{name}", std::process::id()));
+        Self::paths(|name| {
+            env::temp_dir().join(format!("psoxide-pgo-{}-{name}", std::process::id()))
+        })
+    }
+
+    fn paths(file: impl Fn(&str) -> PathBuf) -> Self {
         Self {
             locate: file("locate.csv"),
             route: file("route.csv"),
@@ -1437,17 +1452,22 @@ impl MeasureLogs {
         }
     }
 
-    fn remove(&self) {
-        for path in [
+    fn files(&self, icache: bool) -> impl Iterator<Item = &PathBuf> {
+        [
             &self.locate,
             &self.route,
             &self.lines,
             &self.mmio,
             &self.ram_load,
-            &self.icache,
             &self.windows,
             &self.ram,
-        ] {
+        ]
+        .into_iter()
+        .chain(icache.then_some(&self.icache))
+    }
+
+    fn remove(&self) {
+        for path in self.files(true) {
             let _ = fs::remove_file(path);
         }
     }
@@ -1509,6 +1529,22 @@ fn lists(frontend: &Path, flag: &str) -> Result<bool> {
 /// Run one replay and print its gameplay-window totals as `key=value` lines
 /// for a `choose` gate.
 fn measure(options: &Options) -> Result<()> {
+    if let Some(dir) = &options.read_logs {
+        if options.save_logs.is_some()
+            || options.frontend.is_some()
+            || options.image.is_some()
+            || !options.runs.is_empty()
+            || !options.launch_args.is_empty()
+        {
+            return Err("--read-logs cannot be combined with capture or launch options".into());
+        }
+        return capture::read(options, dir);
+    }
+    if let Some(dir) = &options.save_logs {
+        fs::create_dir(dir)
+            .map_err(|error| format!("measure needs a new directory {}: {error}", dir.display()))?;
+        return measure_with(options, &MeasureLogs::paths(|name| dir.join(name)));
+    }
     let logs = MeasureLogs::new();
     let measured = measure_with(options, &logs);
     logs.remove();
@@ -1576,6 +1612,39 @@ fn measure_with(options: &Options, logs: &MeasureLogs) -> Result<()> {
         );
     }
     let report = replay(command, "measuring replay")?;
+    let data = Measurement {
+        report,
+        polls,
+        words,
+        icache_lines,
+    };
+    summarize(options, logs, start, located, &data)?;
+    if let Some(dir) = &options.save_logs {
+        capture::save(dir, logs, &data, image, spec, &options.wait_ranges)?;
+    }
+    Ok(())
+}
+
+struct Measurement {
+    report: Report,
+    polls: (u64, u64),
+    words: bool,
+    icache_lines: bool,
+}
+
+fn summarize(
+    options: &Options,
+    logs: &MeasureLogs,
+    start: usize,
+    located: Tick,
+    data: &Measurement,
+) -> Result<()> {
+    let Measurement {
+        ref report,
+        polls,
+        words,
+        icache_lines,
+    } = *data;
     let ticks = read_route_log(&logs.route)?;
     same_at(&ticks, start, located)?;
     let window: Vec<usize> = (1..ticks.len())
@@ -1600,7 +1669,7 @@ fn measure_with(options: &Options, logs: &MeasureLogs) -> Result<()> {
         logs,
         &ticks,
         start,
-        &report,
+        report,
         polls.1,
         unit,
         &options.wait_ranges,
@@ -1624,7 +1693,7 @@ fn measure_with(options: &Options, logs: &MeasureLogs) -> Result<()> {
     }
     // Final-state hashes at the stop poll: equal across builds only for a
     // guest whose simulation does not depend on its own speed.
-    for (key, value) in report.hashes {
+    for (key, value) in &report.hashes {
         println!("{name}.{key}={value}");
     }
     Ok(())
