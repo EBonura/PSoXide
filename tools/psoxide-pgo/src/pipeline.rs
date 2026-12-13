@@ -1867,7 +1867,7 @@ fn place(guest: &Guest, linked: &Linked, layout: &Path, compile: &str) -> Result
         .map
         .as_deref()
         .ok_or("an +order variant needs the link map, and the link wrote none")?;
-    let sections = layout::read_map(&fs::read_to_string(map)?);
+    let sections = layout::placement_sections(&fs::read_to_string(map)?);
     let image = layout::Image::parse(&fs::read(&linked.exe)?)?;
     let profile = layout::Layout::parse(&fs::read_to_string(layout)?)
         .map_err(|error| format!("{}: {error}", layout.display()))?;
@@ -1947,7 +1947,7 @@ fn order(guest: &Guest, options: &Options) -> Result<()> {
         .as_deref()
         .ok_or("order needs the link map, and the link wrote none")?;
     let map_text = fs::read_to_string(map)?;
-    let sections = layout::read_map(&map_text);
+    let sections = layout::placement_sections(&map_text);
     let image_bytes = fs::read(&linked.exe)?;
     let work = guest.work_dir(&linked.exe)?;
     let disc = work.join("order.bin");
