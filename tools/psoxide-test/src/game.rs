@@ -300,12 +300,22 @@ impl WaitRange {
     }
 }
 
+/// Upper bound on late frames within a single replay.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+pub struct FrameBudget {
+    pub vblanks: std::num::NonZeroU32,
+    pub max_late: u64,
+}
+
 /// One speed window on a poll-bound tape.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Window {
     pub name: String,
     pub build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_budget: Option<FrameBudget>,
     /// Additional idle loops for psoxide-pgo measure, resolved on this build.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wait_ranges: Vec<WaitRange>,
@@ -772,6 +782,12 @@ impl Game {
             .chain(self.traces.iter().map(|w| (w, "[[trace]]")));
         for (w, what) in rows {
             known(&w.build, what)?;
+            if w.frame_budget.is_some() && what != "[[speed]]" {
+                return Err(format!(
+                    "{what} `{}`: frame_budget applies only to [[speed]]",
+                    w.name
+                ));
+            }
             for r in &w.wait_ranges {
                 if what != "[[speed]]" {
                     return Err(format!(
@@ -1432,6 +1448,20 @@ map = "link.map"
     fn a_stage_must_name_a_declared_build() {
         let text = format!("{MINIMAL}[[size]]\nbuild = \"gate\"\n");
         assert!(Game::parse(&text).unwrap_err().contains("`gate`"));
+    }
+
+    #[test]
+    fn a_frame_budget_requires_a_positive_duration_and_a_speed_window() {
+        let text = format!("{MINIMAL}[[speed]]\nname='walk'\nbuild='ship'\ntape='t'\npolls=[1,9]\nframe_budget={{vblanks=2,max_late=0}}\n");
+        assert_eq!(
+            Game::parse(&text).unwrap().windows[0]
+                .frame_budget
+                .unwrap()
+                .max_late,
+            0
+        );
+        assert!(Game::parse(&text.replace("vblanks=2", "vblanks=0")).is_err());
+        assert!(Game::parse(&text.replace("[[speed]]", "[[trace]]")).is_err());
     }
 
     #[test]

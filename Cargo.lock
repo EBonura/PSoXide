@@ -545,6 +545,7 @@ dependencies = [
  "image",
  "libc",
  "psoxide-size",
+ "psx-gate",
  "psx-library",
  "serde",
  "serde_json",

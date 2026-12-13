@@ -163,8 +163,16 @@ psoxide-test run --tier full --profile landing   # lighter, opt-in, never instal
 | speed rows | every row: the window (the console model, `real`) and each `models` row | the window's `real` row only; each `<name>@<model>` row is a skip naming the landing profile, not measured |
 | speed: work per frame, frames presented | mean worse-by over the offsets <= the blessed phase spread | the same, plus `landing_work_slack_permille` thousandths of the blessed mean (per `[[speed]]` window, default 50 = 5%): work may rise and flips may drop by that much |
 | speed: p99 | judged as above | reported as a skip (value and baseline kept), not judged |
-| frames by vblank count | reported, not judged | the same |
+| frames by vblank count | reported, judged when `frame_budget` is set | the same |
 | result JSON | `"schema": 1`, no `profile` key (byte-identical to results before profiles) | `"schema": 2`, `"profile": "landing"`; the verdict line reads `LANDING-PROFILE PASS ... NOT an install pass` |
+
+For a hard pacing limit, add `frame_budget = { vblanks = 2, max_late = 1 }` to a
+`[[speed]]` window. This example allows one interval longer than two VBlanks per
+measured model and phase offset. Set `max_late = 0` for a strict deadline. The
+budget is checked independently of the mean work tolerance. It uses the raw
+histogram even on a receipt hit, so changing the limit requires no new replay.
+Missing or inconsistent intervals fail the check. A window with N flips must
+report N − 1 complete intervals. Leave the field out to report the histogram only.
 
 `--profile landing` is refused outside `run --tier full`, and with `--all-models`. A disc image run
 on the install profile refuses a `[[requires]]` member whose result is landing-profile.

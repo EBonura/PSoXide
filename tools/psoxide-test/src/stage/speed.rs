@@ -35,6 +35,47 @@ pub fn parse_measure(output: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Rejudge raw measurements, including receipt hits, at each model and phase.
+fn judge_pacing(
+    row: &str,
+    offset: i32,
+    budget: crate::game::FrameBudget,
+    metrics: &BTreeMap<String, String>,
+) -> Check {
+    let name = format!("{row} pacing at offset {offset}");
+    let Some(bins) = metrics
+        .get("vblanks")
+        .and_then(|v| psx_gate::pacing::parse_vblanks(v))
+    else {
+        return Check::fail(
+            name,
+            "missing or invalid VBlank histogram, need at least two flips",
+        );
+    };
+    let duration = u64::from(budget.vblanks.get());
+    let (late, total) = psx_gate::pacing::missed(&bins, duration);
+    if metrics
+        .get("flips")
+        .and_then(|n| n.parse::<u64>().ok())
+        .and_then(|n| n.checked_sub(1))
+        != Some(total)
+    {
+        return Check::fail(
+            name,
+            "VBlank histogram must cover exactly one fewer interval than flips",
+        );
+    }
+    let detail = format!(
+        "{late}/{total} frames over {duration} VBlanks, limit {}",
+        budget.max_late
+    );
+    if late > budget.max_late {
+        Check::fail(name, detail)
+    } else {
+        Check::pass(name, detail)
+    }
+}
+
 /// Judge one metric over the offsets that ran. `higher_is_better` for flips.
 ///
 /// The bar: the mean over the offsets of how much worse each offset is than its blessed value
@@ -403,6 +444,11 @@ pub fn run(ctx: &Ctx<'_>, all_offsets: bool) -> StageResult {
         .flat_map(|w| w.rows().into_iter().map(move |(row, _)| (row, w)))
         .collect();
     for (name, rows) in &by_window {
+        if let Some(budget) = windows_by_row[*name].frame_budget {
+            for (offset, metrics) in rows {
+                checks.push(judge_pacing(name, *offset, budget, metrics));
+            }
+        }
         let base = ctx.baseline.as_ref().and_then(|b| b.speed.get(*name));
         let Some(base) = base else {
             checks.push(Check::fail(
@@ -1165,6 +1211,28 @@ fn find_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_rejudges_the_same_measurement_and_rejects_incomplete_evidence() {
+        let check = |max_late, m: &BTreeMap<String, String>| {
+            judge_pacing(
+                "walk@mister",
+                -1,
+                crate::game::FrameBudget {
+                    vblanks: 2.try_into().unwrap(),
+                    max_late,
+                },
+                m,
+            )
+        };
+        let mut m = parse_measure("m.flips=101\nm.vblanks=1:40,2:59,3:1\n");
+        assert_eq!(check(1, &m).status, Status::Pass);
+        assert_eq!(check(0, &m).status, Status::Fail);
+        m.insert("flips".into(), "102".into());
+        assert_eq!(check(1, &m).status, Status::Fail);
+        m.remove("vblanks");
+        assert_eq!(check(1, &m).status, Status::Fail);
+    }
 
     #[test]
     fn wait_receipts_preserve_legacy_keys_and_track_relinks_and_declarations() {

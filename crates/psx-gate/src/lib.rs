@@ -5,5 +5,6 @@
 //! scan lives in `psoxide-hazard` (`psx-gate`).
 
 pub mod features;
+pub mod pacing;
 pub mod press;
 pub mod profile;

@@ -13,6 +13,7 @@ image = { workspace = true }
 libc = "0.2"
 psoxide-size = { path = "../psoxide-size" }
 psx-library = { path = "../../crates/psx-library" }
+psx-gate = { path = "../../crates/psx-gate" }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

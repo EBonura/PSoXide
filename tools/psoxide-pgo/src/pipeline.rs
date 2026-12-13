@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::{env, fs};
 
 use object::Object;
+use psx_gate::pacing::{missed, parse_vblanks};
 
 use crate::ladder::{self, Rig};
 use crate::{layout, Result};
@@ -2108,32 +2109,12 @@ fn number(row: &GateRow, key: &str) -> Option<f64> {
         .and_then(|(_, value)| value.parse().ok())
 }
 
-/// A `vblanks` column (`1:748,2:27`) as (vblanks, frames) pairs.
-fn parse_vblanks(text: &str) -> Option<Vec<(u64, u64)>> {
-    text.split(',')
-        .map(|pair| {
-            let (vblanks, frames) = pair.split_once(':')?;
-            Some((vblanks.parse().ok()?, frames.parse().ok()?))
-        })
-        .collect()
-}
-
 /// The pacing most frames kept, the fewer vblanks on a tie.
 fn modal_budget(histogram: &[(u64, u64)]) -> Option<u64> {
     histogram
         .iter()
         .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
         .map(|&(vblanks, _)| vblanks)
-}
-
-/// Frames on screen for more than `budget` vblanks, and all frames.
-fn missed(histogram: &[(u64, u64)], budget: u64) -> (u64, u64) {
-    let over = histogram
-        .iter()
-        .filter(|(vblanks, _)| *vblanks > budget)
-        .map(|(_, frames)| frames)
-        .sum();
-    (over, histogram.iter().map(|(_, frames)| frames).sum())
 }
 
 /// The gate columns named `key` or `NAME.key`, in the order they appear.
