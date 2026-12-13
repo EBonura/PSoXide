@@ -394,6 +394,15 @@ offset.
    the objective. A move refills only the gaps beside the function it moves,
    so the rest of the layout stays put.
 
+The search compares the refined order with the exact greedy or recorded
+start and the start rebuilt with cold gap fillers. It writes the recordable
+order with the lowest weighted objective, preferring the original on ties.
+A raw `--start link` has no ordering file, so only its rebuilt order competes
+with the refinement. The rebuilt start still supplies the normalization
+denominators. The log shows each window from the actual start to the chosen
+order. Individual windows may regress even when the weighted result improves.
+Weights must be finite and nonnegative with at least one positive window.
+
 Nothing is drawn at random: the same traces and layout give the same file on
 any thread count. It cannot split a function's hot and cold parts, which the
 ordering file cannot do either: it places whole input sections.

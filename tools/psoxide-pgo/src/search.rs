@@ -1126,6 +1126,9 @@ fn parse(args: &[String]) -> Result<Args> {
                 let value = take(&mut at, 1, flag)?.remove(0);
                 let (name, weight) = value.split_once('=').ok_or("--weight wants NAME=WEIGHT")?;
                 let weight: f64 = weight.parse().map_err(|_| "--weight wants a number")?;
+                if !weight.is_finite() || weight < 0.0 {
+                    return Err("--weight must be finite and nonnegative".into());
+                }
                 parsed.weights.insert(name.to_string(), weight);
             }
             "--order" => parsed.orders.push(take(&mut at, 1, flag)?.remove(0)),
@@ -1161,6 +1164,13 @@ fn parse(args: &[String]) -> Result<Args> {
     }
     if parsed.traces.is_empty() {
         return Err("at least one --trace NAME MAP EXE TRACE is needed".into());
+    }
+    if parsed
+        .traces
+        .iter()
+        .all(|t| parsed.weights.get(&t.name) == Some(&0.0))
+    {
+        return Err("at least one trace must have positive weight".into());
     }
     if parsed.refine.passes == 0 {
         // A search of no passes writes the constructed layout with the searched stamp, which
@@ -1254,12 +1264,21 @@ fn load_traces(
 }
 
 fn stalls_line(traces: &Traces, address: &[u32]) -> String {
+    format_stalls(traces, &window_stalls(traces, address))
+}
+
+fn window_stalls(traces: &Traces, address: &[u32]) -> Vec<u64> {
+    (0..traces.windows.len())
+        .map(|w| traces.simulate(w, address).stalls)
+        .collect()
+}
+
+fn format_stalls(traces: &Traces, stalls: &[u64]) -> String {
     let mut line = String::new();
     let mut total = 0;
-    for (w, window) in traces.windows.iter().enumerate() {
-        let outcome = traces.simulate(w, address);
-        total += outcome.stalls;
-        let _ = write!(line, " {}={}", window.name, outcome.stalls);
+    for (window, &cycles) in traces.windows.iter().zip(stalls) {
+        total += cycles;
+        let _ = write!(line, " {}={}", window.name, cycles);
     }
     format!("total={total}{line}")
 }
@@ -1356,12 +1375,12 @@ fn run_search(args: &Args) -> Result<()> {
     let bound = layout::bind(&profile, &link.sections, &link.image);
     println!("layout profile: {}", bound.coverage);
     bound.coverage.gate()?;
-    let address = match args.start.as_str() {
+    let seed = match args.start.as_str() {
         "greedy" => {
             let placement = layout::place(&link.sections, &link.image, &bound, &patterns);
-            link.realize(&placement.order)
+            placement.order
         }
-        "link" => link.sections.iter().map(|section| section.start).collect(),
+        "link" => Vec::new(),
         "recorded" => {
             let recorded = profile
                 .placement
@@ -1369,17 +1388,63 @@ fn run_search(args: &Args) -> Result<()> {
                 .ok_or("--start recorded needs a layout with a recorded placement")?;
             let placement =
                 layout::recorded_order(recorded, &link.sections, &link.image, &patterns)?;
-            link.realize(&placement.order)
+            placement.order
         }
         other => return Err(format!("--start wants greedy, link or recorded, not {other}").into()),
     };
-    let pool = Pool::new(&link, &traces);
-    let start = plan_of(&link, &traces, &address);
+    run_conflict(args, &text, &link, &traces, &seed, output)
+}
+
+/// A reconstructed plan can choose different cold filler from the original
+/// order. Keep both as challengers to the independently constructed layout.
+struct Candidate<'a> {
+    name: &'a str,
+    listed: &'a [usize],
+    stalls: &'a [u64],
+}
+
+fn best_layout<'a>(
+    link: &Link,
+    traces: &Traces,
+    baseline: &[u64],
+    candidates: [Candidate<'a>; 3],
+) -> Result<Candidate<'a>> {
+    candidates
+        .into_iter()
+        .filter(|c| {
+            !c.listed.is_empty()
+                && c.listed
+                    .iter()
+                    .all(|&k| link.movable(k) && link.hash(k).is_some())
+        })
+        .min_by(|a, b| {
+            objective(traces, a.stalls, baseline).total_cmp(&objective(traces, b.stalls, baseline))
+        })
+        .ok_or_else(|| "search found no recordable placement".into())
+}
+
+fn run_conflict(
+    args: &Args,
+    text: &str,
+    link: &Link,
+    traces: &Traces,
+    seed: &[usize],
+    output: &str,
+) -> Result<()> {
+    let address = if args.start == "link" {
+        link.sections.iter().map(|section| section.start).collect()
+    } else {
+        link.realize(seed)
+    };
+    let seed_stalls = window_stalls(traces, &address);
+    let pool = Pool::new(link, traces);
+    let start = plan_of(link, traces, &address);
+    let (start_listed, used) = start.listing(link, &pool);
     println!(
         "start ({}): {}; {} traced functions to place ({} B), {} cold ones to fill gaps with \
          ({} B), {} B of them used",
         args.start,
-        stalls_line(&traces, &address),
+        format_stalls(traces, &seed_stalls),
         start.hot.len(),
         start
             .hot
@@ -1388,31 +1453,15 @@ fn run_search(args: &Args) -> Result<()> {
             .sum::<u32>(),
         pool.0.len(),
         pool.0.iter().map(|&k| link.sections[k].size).sum::<u32>(),
-        start.listing(&link, &pool).1
+        used
     );
     let began = std::time::Instant::now();
-    run_conflict(args, &text, &link, &traces, &address, output, began)
-}
-
-/// `search`: build the placement from the traces'
-/// conflicts and refine it ([`conflict`]). Its objective is normalised by
-/// the stalls of `--start`'s placement laid out as `search` lays out a plan,
-/// so it reads like a search's from the same start.
-fn run_conflict(
-    args: &Args,
-    text: &str,
-    link: &Link,
-    traces: &Traces,
-    start_address: &[u32],
-    output: &str,
-    began: std::time::Instant,
-) -> Result<()> {
-    let start = plan_of(link, traces, start_address);
-    let start_listed = start.listing(link, &Pool::new(link, traces)).0;
-    let start_address = link.realize(&start_listed);
-    let baseline: Vec<u64> = (0..traces.windows.len())
-        .map(|w| traces.simulate(w, &start_address).stalls)
-        .collect();
+    let normalized = link.realize(&start_listed);
+    let baseline = if normalized == address {
+        seed_stalls.clone()
+    } else {
+        window_stalls(traces, &normalized)
+    };
     let scale: Vec<f64> = traces
         .windows
         .iter()
@@ -1470,6 +1519,32 @@ fn run_conflict(
         &baseline,
         &refine,
     );
+    let selected = best_layout(
+        link,
+        traces,
+        &baseline,
+        [
+            Candidate {
+                name: &args.start,
+                listed: seed,
+                stalls: &seed_stalls,
+            },
+            Candidate {
+                name: "normalized",
+                listed: &start_listed,
+                stalls: &baseline,
+            },
+            Candidate {
+                name: "refined",
+                listed: &refined.listed,
+                stalls: &refined.stalls,
+            },
+        ],
+    )?;
+    println!(
+        "refined objective {:.6}, selected {}",
+        refined.cost, selected.name
+    );
     let summary = format!(
         "method conflict share {} passes {} top {} offsets {}: {} window replays, {} moves kept, \
          objective {:.4} -> {:.4}",
@@ -1479,8 +1554,8 @@ fn run_conflict(
         refine.offsets,
         refined.evaluations,
         refined.accepted,
-        objective(traces, &baseline, &baseline),
-        refined.cost,
+        objective(traces, &seed_stalls, &baseline),
+        objective(traces, selected.stalls, &baseline),
     );
     println!(
         "search: {summary} in {:.0} s",
@@ -1489,10 +1564,10 @@ fn run_conflict(
     for (w, window) in traces.windows.iter().enumerate() {
         println!(
             "  {}: {} -> {} stall cycles",
-            window.name, baseline[w], refined.stalls[w]
+            window.name, seed_stalls[w], selected.stalls[w]
         );
     }
-    let placement = recorded(link, &refined.listed);
+    let placement = recorded(link, selected.listed);
     let names: Vec<String> = traces
         .windows
         .iter()
@@ -1861,6 +1936,87 @@ mod tests {
             .collect();
         args.extend(extra.iter().map(ToString::to_string));
         parse(&args)
+    }
+
+    #[test]
+    fn search_preserves_a_better_recorded_order() {
+        let link = link(&[16, 4080, 16]);
+        let events: Vec<_> = [0x8001_0000, 0x8001_1000]
+            .into_iter()
+            .cycle()
+            .take(100)
+            .map(|pc| Event::Run { pc, words: 4 })
+            .collect();
+        let mut traces = traces_for(&link, &events);
+        let seed = [0, 2];
+        let bad = [0, 1, 2];
+        let fast = window_stalls(&traces, &link.realize(&seed));
+        let slow = window_stalls(&traces, &link.realize(&bad));
+        assert!(fast[0] < slow[0]);
+        let selected = best_layout(
+            &link,
+            &traces,
+            &slow,
+            [
+                Candidate {
+                    name: "seed",
+                    listed: &seed,
+                    stalls: &fast,
+                },
+                Candidate {
+                    name: "normalized",
+                    listed: &bad,
+                    stalls: &slow,
+                },
+                Candidate {
+                    name: "refined",
+                    listed: &bad,
+                    stalls: &slow,
+                },
+            ],
+        )
+        .unwrap();
+        let saved = recorded(&link, selected.listed);
+        assert_eq!(
+            layout::recorded_order(&saved, &link.sections, &link.image, &[])
+                .unwrap()
+                .order,
+            seed
+        );
+        traces
+            .read("second", 3.0, &encode(&events), &link, &link)
+            .unwrap();
+        let choice = best_layout(
+            &link,
+            &traces,
+            &[100, 100],
+            [
+                Candidate {
+                    name: "link",
+                    listed: &[],
+                    stalls: &[0, 0],
+                },
+                Candidate {
+                    name: "normalized",
+                    listed: &bad,
+                    stalls: &[100, 100],
+                },
+                Candidate {
+                    name: "refined",
+                    listed: &seed,
+                    stalls: &[150, 75],
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(choice.name, "refined");
+    }
+
+    #[test]
+    fn invalid_search_weights_are_rejected() {
+        for value in ["a=NaN", "a=inf", "a=-1", "a=0"] {
+            assert!(parsed(&["--weight", value]).is_err());
+        }
     }
 
     #[test]
