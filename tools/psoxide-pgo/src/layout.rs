@@ -677,6 +677,15 @@ pub struct RecordedEntry {
     pub key: String,
 }
 
+impl RecordedEntry {
+    pub(crate) fn matches(&self, section: &Section, image: &Image) -> bool {
+        section.size / 4 == self.words
+            && image.words(section).is_some_and(|words| {
+                code_hash(&words) == self.hash || code_hash_v2(&words) == self.hash
+            })
+    }
+}
+
 const START_TAG: &str = "s";
 const ENTRY_TAG: &str = "o";
 
@@ -1585,12 +1594,10 @@ pub fn recorded_order(
     let mut order = Vec::with_capacity(recorded.entries.len());
     let mut placed = Vec::with_capacity(recorded.entries.len());
     for entry in &recorded.entries {
-        let same = index.get(entry.key.as_str()).copied().filter(|&k| {
-            sections[k].size / 4 == entry.words
-                && image.words(&sections[k]).is_some_and(|words| {
-                    code_hash(&words) == entry.hash || code_hash_v2(&words) == entry.hash
-                })
-        });
+        let same = index
+            .get(entry.key.as_str())
+            .copied()
+            .filter(|&k| entry.matches(&sections[k], image));
         match same {
             Some(k) => {
                 order.push(k);

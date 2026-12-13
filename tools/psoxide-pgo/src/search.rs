@@ -48,6 +48,7 @@ use crate::overlays::{Manifest, Overlays, Place};
 use crate::Result;
 
 mod conflict;
+mod refill;
 
 /// I-cache sets and size.
 const SETS: usize = 256;
@@ -1044,7 +1045,7 @@ pub fn recorded(link: &Link, listed: &[usize]) -> layout::Recorded {
 pub const USAGE: &str = "\
        psoxide-pgo search <in.layout> <link.map> <image.exe> <linker-script> <out.layout>
                           (--trace NAME MAP EXE TRACE)... [--weight NAME=W]... [--threads N]
-                          [--start greedy|link|recorded|resume] [--share F] [--passes N] [--top N]
+                          [--start greedy|link|recorded|resume|refill] [--share F] [--passes N] [--top N]
                           [--offsets N] [--overlays MANIFEST]
        psoxide-pgo icache <link.map> <image.exe> <linker-script> (--trace NAME MAP EXE TRACE)...
                           [--order FILE]... [--at MAP EXE]... [--layout FILE]... [--functions]
@@ -1381,6 +1382,15 @@ fn run_search(args: &Args) -> Result<()> {
             placement.order
         }
         "link" => Vec::new(),
+        "refill" => refill::seed(
+            &link,
+            &traces,
+            &bound,
+            profile
+                .placement
+                .as_ref()
+                .ok_or("--start refill needs a recorded placement")?,
+        )?,
         "recorded" | "resume" => {
             let recorded = profile
                 .placement
@@ -1391,9 +1401,10 @@ fn run_search(args: &Args) -> Result<()> {
             placement.order
         }
         other => {
-            return Err(
-                format!("--start wants greedy, link, recorded or resume, not {other}").into(),
+            return Err(format!(
+                "--start wants greedy, link, recorded, resume or refill, not {other}"
             )
+            .into())
         }
     };
     run_conflict(args, &text, &link, &traces, &seed, output)
@@ -1490,11 +1501,11 @@ fn run_conflict(
         );
     }
     let lines = conflict::Lines::new(traces);
-    let initial = if args.start == "resume" {
+    let initial = if matches!(args.start.as_str(), "resume" | "refill") {
         let laid = conflict::Laid::restore(start, &pool, seed).ok_or(
             "cannot resume this order with the current hot sections, use --start recorded to rebuild it",
         )?;
-        println!("resuming refinement with the exact recorded gap fillers");
+        println!("refining the supplied section order directly");
         (laid, seed_stalls.clone())
     } else {
         let built =
@@ -1552,8 +1563,8 @@ fn run_conflict(
         "refined objective {:.6}, selected {}",
         refined.cost, selected.name
     );
-    let source = if args.start == "resume" {
-        "resume".to_string()
+    let source = if matches!(args.start.as_str(), "resume" | "refill") {
+        args.start.clone()
     } else {
         format!("share {}", args.share)
     };

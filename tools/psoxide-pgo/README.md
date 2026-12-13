@@ -366,8 +366,14 @@ For a quick additional pass on the same linked code and traces, use
 `--start resume --passes 1`. This skips construction and refines the saved
 order directly, including its exact gap fillers. The construction setting
 `--share` has no effect here. If the traced sections no longer fit the saved
-order, use `--start recorded` to reconstruct it. After code changes that
-invalidate recorded hashes, start from a freshly bound greedy layout.
+order, use `--start recorded` to reconstruct it. If only cold fillers changed,
+try `--start refill`. It requires full profile binding and an unchanged
+start address. It keeps matching entries in place and tries one or two
+unused cold sections per gap, including linker alignment. Every traced
+movable section must retain its address in the seed. Refinement can then
+move sections and scores the result against the repaired seed. This
+bounded search can miss a feasible fill. Fall back to a fresh greedy
+search if repair fails. Always verify the final link and benchmark it.
 
 The traces are working files (Half-Life: 105 to 125 MB each, 700 to 780
 million instructions per window): delete them once the layout is committed.
