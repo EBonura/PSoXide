@@ -49,7 +49,10 @@
 {% set sdk = load_data(path="data/sdk.json") %}
 <div class="table-wrap"><table>
 <thead><tr><th>{% if what == "crates" %}Crate{% else %}Example{% endif %}</th><th>{% if what == "crates" %}Purpose{% else %}Shows{% endif %}</th></tr></thead>
-<tbody>{% for row in sdk[what] %}<tr><td><a href="{{ get_url(path='@/docs/' ~ what ~ '/' ~ row.name ~ '.md') }}"><code>{{ row.name }}</code></a></td><td>{% if what == "crates" %}{{ row.purpose | markdown(inline=true) | safe }}{% else %}{{ row.shows | markdown(inline=true) | safe }}{% endif %}</td></tr>{% endfor %}</tbody>
+<tbody>{% for row in sdk[what] %}
+{% set guide = "docs/" ~ what ~ "/" ~ row.name ~ ".md" %}
+{% set local = load_data(path="content/" ~ guide, format="plain", required=false) %}
+<tr><td>{% if local %}<a href="{{ get_url(path='@/' ~ guide) }}"><code>{{ row.name }}</code></a>{% else %}<a href="{{ row.url }}"><code>{{ row.name }}</code> (source)</a>{% endif %}</td><td>{% if what == "crates" %}{{ row.purpose | markdown(inline=true) | safe }}{% else %}{{ row.shows | markdown(inline=true) | safe }}{% endif %}</td></tr>{% endfor %}</tbody>
 </table></div>
 {% endcomponent sdk_index %}
 
@@ -121,6 +124,9 @@
 {% component sdk_crate(name: string) %}
 {% set reference = load_data(path="data/sdk-reference.json") %}
 {% set crate = [c for c in reference.crates if c.name == name] | first %}
+{% if not crate %}
+<p>This crate was added after the pinned API reference. <a href="https://github.com/EBonura/PSoXide/tree/main/sdk/crates/{{ name }}">Read its source and manifest on main</a>.</p>
+{% else %}
 {% set source = "https://github.com/EBonura/PSoXide/blob/" ~ reference.revision ~ "/sdk/crates/" ~ name ~ "/" %}
 <p class="small muted">SDK revision <code>{{ reference.revision | truncate(length=12, end="") }}</code>. Structure, dependencies and features below come from this revision.</p>
 <div class="btn-row">
@@ -141,6 +147,7 @@
 <details class="source-file" open><summary>{{ crate.files | length }} source and manifest files</summary>
 <ul>{% for file in crate.files %}<li><a href="{{ source }}{{ file.path }}"><code>{{ file.path }}</code></a>{% if file.summary %}: {{ file.summary | markdown(inline=true) | safe }}{% endif %}</li>{% endfor %}</ul>
 </details>
+{% endif %}
 {% endcomponent sdk_crate %}
 
 {% component sdk_example_source(name: string) %}
