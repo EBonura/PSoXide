@@ -101,10 +101,15 @@ impl Client {
 
     fn send(&mut self, message: &Json) -> Result<()> {
         let stdin = self.stdin.as_mut().ok_or("server stdin is closed")?;
-        stdin.write_all(message.dumps(None, false).as_bytes())?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
-        Ok(())
+        // A server exit can surface on either side of the request.
+        stdin
+            .write_all(message.dumps(None, false).as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::BrokenPipe => Error("server closed the pipe".into()),
+                _ => err.into(),
+            })
     }
 
     /// Send a request and wait for the response with its id, skipping any other
@@ -491,11 +496,28 @@ echo '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"nope"}}'"#,
 
     #[test]
     fn a_closed_pipe_is_reported() {
+        // Consume both initialization messages and the request, then exit
+        // without a response. This forces EOF on the read side.
+        let mut client = scripted_server(
+            r#"read l; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read l; read l"#,
+        );
+        assert_closed_pipe(&mut client);
+        client.close().unwrap();
+    }
+
+    #[test]
+    fn a_server_exit_before_the_request_is_reported() {
         let mut client =
-            scripted_server("read l; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; read l");
+            scripted_server(r#"read l; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read l"#);
+        assert!(client.child.wait().unwrap().success());
+        assert_closed_pipe(&mut client);
+        client.close().unwrap();
+    }
+
+    fn assert_closed_pipe(client: &mut Client) {
         let error = client.call("status", Json::Object(Vec::new())).unwrap_err();
         assert_eq!(error.0, "server closed the pipe");
-        client.close().unwrap();
+        assert!(is_rpc_failure(&error));
     }
 
     #[test]
