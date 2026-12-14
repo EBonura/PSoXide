@@ -663,6 +663,18 @@ impl<
         current_room: RoomIndex,
         out: &mut S,
     ) -> Option<usize> {
+        self.collect_collision_blockers_filtered(props, current_room, out, |_, _| true)
+    }
+
+    /// Keep movement-only exclusions local to the moving actor, while all
+    /// other collision queries still see the full live box geometry.
+    pub fn collect_collision_blockers_filtered<S: BoundedSink<CharacterCollisionAabb>>(
+        &self,
+        props: &'static [LevelBoxPropRecord],
+        current_room: RoomIndex,
+        out: &mut S,
+        include: impl Fn(usize, RoomPoint) -> bool,
+    ) -> Option<usize> {
         let mut count = 0usize;
         for (index, prop) in props.iter().enumerate() {
             if prop.room != current_room
@@ -673,6 +685,9 @@ impl<
                 continue;
             }
             let (min, max) = self.live_collision_aabb(index)?;
+            if !include(index, max) {
+                continue;
+            }
             let blocker = CharacterCollisionAabb::new(min, max);
             if !blocker.is_strictly_valid() {
                 return None;
@@ -688,7 +703,7 @@ impl<
     /// Current world-space physical bounds for one box, including its
     /// transient falling offset. Rendering, checked collision, and break
     /// probes all consume this single position authority.
-    fn live_collision_aabb(&self, index: usize) -> Option<(RoomPoint, RoomPoint)> {
+    pub fn live_collision_aabb(&self, index: usize) -> Option<(RoomPoint, RoomPoint)> {
         let runtime = self.runtime.get(index)?;
         let fall_y = self.fall.get(index)?.fall_y;
         let slide = self.slide.get(index)?.map(i32::from);

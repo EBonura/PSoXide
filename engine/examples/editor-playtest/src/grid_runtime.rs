@@ -139,6 +139,110 @@ impl fmt::Display for GridRuntimeInitError {
     }
 }
 
+/// A shutter only seals an end-wall opening if the whole portal fits.
+/// Inside the slab the camera may see through its near-clipped face.
+#[cfg(feature = "opaque-shutters")]
+fn shutter_covers(
+    eye_z: i32,
+    (lo, hi): ([i32; 3], [i32; 3]),
+    min: [i32; 3],
+    max: [i32; 3],
+) -> bool {
+    min[2] == max[2]
+        && (eye_z < lo[2] || eye_z > hi[2])
+        && (0..3).all(|a| lo[a] <= min[a] && hi[a] >= max[a])
+}
+
+#[cfg(feature = "opaque-shutters")]
+fn sealed_panel(
+    p: &psx_grid::Portal,
+    origin: [i32; 3],
+    (lo, hi): ([i32; 3], [i32; 3]),
+) -> bool {
+    p.v.iter().all(|v| {
+        v[2] == p.v[0][2]
+            && (0..3).all(|k| {
+                let value = origin[k] + i32::from(v[k]);
+                lo[k] <= value && value <= hi[k]
+            })
+    })
+}
+
+/// For a sealed room with openings only on its Z ends, rays from outside
+/// must enter through the facing end. Leave side openings and seams alone.
+#[cfg(all(feature = "sealed-interiors", feature = "opaque-shutters"))]
+fn facing_end_sealed(
+    eye_z: i32,
+    origin: [i32; 3],
+    end_z: i32,
+    panels: &[psx_grid::Portal],
+    slabs: &[Option<([i32; 3], [i32; 3])>],
+) -> bool {
+    let near = if eye_z > end_z {
+        end_z
+    } else if eye_z < origin[2] {
+        origin[2]
+    } else {
+        return false;
+    };
+    for &(lo, hi) in slabs.iter().flatten() {
+        if near < lo[2] || near > hi[2] || (lo[2]..=hi[2]).contains(&eye_z) {
+            continue;
+        }
+        let mut seen = false;
+        for panel in panels {
+            let z = origin[2] + i32::from(panel.v[0][2]);
+            if z == near {
+                if !sealed_panel(panel, origin, (lo, hi)) {
+                    return false;
+                }
+                seen = true;
+            } else if (z != origin[2] && z != end_z)
+                || panel.v.iter().any(|v| v[2] != panel.v[0][2])
+            {
+                return false;
+            }
+        }
+        return seen;
+    }
+    false
+}
+
+/// A closed shutter can cover one aisle while a neighbouring aisle stays
+/// open. Trim covered end panels without copying the portal list. A panel
+/// in the middle remains visible, as does the last opening on each wall.
+#[cfg(feature = "opaque-shutters")]
+fn open_panels(
+    mut panels: &[psx_grid::Portal],
+    origin: [i32; 3],
+    eye_z: i32,
+    shutter: Option<([i32; 3], [i32; 3])>,
+) -> &[psx_grid::Portal] {
+    let Some((lo, hi)) = shutter else {
+        return panels;
+    };
+    if (lo[2]..=hi[2]).contains(&eye_z) {
+        return panels;
+    }
+    while let Some((p, rest)) = panels.split_last() {
+        if !sealed_panel(p, origin, (lo, hi)) || !rest.iter().any(|r| r.v[0][2] == p.v[0][2]) {
+            break;
+        }
+        panels = rest;
+    }
+    panels
+}
+
+fn object_frustum(camera: WorldCamera, mut projection: ViewProjection) -> FrustumPlanes {
+    // Match the room pass's axis remap and view scale. The boxes here
+    // are eye-relative, so the translation stays zero.
+    let view = load_view_rotation(GteVec3I32::ZERO, world_view_rotation(camera));
+    projection.focal_length = camera.projection.focal_length;
+    projection.half_width = i32::from(camera.projection.screen_x) + 8;
+    projection.half_height = i32::from(camera.projection.screen_y) + 8;
+    FrustumPlanes::at_eye(&view.rotation, projection)
+}
+
 pub(super) struct GridRuntime {
     level: LevelView<'static>,
     /// The rooms in memory right now: the ones the streamer has read off the
@@ -167,10 +271,15 @@ pub(super) struct GridRuntime {
     /// Set once the first need set was resident.
     streamed_once: bool,
     renderer: GridRenderer,
+    walls: psx_grid::render::WallCache,
     /// State of the level's visual switches this frame, bit `i` set while
     /// slot `i` is on (`psx_grid::visual_switch`). Planes and meshes a logic
     /// record switches off are skipped.
     visual_switches: u32,
+    #[cfg(feature = "opaque-shutters")]
+    pub(super) shutter: Option<([i32; 3], [i32; 3])>,
+    #[cfg(all(feature = "sealed-interiors", feature = "opaque-shutters"))]
+    pub(super) room_shutters: [Option<([i32; 3], [i32; 3])>; 3],
     /// Every resident room's materials were bound when the set last changed.
     materials_epoch: Option<u32>,
     /// Scratch of [`bind_pending`].
@@ -182,6 +291,8 @@ pub(super) struct GridRuntime {
     projection: ViewProjection,
     /// Room the observer was last found in, the search hint.
     room_hint: usize,
+    /// Last successful room_of query. The hint wins ties for repeated queries.
+    room_query: Option<([i32; 3], u32)>,
     /// Scratch: rooms within the draw distance, then the ones that touch the
     /// frustum.
     draw_scratch: Vec<usize>,
@@ -318,6 +429,11 @@ impl GridRuntime {
         // rooms are resident.
         let renderer = GridRenderer::with_maxima(&level.maxima());
         let projection = ViewProjection {
+            #[cfg(feature = "grid-far-rows")]
+            far_world: match level.header.draw_far {
+                0 => i32::MAX,
+                cells => i32::from(cells) * level.sector_units() as i32,
+            },
             focal_length: PROJECTION.focal_length,
             half_width: i32::from(PROJECTION.screen_x),
             half_height: i32::from(PROJECTION.screen_y),
@@ -349,16 +465,22 @@ impl GridRuntime {
             wanted_res: Vec::new(),
             settled: None,
             visual_switches: 0,
+            #[cfg(feature = "opaque-shutters")]
+            shutter: None,
+            #[cfg(all(feature = "sealed-interiors", feature = "opaque-shutters"))]
+            room_shutters: [None; 3],
             stream_hint: 0,
             need_missing: u32::MAX,
             late_short_windows: 0,
             streamed_once: false,
             renderer,
+            walls: Default::default(),
             materials_epoch: None,
             material_scratch: Vec::new(),
             uploaded_materials: Vec::new(),
             projection,
             room_hint: 0,
+            room_query: None,
             draw_scratch: Vec::new(),
             visible_scratch: Vec::new(),
             #[cfg(feature = "far-skin")]
@@ -634,11 +756,26 @@ impl GridRuntime {
     // Rooms, activation, visibility
     // ------------------------------------------------------------------
 
+    // The object, actor and room passes share an eye, even when the packet
+    // fence changes their order. A stream change invalidates slab selection.
+    fn observer_room(&self, point: [i32; 3]) -> Option<usize> {
+        if self.room_query == Some((point, self.resident.epoch())) {
+            return Some(self.room_hint);
+        }
+        Some(
+            self.resident
+                .collision()
+                .locate(self.room_hint, point)?
+                .room,
+        )
+    }
+
     /// Room containing `point`, updating the search hint.
     fn room_of(&mut self, point: [i32; 3]) -> Option<usize> {
-        let located = self.resident.collision().locate(self.room_hint, point)?;
-        self.room_hint = located.room;
-        Some(located.room)
+        let room = self.observer_room(point)?;
+        self.room_hint = room;
+        self.room_query = Some((point, self.resident.epoch()));
+        Some(room)
     }
 
     /// The resident room fighter `point` stands in, searched from that
@@ -824,11 +961,13 @@ impl GridRuntime {
             min[axis].saturating_add(max[axis].saturating_sub(min[axis]) / 2)
         });
         let samples = [
+            // Floor-mounted markers often have their centre below the walkable
+            // surface. Try the upper face first. The seven samples are identical.
+            [center[0], max[1], center[2]],
             center,
             [min[0], center[1], center[2]],
             [max[0], center[1], center[2]],
             [center[0], min[1], center[2]],
-            [center[0], max[1], center[2]],
             [center[0], center[1], min[2]],
             [center[0], center[1], max[2]],
         ];
@@ -842,6 +981,8 @@ impl GridRuntime {
         &mut self,
         camera: WorldCamera,
         destructibles: &RuntimeDestructibles<{ psx_level::MAX_DESTRUCTIBLES }>,
+        boxes: &crate::RuntimeBoxProps,
+        beacon_floors: &[i32],
     ) -> WorldObjectVisibility {
         let observer = RoomPoint::new(camera.position.x, camera.position.y, camera.position.z);
         if !self.activate_camera(observer) {
@@ -850,6 +991,14 @@ impl GridRuntime {
         let eye = [observer.x, observer.y, observer.z];
         let mut visibility = WorldObjectVisibility::NONE;
         let count = WORLD_OBJECTS.len().min(psx_level::MAX_WORLD_OBJECTS);
+        if count == 0 {
+            return visibility;
+        }
+        // Reject off-screen objects before casting up to seven sight lines.
+        // Keep a screen border for rounding, and leave near clipping to draw.
+        let frustum = object_frustum(camera, self.projection);
+        #[cfg(target_arch = "mips")]
+        load_gte_clip_planes(&frustum.planes);
         for index in 0..count {
             let object = &WORLD_OBJECTS[index];
             if object.destructible != psx_level::WORLD_OBJECT_DESTRUCTIBLE_NONE
@@ -857,11 +1006,73 @@ impl GridRuntime {
             {
                 continue;
             }
-            if !self.camera_bounds_active(object.bounds_min, object.bounds_max) {
+            let (mut min, mut max) = (object.bounds_min, object.bounds_max);
+            let mut test_view = true;
+            if object.kind == psx_level::world_object_kind::BOX_PROP {
+                let slot = usize::from(object.source_index);
+                // Shards and floor debris can outlive the box and travel
+                // beyond its bounds. Only test intact, unbreakable props.
+                test_view = false;
+                if crate::level_data::BOX_PROPS
+                    .get(slot)
+                    .is_some_and(|p| p.flags & psx_level::box_prop_flags::BREAK_ON_MASK == 0)
+                {
+                    if boxes.is_door_open(slot) {
+                        continue;
+                    }
+                    if let Some((a, b)) = boxes.live_collision_aabb(slot) {
+                        min = [a.x, a.y, a.z];
+                        max = [b.x, b.y, b.z];
+                        test_view = true;
+                    }
+                }
+            }
+            if test_view {
+                let mut lo = min.map(|v| v.saturating_sub(3));
+                let mut hi = max.map(|v| v.saturating_add(3));
+                if object.kind == psx_level::world_object_kind::POINT_OF_INTEREST_BEACON {
+                    // Floor resolution can move the marker vertically. Include
+                    // both positions while retaining the authored sight rays.
+                    let slot = usize::from(object.source_index);
+                    if let (Some(&floor), Some(poi)) = (
+                        beacon_floors.get(slot),
+                        crate::level_data::INTERACTABLES.get(slot),
+                    ) {
+                        if floor != i32::MIN {
+                            let dy = floor.saturating_sub(poi.y);
+                            lo[1] = lo[1].saturating_add(dy.min(0));
+                            hi[1] = hi[1].saturating_add(dy.max(0));
+                        }
+                    }
+                }
+                if frustum
+                    .cull_world_aabb(eye, lo, hi, CLIP_ALL_PLANES & !1)
+                    .is_none()
+                {
+                    continue;
+                }
+                #[cfg(feature = "sealed-interiors")]
+                {
+                    // activate_camera located the eye before the object pass.
+                    let room = &self.level.rooms[self.room_hint];
+                    let local = |p: [i32; 3]| core::array::from_fn(|k| p[k] - room.origin[k]);
+                    if psx_grid::render::end_wall_hides_box_with(
+                        local(eye),
+                        i32::from(room.depth) * self.level.sector_units() as i32,
+                        self.level.room_portals(self.room_hint),
+                        local(lo),
+                        local(hi),
+                        self.local_shutter(room.origin),
+                    ) {
+                        continue;
+                    }
+                }
+            }
+            if !self.camera_bounds_active(min, max) {
                 continue;
             }
             if object.flags & world_object_flags::DIRECT_OCCLUSION != 0
-                && !self.box_clear_from(eye, object.bounds_min, object.bounds_max)
+                && !self.box_clear_from(eye, min, max)
             {
                 continue;
             }
@@ -873,6 +1084,43 @@ impl GridRuntime {
     /// Whether nothing solid lies on the segment `from -> to`.
     pub(super) fn sight_clear(&self, from: [i32; 3], to: [i32; 3]) -> bool {
         self.resident.collision().line_of_sight(from, to)
+    }
+
+    #[cfg(feature = "sealed-interiors")]
+    fn local_shutter(&self, origin: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
+        #[cfg(feature = "opaque-shutters")]
+        if let Some((lo, hi)) = self.shutter {
+            let local = |p: [i32; 3]| core::array::from_fn(|i| p[i] - origin[i]);
+            return Some((local(lo), local(hi)));
+        }
+        let _ = origin;
+        None
+    }
+
+    #[cfg(feature = "sealed-interiors")]
+    pub(super) fn end_wall_hides(&self, eye: [i32; 3], parts: &[([i32; 3], [i32; 3])]) -> bool {
+        // The room pass may follow the actor pass when the packet arena
+        // needs a fence. Never use the previous frame's visible list here.
+        let Some(index) = self.observer_room(eye) else {
+            return false;
+        };
+        let room = &self.level.rooms[index];
+        let local = |p: [i32; 3]| core::array::from_fn(|i| p[i] - room.origin[i]);
+        let eye = local(eye);
+        let depth = i32::from(room.depth) * self.level.sector_units() as i32;
+        let openings = self.level.room_portals(index);
+        !parts.is_empty()
+            && parts.iter().all(|&(center, half)| {
+                let p = local(center);
+                psx_grid::render::end_wall_hides_box_with(
+                    eye,
+                    depth,
+                    openings,
+                    core::array::from_fn(|i| p[i] - half[i]),
+                    core::array::from_fn(|i| p[i] + half[i]),
+                    self.local_shutter(room.origin),
+                )
+            })
     }
 
     pub(super) fn typed_world_object_directly_visible(
@@ -1010,23 +1258,26 @@ impl GridRuntime {
         motor.update_vblanks_with_trace_provider(&mut provider, input, config, delta_vblanks)
     }
 
-    pub(super) fn trace_hook_body(
+    pub(super) fn hook_body_clear(
         &mut self,
         from: RoomPoint,
         to: RoomPoint,
         config: CharacterMotorConfig,
-        _destructibles: &RuntimeDestructibles<{ psx_level::MAX_DESTRUCTIBLES }>,
         blockers: &[CharacterCollisionCylinder],
         aabb_blockers: &[CharacterCollisionAabb],
-    ) -> Result<CollisionTrace, CollisionQueryError> {
+    ) -> bool {
         let world = self.resident.collision();
-        let mut provider = GridTraceProvider::new(&world);
+        // A held aim repeats the full sweep to the perch. Reuse only the
+        // resident geometry result. Moving blockers still run on every query.
+        let mut provider = GridTraceProvider::new(&world).with_memo(&mut self.trace_memo);
         let mut provider =
             CharacterBlockerTraceProvider::new_with_aabbs(&mut provider, blockers, aabb_blockers);
-        trace_collision(
-            &mut provider,
-            CollisionTraceQuery::body(from, to, config.radius, config.height),
-        )
+        provider.traversal_clear(CollisionTraceQuery::body(
+            from,
+            to,
+            config.radius,
+            config.height,
+        ))
     }
 
     pub(super) fn commit_body_step(
@@ -1127,6 +1378,59 @@ impl GridRuntime {
         self.visible_scratch.clear();
         let room = self.room_of(eye);
         telemetry::stage_begin(telemetry::stage::PORTAL_VISIBILITY);
+        #[cfg(feature = "sealed-interiors")]
+        if let Some(i) = room {
+            if let Some(view) = self.resident.get(i).and_then(|slot| slot.view()) {
+                let origin = self.level.rooms[i].origin;
+                let portals = self.level.room_portals(i);
+                let hidden = |through: &[psx_grid::Portal]| {
+                    psx_grid::render::exits_hidden(
+                        [eye[0] - origin[0], 0, eye[2] - origin[2]],
+                        self.level.sector_units() as i32,
+                        usize::from(view.col.header.width),
+                        view.col.index,
+                        through,
+                    )
+                };
+                #[cfg(feature = "opaque-shutters")]
+                let blocked = if let Some((lo, hi)) = self.shutter {
+                    !portals.is_empty()
+                        && portals.iter().all(|p| {
+                            let mut min = [i32::MAX; 3];
+                            let mut max = [i32::MIN; 3];
+                            for corner in p.v {
+                                for axis in 0..3 {
+                                    let v = origin[axis] + i32::from(corner[axis]);
+                                    min[axis] = min[axis].min(v);
+                                    max[axis] = max[axis].max(v);
+                                }
+                            }
+                            shutter_covers(eye[2], (lo, hi), min, max)
+                                || frustum
+                                    .cull_world_aabb(
+                                        eye,
+                                        min.map(|v| v - 3),
+                                        max.map(|v| v + 3),
+                                        // Crossing an exit can put the portal
+                                        // behind the near plane while the
+                                        // room beyond is still in full view.
+                                        CLIP_ALL_PLANES & !1,
+                                    )
+                                    .is_none()
+                                || hidden(core::slice::from_ref(p))
+                        })
+                } else {
+                    hidden(portals)
+                };
+                #[cfg(not(feature = "opaque-shutters"))]
+                let blocked = hidden(portals);
+                if blocked {
+                    self.visible_scratch.push(i);
+                    telemetry::stage_end(telemetry::stage::PORTAL_VISIBILITY);
+                    return;
+                }
+            }
+        }
         let mut candidates = core::mem::take(&mut self.draw_scratch);
         if let Some(drawn) = self.window.drawn_rooms() {
             // A flood level draws what the camera's flood reached, as of the
@@ -1143,12 +1447,48 @@ impl GridRuntime {
                 .draw_rooms(&self.level, &self.resident, room, eye, &mut candidates);
         }
         telemetry::stage_end(telemetry::stage::PORTAL_VISIBILITY);
+        #[cfg(feature = "sealed-interiors")]
+        let source = room;
         for &room in &candidates {
             let (min, max) = self.level.room_bounds(room);
+            if frustum.beyond_ordering_table(eye, min, max) {
+                continue;
+            }
             if frustum
                 .cull_world_aabb(eye, min, max, CLIP_ALL_PLANES)
                 .is_some()
             {
+                #[cfg(feature = "sealed-interiors")]
+                if let Some(i) = source.filter(|&i| i != room) {
+                    #[cfg(feature = "opaque-shutters")]
+                    if facing_end_sealed(
+                        eye[2],
+                        self.level.rooms[room].origin,
+                        max[2],
+                        self.level.room_portals(room),
+                        &self.room_shutters,
+                    ) {
+                        continue;
+                    }
+                    let (base, end) = self.level.room_bounds(i);
+                    if min[2] > end[2] || max[2] < base[2] {
+                        let origin = self.level.rooms[i].origin;
+                        let target = self.level.rooms[room].origin;
+                        let exits = self.level.room_portals(i);
+                        #[cfg(feature = "opaque-shutters")]
+                        let exits = open_panels(exits, origin, eye[2], self.shutter);
+                        if psx_grid::render::entrances_hidden(
+                            core::array::from_fn(|k| eye[k] - origin[k]),
+                            end[2] - base[2],
+                            exits,
+                            core::array::from_fn(|k| target[k] - origin[k]),
+                            max[2] - min[2],
+                            self.level.room_portals(room),
+                        ) {
+                            continue;
+                        }
+                    }
+                }
                 self.visible_scratch.push(room);
             }
         }
@@ -1267,8 +1607,35 @@ impl GridRuntime {
                         translation,
                     };
                     let local_eye = [-d[0], -d[1], -d[2]];
-                    let frustum =
-                        FrustumPlanes::from_view(&view.rotation, translation, self.projection);
+                    // The bridge keeps the full horizontal guard because reducing it
+                    // drops visible edge packets. Tighten only the floor and
+                    // ceiling planes of sealed rooms at gameplay resolution.
+                    let vertical_margin =
+                        if cfg!(feature = "sealed-interiors") && screen == [320, 240] {
+                            4
+                        } else {
+                            self.projection.edge_margin
+                        };
+                    let frustum = FrustumPlanes::from_view_with_vertical_margin(
+                        &view.rotation,
+                        translation,
+                        self.projection,
+                        vertical_margin,
+                    );
+                    #[cfg(feature = "rising-shutters")]
+                    let frustum = {
+                        let mut limited = frustum;
+                        if let Some((lo, hi)) = self.shutter {
+                            limited.limit_under_shutter(
+                                local_eye,
+                                i32::from(room.col.header.depth) * sector,
+                                self.level.room_portals(room_index),
+                                core::array::from_fn(|k| lo[k] - origin[k]),
+                                core::array::from_fn(|k| hi[k] - origin[k]),
+                            );
+                        }
+                        limited
+                    };
                     let eye_view = RoomCamera {
                         frustum: &frustum,
                         view: &local_view,
@@ -1278,9 +1645,17 @@ impl GridRuntime {
                         sector,
                         switches: self.visual_switches,
                     };
-                    let frame = self.renderer.draw_room_with_marks(
+                    let panels = self.level.room_portals(room_index);
+                    #[cfg(feature = "opaque-shutters")]
+                    let panels = open_panels(panels, origin, eye[2], self.shutter);
+                    let frame = self.renderer.draw_room_through_cached(
                         &room,
                         &eye_view,
+                        if cfg!(feature = "sealed-interiors") {
+                            panels
+                        } else {
+                            &[]
+                        },
                         &slot.materials,
                         if reverse {
                             &mut packets[..packet_count - total.packet_words]
@@ -1301,6 +1676,25 @@ impl GridRuntime {
                                 telemetry::stage_end(id);
                             }
                         },
+                        Some((&mut self.walls, self.resident.epoch(), room_index)),
+                    );
+                    // A grow-and-retry can submit a room twice. Include the
+                    // attempt so the report counts only the committed pass.
+                    #[cfg(feature = "camera-pose-log")]
+                    crate::debug_runtime::debug_log_grid_draw(
+                        "grid-room,",
+                        [
+                            redraws as i32,
+                            room_index as i32,
+                            i32::from(frame.cells_visible),
+                            i32::from(frame.quads_visible),
+                            i32::from(frame.vertices_projected),
+                            i32::from(frame.screen_culled),
+                            frame.packets as i32,
+                            i32::from(frame.robust_packets),
+                            i32::from(frame.lod_quads),
+                            i32::from(frame.lod_replaced),
+                        ],
                     );
                     total.absorb(&frame);
                     if frame.overflowed {
@@ -1402,6 +1796,15 @@ impl GridRuntime {
                     if let Some(drawn) = self.window.drawn_rooms() {
                         for entry in drawn {
                             let room = usize::from(entry.room);
+                            if self.resident.get(room).is_some_and(|s| s.materials_ready) {
+                                self.card_skip[room] = true;
+                            }
+                        }
+                    } else {
+                        // A fully resident level has no flood list. Its portal
+                        // walk still submitted rooms that must mask their own
+                        // pictures, even beyond the baked near radius.
+                        for &room in &self.visible_scratch {
                             if self.resident.get(room).is_some_and(|s| s.materials_ready) {
                                 self.card_skip[room] = true;
                             }
@@ -1547,7 +1950,14 @@ impl GridRuntime {
                                     tpage2: second.map_or(0, |(_, word)| word),
                                     atlas2: second.map_or((0, 0), |(origin, _)| origin),
                                     sector,
-                                    otz_floor: (((units * scale) >> 12) >> 2) as u32,
+                                    // Mixed tiles may include pieces of rooms already
+                                    // drawn. In the unbounded walk keep them behind
+                                    // all real geometry, preserving heading tie breaks.
+                                    otz_floor: if self.window.floods() {
+                                        (((units * scale) >> 12) >> 2) as u32
+                                    } else {
+                                        2044
+                                    },
                                 };
                                 telemetry::stage_begin(telemetry::stage::FAR_VISTA);
                                 #[cfg(feature = "panel-nodraw")]
@@ -1560,7 +1970,14 @@ impl GridRuntime {
                                         &PANEL_RAYS,
                                         &camera,
                                         unsafe { &mut *core::ptr::addr_of_mut!(PANEL_SCRATCH) },
-                                        &self.card_skip,
+                                        // A range-limited room can still have distant tiles.
+                                        if cfg!(feature = "grid-far-rows")
+                                            && self.projection.far_world != i32::MAX
+                                        {
+                                            &[]
+                                        } else {
+                                            &self.card_skip
+                                        },
                                         if reverse {
                                             &mut packets[..packet_count - total.packet_words]
                                         } else {
@@ -1640,6 +2057,22 @@ impl GridRuntime {
                 continue;
             }
             self.last_world_packet_words = total.packet_words;
+            #[cfg(feature = "camera-pose-log")]
+            crate::debug_runtime::debug_log_grid_draw(
+                "grid-draw,",
+                [
+                    self.visible_scratch.len() as i32,
+                    i32::from(total.cells_visible),
+                    i32::from(total.quads_visible),
+                    i32::from(total.vertices_projected),
+                    i32::from(total.screen_culled),
+                    total.packets as i32,
+                    i32::from(total.lod_quads),
+                    i32::from(total.lod_replaced),
+                    i32::from(total.material_missing) + i32::from(total.rooms_refused),
+                    i32::from(total.overflowed),
+                ],
+            );
             telemetry::counter(telemetry::counter::ROOM_SUBMIT_PRIMITIVE_OVERFLOWS, redraws);
             let stream = if reverse {
                 reservation.commit_tail(total.packet_words, total.packets as usize)
@@ -1665,6 +2098,113 @@ mod tests {
     };
 
     const S: i32 = 80;
+
+    #[test]
+    fn object_view_retains_the_facing_aisle_at_each_cardinal_yaw() {
+        use psx_engine::{WorldProjection, WorldVertex, Q12};
+        let eye = [1400, 355, 3108];
+        for (sin, cos, dx, dz) in [
+            (Q12::ZERO, Q12::ONE, 0, -1),
+            (Q12::ONE, Q12::ZERO, -1, 0),
+            (Q12::ZERO, Q12::NEG_ONE, 0, 1),
+            (Q12::NEG_ONE, Q12::ZERO, 1, 0),
+        ] {
+            let camera = WorldCamera::from_basis(
+                WorldProjection::new(160, 120, 320, 64),
+                WorldVertex::new(eye[0], eye[1], eye[2]),
+                sin,
+                cos,
+                Q12::ZERO,
+                Q12::ONE,
+            );
+            let frustum = object_frustum(camera, ViewProjection::DEFAULT);
+            let visible = |d| {
+                let p = [eye[0] + dx * d, eye[1], eye[2] + dz * d];
+                frustum
+                    .cull_world_aabb(
+                        eye,
+                        p.map(|v| v - 16),
+                        p.map(|v| v + 16),
+                        CLIP_ALL_PLANES & !1,
+                    )
+                    .is_some()
+            };
+            assert!(visible(1028));
+            assert!(!visible(-1028));
+            assert!(visible(0));
+        }
+    }
+
+    #[cfg(all(feature = "opaque-shutters", feature = "sealed-interiors"))]
+    #[test]
+    fn facing_seal_skips_only_the_hidden_room() {
+        let panel = |z| Portal {
+            v: [[0, 0, z], [240, 0, z], [240, 200, z], [0, 200, z]],
+            ..Portal::default()
+        };
+        let origin = [720, 240, -1440];
+        let near = panel(1760);
+        let far = panel(0);
+        let door = Some(([720, 240, 310], [960, 440, 330]));
+        let side = Some(([1280, 240, 2070], [1520, 440, 2090]));
+        let reverse = Some(([720, 240, -1450], [960, 440, -1430]));
+        let hidden = |eye, panels: &[Portal], slab| {
+            facing_end_sealed(eye, origin, 320, panels, &[side, slab])
+        };
+        assert!(hidden(2400, &[near, far], door));
+        assert!(hidden(-1800, &[near, far], reverse));
+        assert!(!hidden(-1800, &[near, far], door));
+        assert!(!hidden(325, &[near], door));
+        assert!(!hidden(200, &[near], door));
+        assert!(!hidden(500, &[near], None));
+        assert!(!hidden(500, &[far], door));
+        assert!(!hidden(500, &[near, panel(800)], door));
+        let mut skew = far;
+        skew.v[1][2] = 80;
+        assert!(!hidden(500, &[near, skew], door));
+        let mut gap = near;
+        gap.v[2][1] += 1;
+        assert!(!hidden(500, &[near, gap], door));
+    }
+
+    #[cfg(feature = "opaque-shutters")]
+    #[test]
+    fn closed_aisle_keeps_its_neighbour_and_reopens_at_the_threshold() {
+        let shutter = Some(([1280, 240, 2070], [1520, 440, 2090]));
+        let panel = |x: i16| Portal {
+            v: [[x, 0, 0], [x + 240, 0, 0], [x + 240, 200, 0], [x, 200, 0]],
+            ..Portal::default()
+        };
+        let panels = [panel(0), panel(560)];
+        let origin = [720, 240, 2080];
+        assert_eq!(open_panels(&panels, origin, 2200, shutter), &panels[..1]);
+        assert_eq!(open_panels(&panels, origin, 2080, shutter), &panels);
+        assert_eq!(open_panels(&panels, origin, 2200, None), &panels);
+        assert_eq!(
+            open_panels(&panels[1..], origin, 2200, shutter),
+            &panels[1..]
+        );
+        let partial = [panel(0), panel(559)];
+        assert_eq!(open_panels(&partial, origin, 1960, shutter), &partial);
+    }
+
+    #[cfg(feature = "opaque-shutters")]
+    #[test]
+    fn shutter_requires_a_complete_seal_from_outside() {
+        let slab = ([1280, 240, 2070], [1520, 440, 2090]);
+        let min = [1280, 240, 2080];
+        let max = [1520, 440, 2080];
+        for z in [1960, 2200] {
+            assert!(shutter_covers(z, slab, min, max));
+            assert!(!shutter_covers(z, slab, min, [1520, 485, 2080]));
+            assert!(!shutter_covers(z, slab, [1279, 240, 2080], max));
+            assert!(!shutter_covers(z, slab, min, [1520, 440, 2081]));
+            assert!(!shutter_covers(z, slab, [720, 240, 2080], [800, 440, 2080]));
+        }
+        for z in [2070, 2080, 2090] {
+            assert!(!shutter_covers(z, slab, min, max));
+        }
+    }
 
     /// One floored sector with a ceiling at 80.
     fn chunk() -> Vec<u8> {
@@ -1741,6 +2281,23 @@ mod tests {
     fn inside(runtime: &GridRuntime, room: usize) -> [i32; 3] {
         let (min, max) = runtime.level.room_bounds(room);
         [(min[0] + max[0]) / 2, min[1] + 1, (min[2] + max[2]) / 2]
+    }
+
+    #[test]
+    fn observer_room_tracks_the_eye_without_reusing_an_evicted_room() {
+        let mut runtime = GridRuntime::from_core(leak(&core()), 1000).expect("the core loads");
+        assert!(runtime.add_room(0, leak(&chunk())));
+        assert!(runtime.add_room(1, leak(&chunk())));
+        let eye = inside(&runtime, 0);
+        let other = inside(&runtime, 1);
+        assert_eq!(runtime.room_of(eye), Some(0));
+        assert_eq!(runtime.observer_room(eye), Some(0));
+        assert_eq!(runtime.observer_room(other), Some(1));
+        assert_eq!(runtime.room_hint, 0);
+        assert_eq!(runtime.room_of(other), Some(1));
+        assert_eq!(runtime.observer_room(eye), Some(0));
+        assert!(runtime.remove_room(1));
+        assert_eq!(runtime.observer_room(other), None);
     }
 
     #[test]

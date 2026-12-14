@@ -46,9 +46,12 @@ pub fn mesh_faces_with(
     index: usize,
     out: &mut Vec<GridFace>,
 ) -> usize {
-    let Some(Placed { mesh, built }) = placed(world, room, index) else {
+    let Some(Placed { mesh, mut built }) = placed(world, room, index) else {
         return 0;
     };
+    if let MeshKind::Span(spec) = &world.mesh_assets[usize::from(mesh.asset)].kind {
+        spec.tile_tread(&mut built);
+    }
     let Some(r) = world.rooms.get(room) else {
         return 0;
     };

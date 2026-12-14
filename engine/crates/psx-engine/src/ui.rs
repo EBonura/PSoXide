@@ -2083,6 +2083,20 @@ mod tests {
     }
 
     #[test]
+    fn cockpit_messages_clear_the_lower_instruments() {
+        use super::{PanelStyle, ITEM_ACQUIRED_LAYOUT};
+        let style = PanelStyle::Cockpit;
+        let poi = message_panel_layout(MessagePanelVariant::PointOfInterest);
+        let world = message_panel_layout(MessagePanelVariant::World);
+        assert_eq!(style.place(world), world);
+        assert_eq!(PanelStyle::Archive.place(poi), poi);
+        for layout in [poi, ITEM_ACQUIRED_LAYOUT] {
+            let placed = style.place(layout);
+            assert_eq!(placed.y + placed.height as i16, 202);
+        }
+    }
+
+    #[test]
     fn archive_message_variants_fit_the_ps1_safe_area_and_line_budgets() {
         let poi = message_panel_layout(MessagePanelVariant::PointOfInterest);
         assert_eq!(
@@ -3798,6 +3812,29 @@ struct MessagePanelLayout {
 pub const MESSAGE_PANEL_EXPAND_FRAMES: u16 = 5;
 /// Presented frames elapsed between newly revealed characters.
 pub const MESSAGE_PANEL_TYPE_TICKS_PER_CHAR: u16 = 1;
+/// Layout and chrome for native message panels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PanelStyle {
+    /// Original bottom edge and red archive glass.
+    Archive,
+    /// Keep the instrument row clear and use cool glass.
+    Cockpit,
+}
+impl PanelStyle {
+    fn place(self, mut layout: MessagePanelLayout) -> MessagePanelLayout {
+        if self == Self::Cockpit && layout.y + layout.height as i16 == 226 {
+            layout.y -= 24;
+        }
+        layout
+    }
+    fn tint(self, archive: (u8, u8, u8), cockpit: (u8, u8, u8)) -> (u8, u8, u8) {
+        if self == Self::Cockpit {
+            cockpit
+        } else {
+            archive
+        }
+    }
+}
 const ARCHIVE_PROMPT_Y: i16 = 209;
 const ARCHIVE_PROMPT_HEIGHT: u16 = 17;
 const ARCHIVE_PROMPT_PAD_X: i16 = 10;
@@ -3861,9 +3898,35 @@ pub fn draw_message_panel(
     cross_prompt: Option<UiTextureSlot>,
     dismiss_action: &str,
 ) {
-    let layout = message_panel_layout(variant);
+    draw_message_panel_styled(
+        PanelStyle::Archive,
+        gpu,
+        font,
+        page_text,
+        variant,
+        page,
+        frame,
+        typewriter_frame,
+        cross_prompt,
+        dismiss_action,
+    );
+}
+/// Draw this panel with explicit layout and chrome.
+pub fn draw_message_panel_styled(
+    style: PanelStyle,
+    gpu: &mut Gpu,
+    font: &FontAtlas,
+    page_text: &str,
+    variant: MessagePanelVariant,
+    page: MessagePageMeta,
+    frame: u16,
+    typewriter_frame: u16,
+    cross_prompt: Option<UiTextureSlot>,
+    dismiss_action: &str,
+) {
+    let layout = style.place(message_panel_layout(variant));
     let resolved = screen_resolved_node(layout.x, layout.y, layout.width, layout.height);
-    draw_archive_panel_chrome(gpu, resolved, frame);
+    draw_archive_panel_chrome(style, gpu, resolved, frame);
     let visible_characters = typewriter_frame / MESSAGE_PANEL_TYPE_TICKS_PER_CHAR;
     let visible_text = text_prefix_chars(page_text, usize::from(visible_characters));
     draw_message_panel_body(
@@ -3898,11 +3961,43 @@ pub fn draw_expanding_message_panel(
     cross_prompt: Option<UiTextureSlot>,
     dismiss_action: &str,
 ) {
-    let prompt = interaction_prompt_layout(font, action, cross_prompt.is_some());
-    let target = message_panel_layout(MessagePanelVariant::PointOfInterest);
+    draw_expanding_message_panel_styled(
+        PanelStyle::Archive,
+        gpu,
+        font,
+        action,
+        page_text,
+        page,
+        frame,
+        transition_frame,
+        typewriter_frame,
+        cross_prompt,
+        dismiss_action,
+    );
+}
+/// Draw this panel with explicit layout and chrome.
+pub fn draw_expanding_message_panel_styled(
+    style: PanelStyle,
+    gpu: &mut Gpu,
+    font: &FontAtlas,
+    action: &str,
+    page_text: &str,
+    page: MessagePageMeta,
+    frame: u16,
+    transition_frame: u16,
+    typewriter_frame: u16,
+    cross_prompt: Option<UiTextureSlot>,
+    dismiss_action: &str,
+) {
+    let prompt = style.place(interaction_prompt_layout(
+        font,
+        action,
+        cross_prompt.is_some(),
+    ));
+    let target = style.place(message_panel_layout(MessagePanelVariant::PointOfInterest));
     let layout = message_panel_transition_layout(prompt, target, transition_frame);
     let resolved = screen_resolved_node(layout.x, layout.y, layout.width, layout.height);
-    draw_archive_panel_chrome(gpu, resolved, frame);
+    draw_archive_panel_chrome(style, gpu, resolved, frame);
 
     // Activation clears the compact prompt immediately. Let the panel itself
     // be the only thing on screen until its geometry has completely settled;
@@ -3939,13 +4034,41 @@ pub fn draw_dismissing_message_panel(
     remaining_frames: u16,
     cross_prompt: Option<UiTextureSlot>,
 ) {
+    draw_dismissing_message_panel_styled(
+        PanelStyle::Archive,
+        gpu,
+        font,
+        variant,
+        acquired_item,
+        action,
+        frame,
+        remaining_frames,
+        cross_prompt,
+    );
+}
+/// Draw this panel with explicit layout and chrome.
+pub fn draw_dismissing_message_panel_styled(
+    style: PanelStyle,
+    gpu: &mut Gpu,
+    font: &FontAtlas,
+    variant: MessagePanelVariant,
+    acquired_item: bool,
+    action: &str,
+    frame: u16,
+    remaining_frames: u16,
+    cross_prompt: Option<UiTextureSlot>,
+) {
     let target = if acquired_item {
-        ITEM_ACQUIRED_LAYOUT
+        style.place(ITEM_ACQUIRED_LAYOUT)
     } else {
-        message_panel_layout(variant)
+        style.place(message_panel_layout(variant))
     };
     let collapsed = if matches!(variant, MessagePanelVariant::PointOfInterest) {
-        interaction_prompt_layout(font, action, cross_prompt.is_some())
+        style.place(interaction_prompt_layout(
+            font,
+            action,
+            cross_prompt.is_some(),
+        ))
     } else {
         MessagePanelLayout {
             x: target.x + target.width as i16 / 2,
@@ -3957,6 +4080,7 @@ pub fn draw_dismissing_message_panel(
     };
     let layout = message_panel_transition_layout(collapsed, target, remaining_frames);
     draw_archive_panel_chrome(
+        style,
         gpu,
         screen_resolved_node(layout.x, layout.y, layout.width, layout.height),
         frame,
@@ -3977,10 +4101,40 @@ pub fn draw_item_acquired_panel(
     prefix: &str,
     dismiss_action: &str,
 ) {
-    let source = message_panel_layout(MessagePanelVariant::PointOfInterest);
-    let layout = message_panel_transition_layout(source, ITEM_ACQUIRED_LAYOUT, transition_frame);
+    draw_item_acquired_panel_styled(
+        PanelStyle::Archive,
+        gpu,
+        font,
+        item_name,
+        frame,
+        transition_frame,
+        typewriter_frame,
+        cross_prompt,
+        prefix,
+        dismiss_action,
+    );
+}
+/// Draw this panel with explicit layout and chrome.
+pub fn draw_item_acquired_panel_styled(
+    style: PanelStyle,
+    gpu: &mut Gpu,
+    font: &FontAtlas,
+    item_name: &str,
+    frame: u16,
+    transition_frame: u16,
+    typewriter_frame: u16,
+    cross_prompt: Option<UiTextureSlot>,
+    prefix: &str,
+    dismiss_action: &str,
+) {
+    let source = style.place(message_panel_layout(MessagePanelVariant::PointOfInterest));
+    let layout = message_panel_transition_layout(
+        source,
+        style.place(ITEM_ACQUIRED_LAYOUT),
+        transition_frame,
+    );
     let resolved = screen_resolved_node(layout.x, layout.y, layout.width, layout.height);
-    draw_archive_panel_chrome(gpu, resolved, frame);
+    draw_archive_panel_chrome(style, gpu, resolved, frame);
     if transition_frame < MESSAGE_PANEL_EXPAND_FRAMES {
         return;
     }
@@ -4153,9 +4307,31 @@ pub fn draw_interaction_prompt_panel(
     frame: u16,
     cross_prompt: Option<UiTextureSlot>,
 ) {
-    let layout = interaction_prompt_layout(font, action, cross_prompt.is_some());
+    draw_interaction_prompt_panel_styled(
+        PanelStyle::Archive,
+        gpu,
+        font,
+        action,
+        frame,
+        cross_prompt,
+    );
+}
+/// Draw this panel with explicit layout and chrome.
+pub fn draw_interaction_prompt_panel_styled(
+    style: PanelStyle,
+    gpu: &mut Gpu,
+    font: &FontAtlas,
+    action: &str,
+    frame: u16,
+    cross_prompt: Option<UiTextureSlot>,
+) {
+    let layout = style.place(interaction_prompt_layout(
+        font,
+        action,
+        cross_prompt.is_some(),
+    ));
     let resolved = screen_resolved_node(layout.x, layout.y, layout.width, layout.height);
-    draw_archive_panel_chrome(gpu, resolved, frame);
+    draw_archive_panel_chrome(style, gpu, resolved, frame);
     draw_interaction_prompt_text(gpu, font, action, layout, cross_prompt);
 }
 
@@ -4313,7 +4489,12 @@ fn lerp_u16_q8(from: u16, to: u16, progress: u16) -> u16 {
 
 #[optimize(size)]
 #[inline(never)]
-fn draw_archive_panel_chrome(gpu: &mut Gpu, resolved: UiResolvedNode, frame: u16) {
+fn draw_archive_panel_chrome(
+    style: PanelStyle,
+    gpu: &mut Gpu,
+    resolved: UiResolvedNode,
+    frame: u16,
+) {
     let config = UiShapeConfig {
         corners: ui_shape::TOP_LEFT | ui_shape::BOTTOM_RIGHT,
         cut: 5,
@@ -4323,7 +4504,7 @@ fn draw_archive_panel_chrome(gpu: &mut Gpu, resolved: UiResolvedNode, frame: u16
     };
     let outer = shape_polygon(resolved, config.corners, config.cut, 0);
     // Two Average passes leave 25% of the world visible. The black under-pass
-    // keeps pale copy readable over bright characters/geometry; the red pass
+    // keeps pale copy readable over bright characters/geometry; the tint pass
     // above it retains the established translucent Archive language.
     draw_shape_polygon(
         gpu,
@@ -4337,8 +4518,8 @@ fn draw_archive_panel_chrome(gpu: &mut Gpu, resolved: UiResolvedNode, frame: u16
         gpu,
         &outer,
         UiPaint::Gradient {
-            from: (70, 18, 18),
-            to: (10, 5, 8),
+            from: style.tint((70, 18, 18), (12, 54, 67)),
+            to: style.tint((10, 5, 8), (3, 9, 16)),
             direction: LevelUiGradientDirection::Horizontal,
         },
         resolved.width,
@@ -4352,7 +4533,7 @@ fn draw_archive_panel_chrome(gpu: &mut Gpu, resolved: UiResolvedNode, frame: u16
         UiShapeSweep {
             frame,
             period: 120,
-            color: (210, 58, 40),
+            color: style.tint((210, 58, 40), (73, 227, 217)),
         },
     );
     draw_shape_border(
@@ -4361,8 +4542,8 @@ fn draw_archive_panel_chrome(gpu: &mut Gpu, resolved: UiResolvedNode, frame: u16
         outer,
         config,
         UiPaint::Gradient {
-            from: (92, 20, 16),
-            to: (220, 92, 58),
+            from: style.tint((92, 20, 16), (48, 107, 128)),
+            to: style.tint((220, 92, 58), (135, 248, 244)),
             direction: LevelUiGradientDirection::Horizontal,
         },
     );

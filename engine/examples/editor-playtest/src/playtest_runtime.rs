@@ -227,27 +227,27 @@ impl Playtest {
     #[cfg(feature = "background-card-write")]
     pub(super) fn pump_poi_flush(&mut self, ctx: &mut Ctx) {
         use psx_mc::Step;
-        let now = ctx.sim_tick.as_u32();
+        self.card_error_ticks = self.card_error_ticks.saturating_sub(1);
+        let now = psx_engine::cd_drive::vblank_count();
         if self.card_job.is_busy() {
             let mut card = psx_mc::HardwareCard::on_port(ctx.controller_port(), psx_mc::Slot::One);
-            let bytes = {
-                let mut bytes = [0u8; psx_game_runtime::save::SAVE_BLOCK_BYTES];
-                self.poi_save.encode(&mut bytes);
-                bytes
-            };
-            match self.card_job.step(&mut card, now) {
+            let result = match self.card_job.step_verified(&mut card, now) {
                 Ok(Step::NeedsPlan) => {
-                    let planned = self
-                        .card_job
-                        .plan(|c| c.write(PROJECT_SAVE_NAME, PROJECT_SAVE_TITLE, &bytes));
-                    if planned.is_err() {
-                        self.poi_save_dirty = true;
-                    }
+                    let mut bytes = [0u8; psx_game_runtime::save::SAVE_BLOCK_BYTES];
+                    self.poi_save.encode(&mut bytes);
+                    self.card_job.plan(|c| {
+                        if !c.is_formatted()? {
+                            return Err(psx_mc::Error::NotFormatted);
+                        }
+                        c.write(PROJECT_SAVE_NAME, PROJECT_SAVE_TITLE, &bytes)
+                    })
                 }
-                Ok(_) => {}
-                // The card went away or refused: stay dirty, a boundary
-                // write tries again.
-                Err(_) => self.poi_save_dirty = true,
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if result.is_err() {
+                self.poi_save_dirty = true;
+                self.card_error_ticks = 180;
             }
             return;
         }
@@ -261,9 +261,27 @@ impl Playtest {
         if !self.flush_is_calm() {
             return;
         }
-        self.flush_wanted = false;
-        self.poi_save_dirty = false;
-        self.card_job.begin();
+        self.request_checkpoint_save(ctx.controller_port());
+    }
+
+    /// Start immediately even when the rest message is open. A second rest
+    /// during a write must not discard the current directory transaction.
+    fn request_checkpoint_save(&mut self, _port: &mut psx_engine::ControllerPort) {
+        #[cfg(not(feature = "background-card-write"))]
+        self.flush_poi_save(_port);
+        #[cfg(feature = "background-card-write")]
+        if !self.poi_save_loaded {
+            self.card_error_ticks = 180;
+        } else if self.poi_save_dirty {
+            if self.card_job.is_busy() {
+                self.flush_wanted = true;
+            } else {
+                self.card_error_ticks = 0;
+                self.flush_wanted = false;
+                self.poi_save_dirty = false;
+                self.card_job.begin();
+            }
+        }
     }
 
     /// Apply the saved state of every persistent logic record to the
@@ -533,6 +551,18 @@ impl Playtest {
         };
         self.message_overlay = Some(RuntimeMessageOverlay { title, body });
         self.set_poi_page_type_frame(0);
+    }
+
+    /// Ability-only rewards open their authored pages after granting the
+    /// ability. Keep the fallback tutorial for lore-only pages, but don't
+    /// make the player close the exact same instruction a second time.
+    fn deduplicate_ability_hint(&mut self, last_page: Option<&str>) {
+        if self
+            .message_overlay
+            .is_some_and(|hint| Some(hint.body) == last_page)
+        {
+            self.message_overlay = None;
+        }
     }
 
     #[cfg_attr(target_arch = "mips", optimize(size))]
@@ -1060,11 +1090,15 @@ impl Playtest {
         self.hook_target = None;
         self.hook_attached = None;
         self.fall_from_arch = false;
+        self.jump_in_flight = false;
         self.hook_charge = psx_game_runtime::hook_points::ArchCharge::EMPTY;
         self.hook_selected = None;
-        self.hook_visible = 0;
+        self.hook_guide = None;
+        self.hook_learned = false;
         self.hook_fov_delta_q8 = 0;
+        self.hook_departure_yaw = psx_engine::Angle::ZERO;
         self.hook_burst_started = false;
+        self.hook_caught_at = 0;
         self.opening = opening_sequence::OpeningSequence::default();
         // New Game must not reload a previous run from the card, including
         // when a card was absent at boot and becomes available later.
@@ -1152,6 +1186,10 @@ impl Playtest {
     /// Spawn every entity from the cooked tables, each with its own
     /// Character as its body, and give the actor slot her swap timing.
     fn spawn_entities(&mut self) {
+        #[cfg(feature = "stance-exchange")]
+        {
+            self.bolt_guard = None;
+        }
         self.game_entities.set_characters(&CHARACTERS[..]);
         self.game_entities
             .spawn_from_records_with_ids(GAME_ENTITIES.as_slice(), GAME_ENTITY_IDS.as_slice());
@@ -1163,6 +1201,7 @@ impl Playtest {
     /// Start a fresh combat life without changing checkpoints or collected items.
     /// In-flight shots and queued inputs belong to the old life, not the spawn.
     fn reset_life_combat(&mut self) {
+        self.reset_traversal();
         let kits = self.player_kits();
         let (actor, stats) = self.game_entities.actor_and_stats();
         actor.reset(stats, kits);
@@ -1210,7 +1249,7 @@ impl Playtest {
         self.reset_life_combat();
         self.deferred_enemy_attacks.clear();
         self.rearm_world();
-        self.flush_poi_save(port);
+        self.request_checkpoint_save(port);
     }
 
     /// Respawn after ANY completed death sequence (combat or hazard).
@@ -1226,11 +1265,14 @@ impl Playtest {
         self.hook_target = None;
         self.hook_attached = None;
         self.fall_from_arch = false;
+        self.jump_in_flight = false;
         self.hook_charge = psx_game_runtime::hook_points::ArchCharge::EMPTY;
         self.hook_selected = None;
-        self.hook_visible = 0;
+        self.hook_guide = None;
         self.hook_fov_delta_q8 = 0;
+        self.hook_departure_yaw = psx_engine::Angle::ZERO;
         self.hook_burst_started = false;
+        self.hook_caught_at = 0;
         let respawning_at_checkpoint = self.checkpoint.is_some();
         let (room, position, yaw) = if let Some(checkpoint) = self.checkpoint {
             (checkpoint.room, checkpoint.position, checkpoint.yaw)
@@ -1248,7 +1290,7 @@ impl Playtest {
             return;
         }
         self.room_index = room;
-        let motor_yaw = if !respawning_at_checkpoint && self.character.is_none() {
+        let motor_yaw = if !respawning_at_checkpoint {
             yaw.add(Angle::HALF)
         } else {
             yaw
@@ -1320,6 +1362,22 @@ impl Playtest {
                 .unwrap_or(0)
             })
         });
+        #[cfg(feature = "aletha-stride")]
+        {
+            // If input reverses a partially mixed stop, preserve the weight
+            // already on the moving leg. The reciprocal case covers a tap.
+            use PlayerAnim::{Idle, Run, Walk};
+            self.stride.reversed_weight = match (self.body.state, anim) {
+                (Idle, Walk | Run) | (Walk | Run, Idle)
+                    if self.body.switched.is_some_and(|change| change.from == anim) =>
+                {
+                    let previous = SimTick::from_u32(now.as_u32().saturating_sub(1));
+                    self.player_anim_blend(previous)
+                        .map_or(0, |fade| 4096 - fade.alpha_q12)
+                }
+                _ => 0,
+            };
+        }
         self.body.switch(anim, now, carried);
     }
 
@@ -1331,6 +1389,42 @@ impl Playtest {
     /// Keep outgoing clips advancing except when a gait stops: continuing
     /// that stride would show extra steps after the motor is already still.
     pub(super) fn player_anim_blend(&self, now: SimTick) -> Option<AnimFade<PlayerAnim>> {
+        #[cfg(feature = "aletha-stride")]
+        if let Some(change) = self.body.switched {
+            use PlayerAnim::{Idle, Run, Walk};
+            let elapsed = now.saturating_sub(change.at) as usize;
+            // The controller owns movement immediately. Transfer the pose
+            // separately, catching the first step then easing into cruise.
+            let curve: &[u16] = match (change.from, self.body.state) {
+                // Keep the outgoing full sprint long enough to see the
+                // trailing leg close after the controller has stopped.
+                (Run, Idle) => &[0, 160, 440, 840, 1360, 1960, 2570, 3120, 3570, 3880, 4050],
+                (Walk, Idle) => &[0, 360, 1040, 1900, 2780, 3480, 3930],
+                (Idle, Walk | Run) => &[1024, 1940, 2880, 3620, 3990],
+                (Walk | Run, Walk | Run) => &[240, 720, 1510, 2440, 3260, 3820],
+                (from, Idle | Walk | Run) if from.is_motor_fixed_action() => {
+                    &[512, 1190, 2100, 3040, 3700, 4020]
+                }
+                _ => &[],
+            };
+            if !curve.is_empty() {
+                let alpha = u32::from(*curve.get(elapsed)?);
+                let carried = u32::from(self.stride.reversed_weight);
+                let alpha = alpha + ((4096 - alpha) * carried >> 12);
+                return Some(AnimFade {
+                    from: change.from,
+                    local_tick: change.local_tick.saturating_add(elapsed as u32),
+                    alpha_q12: alpha as u16,
+                });
+            }
+        }
+        #[cfg(feature = "aletha-motion")]
+        if self.body.state.is_gait() || self.body.state.is_motor_fixed_action() {
+            let mut fade = self.body.fade(now)?;
+            // Show weight transfer on the very first presented frame.
+            fade.alpha_q12 = fade.alpha_q12 * 2 + 1024;
+            return (fade.alpha_q12 < 4096).then_some(fade);
+        }
         self.body.fade(now)
     }
 
@@ -2530,6 +2624,10 @@ impl Playtest {
                     .as_ref()
                     .map_or(0, |world_rt| world_rt.camera_traces() as i32),
                 i32::from(self.camera.escape_goal_q12()),
+                // Keep the first 21 fields stable for existing replay readers.
+                i32::from(self.game_entities.actor_motor().grounded())
+                    | (i32::from(self.hook_attached.is_some()) << 1)
+                    | (i32::from(self.hook_travel.is_some()) << 2),
             ]);
         }
         #[cfg(feature = "emulator-telemetry")]
@@ -2605,6 +2703,39 @@ impl Playtest {
             input.pitch_delta_q12 = self.hook_camera_pitch - self.camera.pitch_q12();
             input.recenter = false;
         }
+        // The launch leaves the lens aimed up at the crystal. On drawing
+        // the blade, tip down to reveal the deck during the swap. Leave
+        // precision aim, manual orbit and the traversal-only route alone.
+        #[cfg(feature = "stance-exchange")]
+        if !self.is_locked()
+            && !self.ranged_ready.aiming()
+            && input.pitch_delta_q12 == 0
+            && input.yaw_delta_q12 == 0
+            && !input.recenter
+        {
+            let stance = self.game_entities.actor().stance;
+            let pitch = self.camera.pitch_q12();
+            if self.hook_attached.is_some() && stance.active() == VitalityChannelId::One {
+                if stance.swap_elapsed_ticks() < 32 {
+                    config.accelerated_orbit_speed = None;
+                    input.pitch_delta_q12 = (480 - pitch).clamp(-24, 24);
+                }
+            } else if self.fall_from_arch && self.body.state == PlayerAnim::HeavyAttack {
+                config.accelerated_orbit_speed = None;
+                input.pitch_delta_q12 = (240 - pitch).clamp(-7, 7);
+            }
+        }
+        #[cfg(feature = "stance-exchange")]
+        if !self.is_locked()
+            && ((self.hook_attached.is_some()
+                && self.game_entities.actor().stance.active() == VitalityChannelId::One)
+                || (self.body.state == PlayerAnim::HeavyAttack && self.fall_from_arch))
+        {
+            // Keep the enemy below the handhold visible through the descent.
+            let lower = config.target_height / 2;
+            config.target_height -= lower;
+            config.height -= lower;
+        }
         let lock_target = if self.ranged_ready.aiming() {
             self.lock_target_indicator_position().map(|_| {
                 let [x, y, z] = self.ranged_target();
@@ -2619,6 +2750,54 @@ impl Playtest {
                 .or_else(|| self.soft_lock_target_position())
         };
         let target = self.camera_target(lock_target, self.body.state != PlayerAnim::Idle);
+        // Frame the two silhouettes separately. Back out of the shoulder
+        // bias as the collision solver shortens the boom against a wall.
+        #[cfg(feature = "stance-exchange")]
+        if self.is_locked() && self.hook_travel.is_none() {
+            if let Some(enemy) = lock_target {
+                let range = (enemy.x - target.player.x)
+                    .abs()
+                    .max((enemy.z - target.player.z).abs());
+                let boom = self.camera.distance().min(config.distance).max(0);
+                if let Some(profile) = config.lock_profile.as_mut() {
+                    let bias = (boom / 6).min((config.distance - range).max(0) / 3);
+                    profile.shoulder_offset += bias;
+                }
+            }
+        }
+        self.camera.set_passage_follow(
+            cfg!(feature = "sealed-interiors")
+                && !self.ranged_ready.aiming()
+                && lock_target.is_none()
+                && self.hook_travel.is_none()
+                && input.yaw_delta_q12 == 0
+                && input.pitch_delta_q12 == 0
+                && !input.recenter,
+        );
+        // Keep the side view available while a shutter rises. Rendering may
+        // see through it before the camera can actually clear it.
+        self.camera.set_wide_escape(
+            !self.ranged_ready.aiming()
+                && lock_target.is_none()
+                && LOGIC.iter().any(|r| {
+                    if r.kind != psx_level::logic_kind::DOOR {
+                        return false;
+                    }
+                    let index = usize::from(r.link);
+                    let Some(slab) = BOX_PROPS.as_slice().get(index) else {
+                        return false;
+                    };
+                    let (lo, hi) = (slab.collision_min, slab.collision_max);
+                    let p = target.player;
+                    let reach = config.min_distance.saturating_mul(4);
+                    !self.box_props.is_door_open(index)
+                        && (lo[1]..=hi[1]).contains(&(p.y + config.target_height))
+                        && ((lo[0]..=hi[0]).contains(&p.x)
+                            && (lo[2] - reach..=hi[2] + reach).contains(&p.z)
+                            || (lo[2]..=hi[2]).contains(&p.z)
+                                && (lo[0] - reach..=hi[0] + reach).contains(&p.x))
+                }),
+        );
         let mut prop_blockers =
             psx_engine::FixedScratch::<CharacterCollisionAabb, MAX_STATIC_PROP_AABB_BLOCKERS>::new(
             );
@@ -2713,12 +2892,21 @@ impl Playtest {
     }
 
     pub(super) fn find_best_interactable(&mut self) -> Option<usize> {
+        // The tether owns the prompt until touchdown. The XZ radius
+        // alone would let a player read a record on the floor below.
+        if self.hook_travel.is_some() || self.hook_attached.is_some() || self.fall_from_arch {
+            return None;
+        }
         let player = self.game_entities.actor_motor().position();
         let mut best = None;
         let mut best_distance = u32::MAX;
         for (index, interactable) in INTERACTABLES.iter().enumerate() {
             if !self.point_of_interest_available(interactable)
                 || interactable.room != self.room_index
+                // A relay saves the actor's exact position. Never capture
+                // a midair pose while crossing a relay on a grapple.
+                || (interactable.kind == InteractableKind::Checkpoint
+                    && !self.game_entities.actor_motor().grounded())
                 // A spent one-shot lever offers no prompt.
                 || (interactable.kind == InteractableKind::Switch
                     && self.logic.is_removed(usize::from(interactable.logic)))
@@ -2858,6 +3046,11 @@ impl Playtest {
                     ),
                 );
                 if opened {
+                    if interactable.reward_abilities != 0 && self.message_overlay.is_some() {
+                        let last = usize::from(message.page_first)
+                            + usize::from(message.page_count.saturating_sub(1));
+                        self.deduplicate_ability_hint(crate::loc::page_text(last));
+                    }
                     self.set_poi_presentation_frames(0, 0);
                 }
                 opened
@@ -2900,7 +3093,7 @@ impl Playtest {
         });
         // Checkpoints are the genre-visible save boundary. POI interaction
         // stays smooth; its read/reward state reaches the card here instead.
-        self.flush_poi_save(port);
+        self.request_checkpoint_save(port);
     }
 
     pub(super) fn open_interactable_message(&mut self, interactable: &InteractableRecord) {
@@ -2999,10 +3192,10 @@ impl Playtest {
             if abs_i32(screen_x_q8) > LOCK_ACQUIRE_HALF_CONE_Q8 {
                 continue;
             }
-            // Centre bias dominates, then forward depth and distance break
-            // ties. This makes R3 select what the player is looking at rather
-            // than a merely-near actor at the edge of the screen.
+            // Penalize both angular error and depth. Rewarding depth made
+            // R3 skip a lookout to select a guard behind it on the same ray.
             let score = forward
+                .saturating_neg()
                 .saturating_mul(16)
                 .saturating_sub(abs_i32(screen_x_q8).saturating_mul(96))
                 .saturating_sub(dist_sq >> 10);
@@ -3163,6 +3356,27 @@ mod life_reset_tests {
         assert!(!raw.is_null());
         unsafe { Playtest::init_zeroed(raw) };
         unsafe { std::boxed::Box::from_raw(raw) }
+    }
+
+    #[test]
+    fn only_identical_authored_ability_instructions_replace_the_fallback() {
+        use psx_level::ability::{DASH, SPRINT};
+        let mut scene = test_scene();
+        for (grant, page) in [
+            (SPRINT, "HOLD CIRCLE TO SPRINT."),
+            (DASH, "TAP CIRCLE TO DASH."),
+            (SPRINT | DASH, "HOLD CIRCLE TO SPRINT.\nTAP CIRCLE TO DASH."),
+        ] {
+            scene.announce_unlocked_abilities(grant);
+            scene.deduplicate_ability_hint(None);
+            scene.deduplicate_ability_hint(Some("AN ARCH FRAGMENT."));
+            if grant == SPRINT | DASH {
+                scene.deduplicate_ability_hint(Some("TAP CIRCLE TO DASH."));
+            }
+            assert_eq!(scene.message_overlay.unwrap().body, page);
+            scene.deduplicate_ability_hint(Some(page));
+            assert!(scene.message_overlay.is_none());
+        }
     }
 
     #[test]

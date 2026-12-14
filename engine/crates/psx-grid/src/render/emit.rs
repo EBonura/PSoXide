@@ -3,6 +3,45 @@
 use super::cut::{bend_edges, cut_quad, Writer};
 use super::*;
 
+#[inline(always)]
+fn depth_code(point: &GridScreen) -> u32 {
+    #[cfg(target_endian = "little")]
+    {
+        const {
+            assert!(core::mem::align_of::<GridScreen>() >= 4);
+            assert!(core::mem::offset_of!(GridScreen, sz) == 4);
+            assert!(core::mem::offset_of!(GridScreen, code) == 6);
+        }
+        // SAFETY: adjacent initialized u16 fields in this repr(C) record
+        // form one aligned word, with depth in the low half on little endian.
+        unsafe { core::ptr::from_ref(point).cast::<u32>().add(1).read() }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        u32::from(point.sz) | (u32::from(point.code) << 16)
+    }
+}
+
+// Quad indices and UVs are adjacent halfwords in an aligned room record.
+// Read a pair per bus transaction. The caller chooses the field, so no
+// overread of a standalone two-byte-aligned array is possible.
+#[inline(always)]
+fn corner_pairs<const UV: bool>(quad: &Quad) -> [u32; 2] {
+    const {
+        assert!(core::mem::align_of::<Quad>() >= 4);
+        assert!(core::mem::offset_of!(Quad, v) % 4 == 0);
+        assert!(core::mem::offset_of!(Quad, uv) % 4 == 0);
+    }
+    let field = if UV { &quad.uv } else { &quad.v };
+    // SAFETY: both fields span eight initialized bytes at a word boundary.
+    let words = unsafe { core::ptr::from_ref(field).cast::<[u32; 2]>().read() };
+    if cfg!(target_endian = "big") {
+        words.map(|w| w.rotate_left(16))
+    } else {
+        words
+    }
+}
+
 impl GridRenderer {
     /// Write the queued quads as one packet stream into `out`.
     ///
@@ -210,15 +249,19 @@ impl GridRenderer {
             // SAFETY: validation proved every corner index is in range. A
             // triangle repeats its third corner, so the fourth lookup is
             // harmless.
+            let [ab, cd] = corner_pairs::<false>(quad);
             let (s0, s1, s2, s3) = unsafe {
                 (
-                    &*cache.add(usize::from(quad.v[0])),
-                    &*cache.add(usize::from(quad.v[1])),
-                    &*cache.add(usize::from(quad.v[2])),
-                    &*cache.add(usize::from(quad.v[3])),
+                    &*cache.add(usize::from(ab as u16)),
+                    &*cache.add(usize::from((ab >> 16) as u16)),
+                    &*cache.add(usize::from(cd as u16)),
+                    &*cache.add(usize::from((cd >> 16) as u16)),
                 )
             };
-            if s0.code & s1.code & s2.code & s3.code & OFF_ANY != 0 {
+            // Each outcode shares a word with its depth. Keep both in
+            // registers so the depth sum needs no second trip to main RAM.
+            let [a, b, c, d] = [s0, s1, s2, s3].map(depth_code);
+            if (a & b & c & d) >> 16 & u32::from(OFF_ANY) != 0 {
                 frame.screen_culled += 1;
                 continue;
             }
@@ -234,11 +277,11 @@ impl GridRenderer {
                 frame.material_missing += 1;
                 continue;
             };
-            let any = s0.code | s1.code | s2.code | s3.code;
+            let any = ((a | b | c | d) >> 16) as u16;
             let triangle = quad.flags & QUAD_TRI != 0;
-            // Every corner on screen and in front of the near plane: nothing
-            // else to prove. Otherwise the corners must still fit the GPU.
-            let fast = any == 0 || (any & NEAR == 0 && gpu_safe(&[s0, s1, s2, s3]));
+            // Projection certifies the common case once per shared vertex.
+            let fast =
+                any & (NEAR | CHECK_SPAN) == 0 || (any & NEAR == 0 && gpu_safe(&[s0, s1, s2, s3]));
             // A quad the GPU draws as given, but whose texture would bend
             // visibly, is cut where it bends (see `cut`). Only a repeating
             // quad is tested: it carries up to four tiles of texture, so its
@@ -255,11 +298,11 @@ impl GridRenderer {
                 stop = Some((position, bends));
                 break;
             }
-            let sum = u32::from(s0.sz) + u32::from(s1.sz) + u32::from(s2.sz);
+            let sum = (a & 0xffff) + (b & 0xffff) + (c & 0xffff);
             let otz = if triangle {
                 (sum * 0x155) >> 12
             } else {
-                (sum + u32::from(s3.sz)) >> 4
+                (sum + (d & 0xffff)) >> 4
             };
             if otz == 0 || otz >= 2048 {
                 frame.depth_skipped += 1;
@@ -351,23 +394,24 @@ pub(super) unsafe fn write_quad(
     let clut = u32::from(material.clut) << 16;
     let tpage = u32::from(material.tpage) << 16;
     let command = TEXTURED_GOURAUD_COMMAND | 0x0800_0000 | material.command_bits;
-    let uv = |k: usize| (u32::from(quad.uv[k]).wrapping_add(origin)) & 0xffff;
+    let [ab, cd] = corner_pairs::<true>(quad);
+    let uv = |word: u32| word.wrapping_add(origin) & 0xffff;
     // SAFETY: the caller reserved room for the whole packet.
     unsafe {
         next.write((13 << 24) | otz);
         next.add(1).write(window);
         next.add(2).write(command | quad.color[1]);
         next.add(3).write(s[1].sxy);
-        next.add(4).write(uv(1) | clut);
+        next.add(4).write(uv(ab >> 16) | clut);
         next.add(5).write(quad.color[0]);
         next.add(6).write(s[0].sxy);
-        next.add(7).write(uv(0) | tpage);
+        next.add(7).write(uv(ab) | tpage);
         next.add(8).write(quad.color[2]);
         next.add(9).write(s[2].sxy);
-        next.add(10).write(uv(2));
+        next.add(10).write(uv(cd));
         next.add(11).write(quad.color[3]);
         next.add(12).write(s[3].sxy);
-        next.add(13).write(uv(3));
+        next.add(13).write(uv(cd >> 16));
         next.add(14)
     }
 }
@@ -424,6 +468,18 @@ unsafe fn robust_quad(
     packets: &mut u32,
 ) -> *mut u32 {
     let count = if quad.flags & QUAD_TRI != 0 { 3 } else { 4 };
+    // Close corners can have saturated screen positions. Test the original
+    // positions against the room's loaded side planes before touching the
+    // material, colours, UVs or the splitter's vertex storage.
+    let positions = quad.v.map(|index| {
+        // SAFETY: validation proved all four indices, including a triangle's
+        // repeated last corner, are in range.
+        let v = unsafe { room.render.vertices.get_unchecked(usize::from(index)) };
+        [v.x, v.y, v.z]
+    });
+    if eye.frustum.outside_sides(&positions[..count]) {
+        return next;
+    }
     let Some((origin, window)) = material.addressing(quad, TextureWindow::NONE.word()) else {
         return next;
     };
@@ -433,29 +489,14 @@ unsafe fn robust_quad(
     // a counted one on the guest.
     #[allow(clippy::needless_range_loop)]
     for k in 0..count {
-        // SAFETY: validation proved the index.
-        let v = unsafe { room.render.vertices.get_unchecked(usize::from(quad.v[k])) };
         let uv = quad.uv[k].wrapping_add(origin as u16);
         source[k] = AffineVertex {
-            position: [v.x, v.y, v.z],
+            position: positions[k],
             uv: [uv as u8, (uv >> 8) as u8],
             color: quad.color[k],
             screen: [0, 0],
             depth: 0,
         };
-    }
-    // A polygon wholly outside one side plane draws nothing, whatever the
-    // near plane does to it. Nearly every near-plane quad in an open room is
-    // this kind, so the test comes before the clip, the projection and the
-    // splitter.
-    let error = eye.frustum.side_error;
-    for plane in &eye.frustum.planes[1..] {
-        if source[..count]
-            .iter()
-            .all(|v| FrustumPlanes::distance(plane, v.position) < -error)
-        {
-            return next;
-        }
     }
     // Room for the clipped polygon plus the splitter's scratch vertices.
     let mut clipped = [AffineVertex::default(); 6 + psx_engine::AFFINE_SPLIT_SCRATCH_VERTICES];
@@ -524,3 +565,67 @@ unsafe fn robust_quad(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    #[test]
+    fn paired_fields_keep_corner_order_and_do_not_carry_into_packet_words() {
+        let material = GridMaterial {
+            clut: 0x89ab,
+            tpage: 0x7654,
+            ..GridMaterial::default()
+        };
+        let quad = Quad {
+            v: [0x4321, 0xffff, 0, 0x8000],
+            uv: [0xfffe, 0xffff, 0x1234, 0x8000],
+            color: [1, 2, 3, 4],
+            ..Quad::default()
+        };
+        assert_eq!(corner_pairs::<false>(&quad), [0xffff4321, 0x80000000]);
+        let points = [0, 1, 2, 3].map(|i| GridScreen {
+            sxy: 10 + i,
+            sz: quad.v[i as usize],
+            code: 1 << i,
+        });
+        for p in &points {
+            assert_eq!(depth_code(p), u32::from(p.sz) | u32::from(p.code) << 16);
+        }
+        for origin in [0, 1, 0x1234, 0xffff] {
+            let mut packet = [0; QUAD_PACKET_WORDS];
+            // SAFETY: one full quad packet is available.
+            unsafe {
+                write_quad(
+                    packet.as_mut_ptr(),
+                    &quad,
+                    &material,
+                    points.each_ref(),
+                    42,
+                    origin,
+                    0xe2000000,
+                );
+            }
+            let [a, b, c, d] = quad.uv.map(|uv| u32::from(uv.wrapping_add(origin as u16)));
+            assert_eq!(
+                packet,
+                [
+                    0x0d00002a,
+                    0xe2000000,
+                    0x3c000002,
+                    11,
+                    0x89ab0000 | b,
+                    1,
+                    10,
+                    0x76540000 | a,
+                    3,
+                    12,
+                    c,
+                    4,
+                    13,
+                    d,
+                ]
+            );
+        }
+    }
+}

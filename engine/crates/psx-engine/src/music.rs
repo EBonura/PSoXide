@@ -100,6 +100,7 @@ pub(crate) struct MusicPlayer {
     fade_ticks_total: u16,
     fade_ticks_left: u16,
     fade_out_stop: bool,
+    releasing: bool,
     random_start: bool,
     random_state: u32,
     next_retry_tick: u32,
@@ -126,6 +127,7 @@ impl MusicPlayer {
             fade_ticks_total: 0,
             fade_ticks_left: 0,
             fade_out_stop: false,
+            releasing: false,
             random_start: false,
             random_state: 0x6d2b79f5,
             next_retry_tick: 0,
@@ -202,7 +204,13 @@ impl MusicPlayer {
             }
         }
         if self.fade_ticks_left == 0 && self.fade_out_stop {
-            self.release_for_data_reads(tick);
+            self.clear_song(tick);
+            if cd_drive::music_holds() {
+                cd_drive::begin_fade_stop();
+                self.releasing = true;
+            } else {
+                cd_drive::music_release();
+            }
         }
     }
 
@@ -240,6 +248,15 @@ impl MusicPlayer {
     /// Stop), then give the audio lease back. A displaced song's pending
     /// resume is dropped with it.
     pub(crate) fn release_for_data_reads(&mut self, tick: u32) {
+        self.clear_song(tick);
+        self.releasing = false;
+        if cd_drive::music_holds() {
+            cd_drive::stop_playback();
+        }
+        cd_drive::music_release();
+    }
+
+    fn clear_song(&mut self, tick: u32) {
         self.resume = None;
         cd_drive::clear_yield();
         self.requested = MusicCue::SILENT;
@@ -251,15 +268,24 @@ impl MusicPlayer {
         self.routed = false;
         self.fade_ticks_left = 0;
         self.fade_out_stop = false;
-        if cd_drive::music_holds() {
-            cd_drive::stop_playback();
-        }
-        cd_drive::music_release();
     }
 
     /// One tick of music work against the level's song table.
     #[inline(never)]
     pub(crate) fn update(&mut self, tick: u32, tracks: &[LevelMusicTrack]) {
+        // A fade needs no immediate data read. Let the drive acknowledge
+        // Pause across updates, even when the requested cue is silent.
+        if self.releasing {
+            if cd_drive::fade_stop_pending() {
+                return;
+            }
+            self.releasing = false;
+            if cd_drive::music_holds() {
+                cd_drive::music_release();
+            } else {
+                cd_drive::clear_yield();
+            }
+        }
         if self.requested.track == 0 {
             return;
         }
@@ -471,6 +497,41 @@ mod tests {
         for tick in from..from + ticks {
             player.update(tick, TRACKS);
         }
+    }
+
+    #[test]
+    fn new_song_waits_for_fade_pause_acknowledgement() {
+        let mut player = MusicPlayer::new();
+        player.request(steady(), 0);
+        run(&mut player, 0, 2);
+        cd_drive::HOST_PAUSE_PENDING.with(|flag| flag.set(true));
+        player.fade_out_and_stop(1);
+        run(&mut player, 2, 3);
+        assert!(player.releasing && cd_drive::music_holds());
+        player.start_faded(cue(3, 80, true), 5, 60);
+        run(&mut player, 5, 4);
+        assert_eq!(plays().len(), 1);
+        assert_eq!(player.fade_ticks_left, 60);
+        cd_drive::HOST_PAUSE_PENDING.with(|flag| flag.set(false));
+        run(&mut player, 9, 4);
+        assert!(!player.releasing);
+        assert_eq!(player.current_track, 3);
+        assert_eq!(plays().len(), 2);
+    }
+
+    #[test]
+    fn data_read_during_fade_stop_cannot_restart_faded_song() {
+        let mut player = MusicPlayer::new();
+        player.request(steady(), 0);
+        run(&mut player, 0, 2);
+        player.fade_out_and_stop(1);
+        run(&mut player, 2, 1);
+        assert!(player.releasing);
+        assert!(yield_music_for_data());
+        run(&mut player, 3, 4);
+        assert!(!player.releasing && !cd_drive::music_holds());
+        assert!(!cd_drive::resume_pending());
+        assert_eq!(plays().len(), 1);
     }
 
     #[test]

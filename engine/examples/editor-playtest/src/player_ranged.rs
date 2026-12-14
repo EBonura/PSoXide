@@ -172,7 +172,8 @@ impl Playtest {
                 modifiers: self.vitality_modifiers(),
                 visual: player_projectile_visual,
                 sight_from: Some(RoomPoint::new(p.x, p.y + c.height * 3 / 4, p.z)),
-                precise: false,
+                // Retain fractional velocity so a centred lock stays on a small lens.
+                precise: self.is_locked(),
             },
         );
     }

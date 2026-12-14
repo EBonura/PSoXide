@@ -54,10 +54,375 @@ pub struct SizeGeo {
     pub lcap: SpriteRect,
 }
 
-include!("../assets/hud/sprites/stance_hud_art.rs");
+mod art {
+    use super::{Band, SizeGeo, SpriteRect};
+    include!("../assets/hud/sprites/stance_hud_art.rs");
+}
+pub use art::*;
+// The gallery uses the generated atlas allocation and FX slots. All cuts
+// below are baked at compile time, including the four sizes used by the swap.
+pub const LCAP_X: i32 = 24;
+pub const FRONT_Y: i32 = 7;
+pub const LIFT: i32 = 7;
+pub const EMBLEM_Y: i32 = 2;
+pub const GEM_Y: i32 = 16;
+pub const GEM_X0: i32 = 29;
+pub const GEM_PITCH: i32 = 10;
 
-/// The two stances. Each has its own bar, which is a complete object: it can be drawn at any
-/// position, in front or behind the other one, at any of its sizes.
+// Unused space beneath the quadrants in the generated atlas. The hollow
+// crystal uses the same stance palette as the full crystal.
+const COOLING: SpriteRect = SpriteRect {
+    u: 24,
+    v: 8,
+    w: 24,
+    h: 16,
+};
+
+pub static GEO: [SizeGeo; SIZES] = {
+    let mut sizes = art::GEO;
+    let mut i = 0;
+    while i < SIZES {
+        let g = &mut sizes[i];
+        g.pitch = GEM_PITCH - i as i32;
+        g.bar_h = [9, 8, 7, 7][i];
+        g.cell_x0 = LCAP_X + 6;
+        g.bar_x0 = g.cell_x0;
+        g.cap_x = g.cell_x0 + COUNT * g.pitch;
+        g.cell_row = 2;
+        g.cell.w = g.pitch as u8;
+        g.cell.h = (g.bar_h - 4) as u8;
+        g.cap.w = 6;
+        g.cap.h = g.bar_h as u8;
+        g.lcap.w = 6;
+        g.lcap.h = g.cap.h;
+        g.band_count = 5;
+        i += 1;
+    }
+    sizes
+};
+
+const INK: [u8; 3] = [8, 16, 24];
+const EDGE: [u8; 3] = [88, 112, 136];
+const SHADE: [u8; 3] = [32, 48, 64];
+
+pub static BANDS: [[[Band; BAND_MAX]; SIZES]; 2] = {
+    let mut rows = [[Band {
+        y0: 0,
+        y1: 1,
+        rgb: INK,
+        glass: true,
+    }; BAND_MAX]; SIZES];
+    let mut i = 0;
+    while i < SIZES {
+        let h = GEO[i].bar_h as u8;
+        rows[i][1] = Band {
+            y0: 1,
+            y1: 2,
+            rgb: EDGE,
+            glass: false,
+        };
+        rows[i][2] = Band {
+            y0: 2,
+            y1: h - 2,
+            rgb: INK,
+            glass: true,
+        };
+        rows[i][3] = Band {
+            y0: h - 2,
+            y1: h - 1,
+            rgb: SHADE,
+            glass: false,
+        };
+        rows[i][4] = Band {
+            y0: h - 1,
+            y1: h,
+            rgb: INK,
+            glass: true,
+        };
+        i += 1;
+    }
+    [rows; 2]
+};
+
+type Atlas = [u16; ATLAS_HW_W * ATLAS_H];
+
+const fn texel(atlas: &mut Atlas, rect: SpriteRect, x: usize, y: usize, index: u16) {
+    assert!(x < rect.w as usize && y < rect.h as usize && index < 16);
+    let u = rect.u as usize + x;
+    let v = rect.v as usize + y;
+    let word = v * ATLAS_HW_W + u / 4;
+    let shift = (u % 4) * 4;
+    atlas[word] = (atlas[word] & !(15 << shift)) | (index << shift);
+}
+
+// Horizon opens sideways like a split blade. Zenith lights an upward
+// chevron and plumb line. Both grow out of the same central white shard.
+pub static ATLAS: Atlas = {
+    let mut a = art::ATLAS;
+    let half = [
+        b"............",
+        b"..........##",
+        b".........#ez",
+        b"........#ezZ",
+        b".......#ezZz",
+        b"......#ezZ.z",
+        b".....#ezZ..z",
+        b"....#ezZ...#",
+        b"...#eZ....#w",
+        b"..##...hh#ww",
+        b".##.hhhh#www",
+        b"#hhhhHHH#www",
+        b"#HHHHHHH#www",
+        b".##.HHHH#www",
+        b"..##...HH#ww",
+        b"...#E....##w",
+        b"....#E.....z",
+        b".....#E....z",
+        b"......#E...z",
+        b".......#E..z",
+        b"........#E.z",
+        b".........#Ez",
+        b"..........##",
+        b"............",
+    ];
+    let mut y = 0;
+    while y < 24 {
+        let mut x = 0;
+        while x < 24 {
+            let c = half[y][if x < 12 { x } else { 23 - x }];
+            let index = match c {
+                b'#' => 1,
+                b'e' => 2,
+                b'E' => 3,
+                b'w' if x < 12 => 4,
+                b'w' => 5,
+                b'h' => 6,
+                b'H' => 7,
+                b'z' => 8,
+                b'Z' => 9,
+                _ if x.abs_diff(11) + y.abs_diff(11) < 11 => 1,
+                _ => 0,
+            };
+            texel(&mut a, SPRITE_EMBLEM, x, y, index);
+            if y >= 4 && y < 20 {
+                let rim = if x < 12 { x } else { 23 - x };
+                let row = if y < 12 { y } else { 23 - y };
+                let dim = if c == b'w' {
+                    if rim + row <= 19 {
+                        2
+                    } else {
+                        1
+                    }
+                } else if row == 4 && rim >= 7 {
+                    if rim >= 10 {
+                        8
+                    } else {
+                        3
+                    }
+                } else {
+                    index
+                };
+                texel(&mut a, COOLING, x, y - 4, dim);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+
+    // Keep two transparent columns between crystals so paired shots
+    // can close up without overwriting the neighbour's partial recharge.
+    let gem = [
+        b"0000000000",
+        b"0001111000",
+        b"0012288100",
+        b"0133344410",
+        b"0155566610",
+        b"0017777100",
+        b"0001111000",
+        b"0000000000",
+    ];
+    y = 0;
+    while y < 8 {
+        let mut x = 0;
+        while x < 10 {
+            let v = (gem[y][x] - b'0') as u16;
+            texel(&mut a, SPRITE_GEM, x, y, v);
+            let cut = if v > 1 && x == 5 - (y / 4) { 9 } else { v };
+            texel(&mut a, SPRITE_GEM_CRACK, x, y, cut);
+            let quadrant = if y < 4 {
+                if x < 5 {
+                    3
+                } else {
+                    0
+                }
+            } else if x < 5 {
+                2
+            } else {
+                1
+            };
+            texel(&mut a, SPRITE_GEM_Q[quadrant], x % 5, y % 4, v);
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut i = 0;
+    while i < SIZES {
+        let g = GEO[i];
+        y = 0;
+        while y < g.bar_h as usize {
+            let h = g.bar_h as usize;
+            let line = if y == 0 || y == h - 1 {
+                1
+            } else if y == 1 {
+                2
+            } else if y == h - 2 {
+                3
+            } else {
+                1
+            };
+            let mut x = 0;
+            while x < 6 {
+                let dist = if y < h / 2 { y } else { h - 1 - y };
+                let end = if x > dist + 1 {
+                    0
+                } else if x == dist + 1 {
+                    1
+                } else if x == dist {
+                    2
+                } else {
+                    line
+                };
+                texel(&mut a, g.cap, x, y, end);
+                texel(&mut a, g.lcap, 5 - x, y, end);
+                x += 1;
+            }
+            y += 1;
+        }
+        y = 0;
+        while y < g.cell.h as usize {
+            let mut x = 0;
+            while x < g.cell.w as usize {
+                let seam = g.cell.w as usize - 1 - y / 3;
+                let v = if x == seam {
+                    1
+                } else if y == 0 {
+                    2
+                } else if y + 1 == g.cell.h as usize {
+                    5
+                } else if x + 2 * y < g.cell.w as usize {
+                    3
+                } else {
+                    4
+                };
+                texel(&mut a, g.cell, x, y, v);
+                x += 1;
+            }
+            y += 1;
+        }
+        i += 1;
+    }
+    a
+};
+
+const fn rgb([r, g, b]: [u8; 3]) -> u16 {
+    (r as u16 >> 3) | ((g as u16 >> 3) << 5) | ((b as u16 >> 3) << 10)
+}
+
+pub static CLUTS: [u16; CLUT_COUNT * 16] = {
+    let mut p = art::CLUTS;
+    let dark = rgb(INK);
+    let mut s = 0;
+    while s < 2 {
+        let base = s * CLUTS_PER_STANCE;
+        let active = if s == 0 {
+            [
+                0,
+                dark,
+                rgb([255, 232, 200]),
+                rgb([255, 153, 105]),
+                rgb([225, 96, 72]),
+                rgb([133, 57, 49]),
+            ]
+        } else {
+            [
+                0,
+                dark,
+                rgb([224, 255, 255]),
+                rgb([120, 230, 250]),
+                rgb([56, 173, 219]),
+                rgb([39, 95, 137]),
+            ]
+        };
+        let empty = [
+            0,
+            dark,
+            rgb(EDGE),
+            rgb([45, 59, 75]),
+            rgb(SHADE),
+            rgb([18, 27, 40]),
+        ];
+        let mut i = 0;
+        while i < SIZES {
+            let bar = base + i * CLUT_SIZE_STRIDE;
+            let mut v = 0;
+            while v < active.len() {
+                p[(bar + CLUT_CELL_LIT) * 16 + v] = active[v];
+                p[(bar + CLUT_CELL_EMPTY) * 16 + v] = empty[v];
+                v += 1;
+            }
+            p[(bar + CLUT_CAP) * 16 + 1] = dark | 0x8000;
+            p[(bar + CLUT_CAP) * 16 + 2] = rgb(EDGE);
+            p[(bar + CLUT_CAP) * 16 + 3] = rgb(SHADE);
+            i += 1;
+        }
+        let badge = [
+            0,
+            dark,
+            rgb([147, 173, 192]),
+            rgb([65, 90, 118]),
+            0x7fff,
+            rgb([146, 202, 226]),
+            rgb([255, 204, 102]),
+            rgb([235, 111, 44]),
+            rgb([112, 246, 255]),
+            rgb([45, 147, 218]),
+        ];
+        let mut v = 1;
+        while v < badge.len() {
+            let lit = v < 6 || (v < 8) == (s == 0);
+            let colour = if lit { badge[v] } else { dark };
+            p[(base + CLUT_EMBLEM) * 16 + v] = colour;
+            p[(CLUT_EMBLEM_PULSE + s) * 16 + v] = if lit && v > 1 { 0x7fff } else { colour };
+            p[CLUT_EMBLEM_HALFWAY * 16 + v] = badge[v];
+            v += 1;
+        }
+        s += 1;
+    }
+    let energy = [
+        0,
+        dark,
+        rgb([178, 251, 255]),
+        rgb([88, 224, 241]),
+        rgb([66, 189, 239]),
+        rgb([37, 156, 197]),
+        rgb([34, 115, 157]),
+        rgb([24, 79, 104]),
+        0x7fff,
+        dark,
+    ];
+    let mut v = 1;
+    while v < energy.len() {
+        let colour = energy[v];
+        p[CLUT_GEM_LIT * 16 + v] = colour;
+        p[CLUT_GEM_EMPTY * 16 + v] = if v == 1 || v == 9 { dark } else { rgb(SHADE) };
+        p[CLUT_GEM_FADE_1 * 16 + v] = 0x8000 | ((colour >> 1) & 0x3def);
+        p[CLUT_GEM_FADE_2 * 16 + v] = 0x8000 | ((colour >> 2) & 0x1ce7);
+        v += 1;
+    }
+    p
+};
+
+/// The stance determines the health palette and which emblem facets are lit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stance {
     Horizon,
@@ -122,8 +487,12 @@ pub struct HudState {
     pub ammo_reveal: u8,
     /// The emblem flashes: it is releasing the bars.
     pub pulse: bool,
+    /// The incoming stance is already active, but a return is locked.
+    pub cooling: bool,
     /// Keep the gems showing while the bars are folded.
     pub ammo_hint: bool,
+    /// A shot spends exactly two gems. Close the gap within each pair.
+    pub paired: bool,
     /// Pills breaking or loading, see [`AmmoFx`].
     pub fx: [PillFx; FX_SLOTS],
     /// Quadrants (0 to 3) of the pill after the last lit one that are already recharged.
@@ -134,6 +503,15 @@ pub struct HudState {
 }
 
 impl HudState {
+    /// Shift both the gem and its effects to keep every quadrant aligned.
+    pub fn gem_origin(&self, origin: (i32, i32), k: i32) -> (i32, i32) {
+        if self.paired {
+            (origin.0 + 1 - 2 * (k & 1), origin.1)
+        } else {
+            origin
+        }
+    }
+
     /// One health bar: at rest the other stance's bar is folded away, so the
     /// active stance's bar is the only one showing. During a swap both are
     /// drawn, trading places, which is how the change of stance reads. Both
@@ -154,7 +532,9 @@ impl HudState {
             reveal: [REVEAL_MAX; 2],
             ammo_reveal: REVEAL_MAX,
             pulse: false,
+            cooling: false,
             ammo_hint: false,
+            paired: false,
             fx: [PillFx::Idle; FX_SLOTS],
             partial: 0,
             queued: (0, 0),
@@ -229,7 +609,7 @@ pub struct Pose {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmblemLook {
     Of(Stance),
-    Halfway,
+    Cooling(Stance),
     /// The flash of the emblem of this stance as it releases the bars.
     Pulse(Stance),
 }
@@ -314,15 +694,19 @@ pub fn scene(state: &HudState) -> Scene {
         size: BACK_SIZE,
     };
     let (incoming, outgoing) = (state.stance, state.stance.other());
+    // The weapon changes on the input tick. Only the rails interpolate.
+    let emblem = if state.cooling {
+        EmblemLook::Cooling(incoming)
+    } else if state.pulse {
+        EmblemLook::Pulse(incoming)
+    } else {
+        EmblemLook::Of(incoming)
+    };
     if state.swap == 0 || state.swap >= 4096 {
         return Scene {
             behind: (outgoing, Placement::Rest(back_pose)),
             front: (incoming, Placement::Rest(front_pose)),
-            emblem: if state.pulse {
-                EmblemLook::Pulse(incoming)
-            } else {
-                EmblemLook::Of(incoming)
-            },
+            emblem,
         };
     }
     // The bar coming forward goes down and grows, the one going back goes up and shrinks, bowing out
@@ -358,13 +742,7 @@ pub fn scene(state: &HudState) -> Scene {
     Scene {
         behind: (behind.0, Placement::Moving(behind.1)),
         front: (front.0, Placement::Moving(front.1)),
-        emblem: if e < 1600 {
-            EmblemLook::Of(outgoing)
-        } else if e < 2400 {
-            EmblemLook::Halfway
-        } else {
-            EmblemLook::Of(incoming)
-        },
+        emblem,
     }
 }
 
@@ -1251,18 +1629,22 @@ pub const MASK_OFF: Op = Op::Mask {
 /// The clut of the emblem for `look`.
 pub fn emblem_clut(look: EmblemLook) -> usize {
     match look {
-        EmblemLook::Of(s) => s.index() * CLUTS_PER_STANCE + CLUT_EMBLEM,
-        EmblemLook::Halfway => CLUT_EMBLEM_HALFWAY,
+        EmblemLook::Of(s) | EmblemLook::Cooling(s) => s.index() * CLUTS_PER_STANCE + CLUT_EMBLEM,
         EmblemLook::Pulse(s) => CLUT_EMBLEM_PULSE + s.index(),
     }
 }
 
 /// The emblem as one op, with its top-left at `origin`.
 pub fn emblem_op(origin: (i32, i32), look: EmblemLook) -> Op {
+    let src = if matches!(look, EmblemLook::Cooling(_)) {
+        COOLING
+    } else {
+        SPRITE_EMBLEM
+    };
     Op::Sprite {
         x: origin.0 + EMBLEM_X,
-        y: origin.1 + EMBLEM_Y,
-        src: SPRITE_EMBLEM,
+        y: origin.1 + EMBLEM_Y + i32::from(SPRITE_EMBLEM.h - src.h) / 2,
+        src,
         clut: emblem_clut(look),
         glass: false,
     }
@@ -1374,6 +1756,7 @@ pub fn compose(origin: (i32, i32), state: &HudState, draw: &mut impl FnMut(Op)) 
         gems_shown(state.ammo_reveal)
     };
     for k in 0..shown {
+        let origin = state.gem_origin(origin, k);
         let extras = pill_state(origin, state, k);
         draw(gem_op(origin, k, extras.lit));
         for op in &extras.ops[..extras.n] {
@@ -1454,4 +1837,82 @@ pub fn demo_state(demo: u8, n: u16) -> HudState {
     }
     fx.apply(&mut state);
     state
+}
+
+#[cfg(test)]
+mod crystal_checks {
+    use super::*;
+    fn index(rect: SpriteRect, x: usize, y: usize) -> usize {
+        let u = rect.u as usize + x;
+        let v = rect.v as usize + y;
+        ((ATLAS[v * ATLAS_HW_W + u / 4] >> (4 * (u % 4))) & 15) as usize
+    }
+    #[test]
+    fn compact_plate_and_packet_limits() {
+        for g in GEO {
+            assert_eq!(g.cell_x0 + COUNT * g.pitch, g.cap_x);
+            assert_eq!(g.bar_x0, LCAP_X + g.lcap.w as i32);
+            assert!(g.cap_x + g.cap.w as i32 <= CANVAS_W);
+            assert!(FRONT_Y + g.bar_h <= GEM_Y);
+            assert_eq!(g.cell_row * 2 + g.cell.h as i32, g.bar_h);
+        }
+        for st in BANDS {
+            for (i, g) in GEO.iter().enumerate() {
+                let rows = &st[i][..g.band_count];
+                let glass = rows.iter().filter(|b| b.glass).count();
+                assert!(glass + 2 <= 5);
+                assert!(rows.len() - glass <= 2);
+                assert!(rows.windows(2).all(|ab| ab[0].y1 == ab[1].y0));
+                assert_eq!(rows.last().unwrap().y1 as i32, g.bar_h);
+            }
+        }
+    }
+    #[test]
+    fn each_charge_quarter_matches_the_full_crystal() {
+        for (i, (dx, dy)) in GEM_QUADRANT_AT.into_iter().enumerate() {
+            for y in 0..4 {
+                for x in 0..5 {
+                    let v = index(SPRITE_GEM_Q[i], x, y);
+                    assert_eq!(v, index(SPRITE_GEM, dx as usize + x, dy as usize + y));
+                    if v != 0 {
+                        assert_ne!(CLUTS[CLUT_GEM_LIT * 16 + v], 0);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn current_weapon_and_return_readiness_never_lag_the_bars() {
+        for active in [Stance::Horizon, Stance::Zenith] {
+            let mut state = HudState::rest(active, [6, 6], 4);
+            for t in [0, 1, 1200, 2048, 3072, 4095, 4096] {
+                state.swap = t;
+                state.cooling = true;
+                state.pulse = true;
+                assert_eq!(scene(&state).emblem, EmblemLook::Cooling(active));
+                state.cooling = false;
+                assert_eq!(scene(&state).emblem, EmblemLook::Pulse(active));
+                state.pulse = false;
+                assert_eq!(scene(&state).emblem, EmblemLook::Of(active));
+            }
+        }
+        assert_eq!(index(COOLING, 11, 7), 1);
+        assert_eq!(index(SPRITE_EMBLEM, 11, 11), 4);
+        assert_eq!(index(COOLING, 3, 7), 6);
+        assert_eq!(index(COOLING, 11, 0), 8);
+    }
+
+    #[test]
+    fn stance_readable_by_shape_and_pulse() {
+        for s in [Stance::Horizon, Stance::Zenith] {
+            let normal = emblem_clut(EmblemLook::Of(s));
+            let pulse = emblem_clut(EmblemLook::Pulse(s));
+            let blade = index(SPRITE_EMBLEM, 3, 11);
+            let arrow = index(SPRITE_EMBLEM, 11, 4);
+            let dark = CLUTS[normal * 16 + 1];
+            assert_eq!(CLUTS[normal * 16 + blade] != dark, s == Stance::Horizon);
+            assert_eq!(CLUTS[normal * 16 + arrow] != dark, s == Stance::Zenith);
+            assert_eq!(CLUTS[pulse * 16 + 2], 0x7fff);
+        }
+    }
 }

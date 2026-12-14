@@ -172,6 +172,72 @@ impl<'provider, 'blockers, P: CollisionTraceProvider + ?Sized>
             aabb_blockers,
         }
     }
+
+    /// Clearance for an upright body travelling without a ground step, e.g.
+    /// on a grapple. Motor traces deliberately ignore dynamic blockers during
+    /// lift and settle. Here a diagonal or vertical crossing must count.
+    #[inline(never)]
+    pub fn traversal_clear(&mut self, query: CollisionTraceQuery) -> bool {
+        let CollisionTraceShape::Body { radius, height } = query.shape else {
+            return false;
+        };
+        let (a, b) = (query.start, query.end);
+        if radius <= 0
+            || height <= 0
+            || !point_aabb_query_is_representable(CollisionTraceQuery::point(a, b))
+            || !trace_collision(self, query).is_ok_and(|t| !t.hit())
+        {
+            return false;
+        }
+        if a.y == b.y {
+            return true;
+        }
+        // Clip to the interval where the body's vertical span overlaps the
+        // obstacle. Sweep that portion in XZ with the usual rounded corners.
+        // Keep the original query for the world and its resident trace memo.
+        let horizontal = |bottom: i32, top: i32| {
+            let low = bottom.saturating_sub(height - 1);
+            let high = top.saturating_sub(1);
+            if a.y.max(b.y) < low || a.y.min(b.y) > high {
+                return None;
+            }
+            let (lo, hi) = point_axis_admissible_interval_q12(a.y, b.y, low, high)?;
+            let start = trace_lerp_point(a, b, lo);
+            let mut end = trace_lerp_point(a, b, hi);
+            end.y = start.y;
+            Some(CollisionTraceQuery::body(start, end, radius, height))
+        };
+        for &actor in self.blockers {
+            if cylinder_out_of_reach(query, actor) || actor.height <= 0 {
+                continue;
+            }
+            if let Some(q) = horizontal(
+                actor.position.y,
+                actor.position.y.saturating_add(actor.height),
+            ) {
+                if trace_character_blocker(q, actor).is_some_and(CollisionTrace::hit) {
+                    return false;
+                }
+            }
+        }
+        for &bounds in self.aabb_blockers {
+            if a.x.max(b.x).saturating_add(radius) < bounds.min.x
+                || a.x.min(b.x).saturating_sub(radius) > bounds.max.x
+                || a.z.max(b.z).saturating_add(radius) < bounds.min.z
+                || a.z.min(b.z).saturating_sub(radius) > bounds.max.z
+            {
+                continue;
+            }
+            if let Some(q) = horizontal(bounds.min.y, bounds.max.y) {
+                if trace_body_aabb_blocker(q, bounds, radius, height)
+                    .is_some_and(CollisionTrace::hit)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Collision traces run with their stack in the scratchpad: the hull
@@ -260,6 +326,14 @@ impl<P: CollisionTraceProvider + ?Sized> CharacterBlockerTraceProvider<'_, '_, P
             }
         }
         for &blocker in self.aabb_blockers {
+            // The boxes and point interpolation range were validated above.
+            // Reject a disjoint sweep before entering the Q12 slab searches.
+            // Equality must still reach the boundary and tie-break rules.
+            if matches!(query.shape, CollisionTraceShape::Point)
+                && point_misses_box(query.start, query.end, blocker)
+            {
+                continue;
+            }
             if let Some(candidate) = trace_aabb_blocker(query, blocker) {
                 merge_collision_trace(&mut best, candidate);
             }
@@ -267,6 +341,16 @@ impl<P: CollisionTraceProvider + ?Sized> CharacterBlockerTraceProvider<'_, '_, P
         *output = best;
         true
     }
+}
+
+#[inline(always)]
+fn point_misses_box(a: RoomPoint, b: RoomPoint, bounds: CharacterCollisionAabb) -> bool {
+    (a.z < bounds.min.z && b.z < bounds.min.z)
+        || (a.z > bounds.max.z && b.z > bounds.max.z)
+        || (a.x < bounds.min.x && b.x < bounds.min.x)
+        || (a.x > bounds.max.x && b.x > bounds.max.x)
+        || (a.y < bounds.min.y && b.y < bounds.min.y)
+        || (a.y > bounds.max.y && b.y > bounds.max.y)
 }
 
 /// Where a body ends one committed step, plus the supporting floor the step
@@ -649,11 +733,10 @@ pub struct CharacterMotorState {
     /// frame after stamina reaches zero.
     sprint_exhausted: bool,
     /// Vertical velocity in Q8 engine units per tick (negative = falling).
-    /// Non-zero only while the body is airborne over a ledge or hole;
-    /// reset to zero on landing. Held in 16 bits: gravity only ever
-    /// lowers it from zero and it is clamped at `-MAX_FALL_SPEED * 256`.
+    /// Reset on landing. Gravity decreases it from the launch impulse
+    /// (zero for a ledge fall) down to `-MAX_FALL_SPEED * 256`.
     velocity_y_q8: i16,
-    /// Fractional downward displacement retained between fixed ticks,
+    /// Fractional vertical displacement retained between fixed ticks,
     /// always inside one unit (`-255..=255`).
     remainder_y_q8: i16,
     /// `true` while the feet rest on a floor. Gates the per-tick vertical
@@ -744,9 +827,30 @@ impl CharacterMotorState {
         self.grounded
     }
 
+    /// Resolve a landing on a moving surface after the caller has checked
+    /// footprint overlap and the vertical crossing against its live bounds.
+    pub fn land_on_platform(&mut self, floor: i32) {
+        self.position.y = floor;
+        self.velocity_y_q8 = 0;
+        self.remainder_y_q8 = 0;
+        self.set_grounded(floor);
+    }
+
     /// Signed airborne speed in Q8 world units per fixed tick.
     pub const fn vertical_speed_q8(&self) -> i32 {
         self.velocity_y_q8 as i32
+    }
+
+    /// Queue an upward impulse from supported ground. The next ordinary
+    /// motor solve checks headroom before committing any displacement.
+    pub fn try_jump(&mut self, speed_q8: i16) -> bool {
+        if !self.grounded || !self.action.is_idle() || speed_q8 <= 0 {
+            return false;
+        }
+        self.velocity_y_q8 = speed_q8;
+        self.remainder_y_q8 = 0;
+        self.grounded = false;
+        true
     }
 
     /// Hold a tethered body without running gravity, locomotion or stamina recovery.
@@ -1429,7 +1533,8 @@ impl CharacterMotorState {
             return Ok(());
         };
 
-        if self.position.y <= floor
+        let rising = self.velocity_y_q8 > 0;
+        if (!rising && self.position.y <= floor)
             || (self.grounded && self.position.y.saturating_sub(floor) <= STEP_DOWN_HEIGHT)
         {
             // On the floor, or within a step of it: snap down and ground.
@@ -1441,8 +1546,7 @@ impl CharacterMotorState {
             return Ok(());
         }
 
-        // Airborne: the floor is more than a step below (a ledge or hole).
-        // Accelerate downward (clamped to terminal) and move, landing exactly
+        // Airborne. Accelerate downward (clamped to terminal) and move, landing exactly
         // on the floor without overshooting through it.
         self.grounded = false;
         let gravity = config
@@ -1451,8 +1555,7 @@ impl CharacterMotorState {
             / DEFAULT_WEIGHT_Q8 as i32;
         // One fall per frame of the step, against the floor found once.
         for _ in 0..frames.max(1) {
-            // Gravity is never negative (`normalize_config`), so the speed
-            // only falls from zero to the terminal clamp and fits 16 bits.
+            // Nonnegative gravity can only lower the signed 16-bit speed.
             let velocity = i32::from(self.velocity_y_q8)
                 .saturating_sub(gravity)
                 .max(-MAX_FALL_SPEED * 256);
@@ -1461,6 +1564,29 @@ impl CharacterMotorState {
             let dy = remainder / 256;
             self.remainder_y_q8 = (remainder - dy * 256) as i16;
             let next = self.position.y.saturating_add(dy);
+            if velocity > 0 {
+                // Sweep the full hull, including the one-unit clearance
+                // needed by the next supporting-floor probe. On impact
+                // retain the last safe position and let gravity take over.
+                let probe = self
+                    .position
+                    .with_y(next.saturating_add(TRACE_FLOOR_PROBE_LIFT));
+                if gravity > 0
+                    && collision
+                        .air_position(self.position, probe, shape)?
+                        .is_some()
+                {
+                    self.position.y = next;
+                } else {
+                    self.velocity_y_q8 = 0;
+                    self.remainder_y_q8 = 0;
+                    if self.position.y <= floor {
+                        self.set_grounded(floor);
+                        break;
+                    }
+                }
+                continue;
+            }
             if next <= floor {
                 self.position.y = floor;
                 self.velocity_y_q8 = 0;
@@ -3171,6 +3297,114 @@ mod tests {
     }
 
     #[test]
+    fn jump_steers_lands_and_cannot_relaunch_in_air() {
+        for batch in [1, 3] {
+            let mut cfg = config();
+            cfg.gravity_per_tick_q8 = 2 * 256;
+            let mut motor = CharacterMotorState::new(RoomPoint::ZERO, Angle::ZERO);
+            let mut provider = FlatTraceProvider::new(None);
+            let input = CharacterMotorInput {
+                walk: 1,
+                ..Default::default()
+            };
+            assert!(!motor.try_jump(52 * 256));
+            motor
+                .update_vblanks_with_trace_provider(&mut provider, input, cfg, 1)
+                .unwrap();
+            assert!(motor.try_jump(52 * 256));
+            for step in 1..=54 / batch {
+                let frame = motor
+                    .update_vblanks_with_trace_provider(&mut provider, input, cfg, batch as u16)
+                    .unwrap();
+                let tick = step * batch;
+                if tick <= 26 {
+                    assert_eq!(frame.position.y, tick * (51 - tick));
+                }
+                if tick < 51 {
+                    assert!(!motor.grounded());
+                    assert!(!motor.try_jump(52 * 256));
+                }
+                assert_eq!(frame.position.z, 32 * (tick + 1));
+            }
+            assert!(motor.grounded());
+            assert_eq!(motor.position.y, 0);
+            assert_eq!(motor.vertical_speed_q8(), 0);
+            assert!(motor.try_jump(52 * 256));
+        }
+    }
+
+    #[test]
+    fn jump_sweeps_body_into_low_ceiling_and_returns_to_floor() {
+        struct Ceiling(FlatTraceProvider);
+        impl CollisionTraceProvider for Ceiling {
+            fn trace_into(
+                &mut self,
+                query: CollisionTraceQuery,
+                output: &mut CollisionTrace,
+            ) -> bool {
+                if query.end.y > query.start.y {
+                    assert_eq!(
+                        query.shape,
+                        CollisionTraceShape::Body {
+                            radius: config().radius,
+                            height: config().height,
+                        }
+                    );
+                    // The feet fit up to y=60. The first rising tick clears,
+                    // the second would drive the head through the ceiling.
+                    if query.end.y > 60 {
+                        *output = CollisionTrace::unobstructed(query.start.with_y(60));
+                        output.fraction_q12 =
+                            (60 - query.start.y) * 4096 / (query.end.y - query.start.y);
+                        output.normal_q12 = [0, -4096, 0];
+                        return true;
+                    }
+                }
+                self.0.trace_into(query, output)
+            }
+        }
+        let mut motor = CharacterMotorState::new(RoomPoint::ZERO, Angle::ZERO);
+        motor.set_grounded(0);
+        assert!(motor.try_jump(52 * 256));
+        let mut provider = Ceiling(FlatTraceProvider::new(None));
+        let mut cfg = config();
+        cfg.gravity_per_tick_q8 = 2 * 256;
+        let input = CharacterMotorInput::default();
+        motor
+            .update_vblanks_with_trace_provider(&mut provider, input, cfg, 2)
+            .unwrap();
+        assert_eq!(motor.position.y, 50);
+        assert_eq!(motor.vertical_speed_q8(), 0);
+        for _ in 0..8 {
+            motor
+                .update_vblanks_with_trace_provider(&mut provider, input, cfg, 1)
+                .unwrap();
+        }
+        assert!(motor.grounded());
+        assert_eq!(motor.position.y, 0);
+    }
+
+    #[test]
+    fn jump_rejects_evades_and_rolls_back_a_failed_headroom_query() {
+        let mut motor = CharacterMotorState::new(RoomPoint::ZERO, Angle::ZERO);
+        motor.set_grounded(0);
+        motor.action = CharacterMotorAction::Roll;
+        assert!(!motor.try_jump(52 * 256));
+        motor.interrupt_action();
+        assert!(motor.try_jump(52 * 256));
+        let before = motor;
+        let mut provider = FlatTraceProvider::new(Some(2));
+        let result = motor.update_vblanks_with_trace_provider(
+            &mut provider,
+            CharacterMotorInput::default(),
+            config(),
+            1,
+        );
+        assert_eq!(result, Err(CollisionQueryError));
+        assert_eq!(motor, before);
+    }
+
+    #[test]
     fn trace_fall_keeps_ballistic_height_while_steering_and_under_catchup() {
         for batch in [1, 3] {
             let mut motor = CharacterMotorState::new(RoomPoint::new(0, 127, 0), Angle::ZERO);
@@ -3344,6 +3578,27 @@ mod tests {
         assert!(!trace.start_solid);
         assert!((7..=8).contains(&trace.end.x), "{trace:?}");
         assert_eq!(trace.normal_q12, [-4096, 0, 0]);
+    }
+
+    #[test]
+    fn point_box_rejection_preserves_boundary_and_thin_crossings() {
+        let bounds =
+            CharacterCollisionAabb::new(RoomPoint::new(-2, -3, -4), RoomPoint::new(2, 3, 4));
+        let points = [-40960, -5, -4, -3, -2, 0, 2, 3, 4, 5, 40960];
+        for x in points {
+            for y in points {
+                for z in points {
+                    let a = RoomPoint::new(x, y, z);
+                    for b in [a, RoomPoint::new(-x, z, y), RoomPoint::new(y, -z, -x)] {
+                        let query = CollisionTraceQuery::point(a, b);
+                        if point_misses_box(a, b, bounds) {
+                            assert_eq!(trace_aabb_blocker(query, bounds), None, "{query:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!point_misses_box(bounds.min, bounds.max, bounds));
     }
 
     #[test]

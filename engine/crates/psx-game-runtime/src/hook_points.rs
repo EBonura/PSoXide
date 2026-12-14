@@ -1,12 +1,27 @@
 //! Fixed-duration hook traversal and deterministic screen-space acquisition.
 use psx_engine::RoomPoint;
 
-/// Visible anticipation before the polygon burst.
+/// Anticipation while Aletha bends her knees and reaches.
 pub const LAUNCH_TICKS: u32 = 12;
-/// Leave three capture ticks after anticipation before moving.
+/// Allow three ticks for extension before the feet leave the deck.
 pub const DEPARTURE_TICKS: u32 = LAUNCH_TICKS + 3;
-/// Body reconstruction begins after the wire reaches the destination.
+/// The last flight key matches the planted grip.
 pub const TRAVEL_TICKS: u32 = LAUNCH_TICKS + 30;
+/// Start drawing fragments together during the pull. The body becomes
+/// solid at the apex of the first swing, 16 ticks past contact.
+pub const REFORM_TICK: u32 = TRAVEL_TICKS - 20;
+/// HookLaunch keys 7 and 13 both match the resting ArchPerch handhold.
+pub const SWING_FRAMES: u16 = 14;
+/// Time to settle after contact, in simulation ticks.
+pub const SWING_TICKS: u32 = 48;
+/// Six intervals of eight ticks. Stop before the sampler wraps to the launch.
+pub fn swing_phase(elapsed: u32) -> Option<u32> {
+    if elapsed < SWING_TICKS {
+        Some((7 << 12) + (elapsed << 9))
+    } else {
+        None
+    }
+}
 /// Fixed cap keeps per-tick visibility and collision work bounded.
 pub const MAX_HOOK_POINTS: usize = psx_level::MAX_HOOK_POINTS;
 /// Maximum acquisition distance in runtime world units.
@@ -39,7 +54,10 @@ impl HookTravel {
         let age = now.wrapping_sub(self.started).min(TRAVEL_TICKS);
         let t = age.saturating_sub(DEPARTURE_TICKS) as i32;
         let duration = (TRAVEL_TICKS - DEPARTURE_TICKS) as i32;
-        let lerp = |a: i32, b: i32| a + (b - a) * t / duration;
+        // Accelerate into the pull and brake at the wrist. All three axes
+        // use the same fraction to stay inside the validated body sweep.
+        let phase = t * t * (3 * duration - 2 * t) * 4096 / (duration * duration * duration);
+        let lerp = |a: i32, b: i32| a + (((b - a) * phase + 2048) >> 12);
         RoomPoint::new(
             lerp(self.start.x, self.landing.x),
             lerp(self.start.y, self.landing.y),
@@ -158,6 +176,15 @@ impl ArchCharge {
 mod tests {
     use super::*;
     #[test]
+    fn swing_reforms_at_maximum_extension_and_never_replays_the_departure() {
+        assert!(LAUNCH_TICKS < REFORM_TICK);
+        assert_eq!(swing_phase(0), Some(7 << 12));
+        assert_eq!(swing_phase(REFORM_TICK + 36 - TRAVEL_TICKS), Some(9 << 12));
+        assert!(swing_phase(47).unwrap() < 13 << 12);
+        assert_eq!(swing_phase(48), None);
+        assert_eq!(swing_phase(u32::MAX), None);
+    }
+    #[test]
     fn the_marker_height_is_the_one_mesh_sockets_assume() {
         // `psxed_project::grid::mesh::HOOK_MARKER_HEIGHT_RU` places a socket's
         // hook record this far under the grip point.
@@ -254,6 +281,23 @@ mod tests {
         assert_eq!(aim_score(190, 120, 160, 120), Some(900));
         assert_eq!(aim_score(191, 120, 160, 120), None);
     }
+    #[test]
+    fn a_pull_eases_into_both_endpoints_and_reverses_cleanly() {
+        let flight = HookTravel {
+            start: RoomPoint::new(700, 370, 0),
+            landing: RoomPoint::new(-700, 220, 0),
+            started: u32::MAX - 12,
+        };
+        let point = |age| flight.position(flight.started.wrapping_add(age));
+        let step = |age| point(age).x - point(age + 1).x;
+        assert!(step(15) < step(27) && step(40) < step(27));
+        for t in DEPARTURE_TICKS..TRAVEL_TICKS {
+            assert!(step(t) >= 0);
+            assert!(point(t).y >= point(t + 1).y);
+            assert!((point(t).x + point(TRAVEL_TICKS + DEPARTURE_TICKS - t).x).abs() <= 1);
+        }
+    }
+
     #[test]
     fn departure_holds_then_rises_and_lands_exactly_without_overshoot() {
         let f = HookTravel {

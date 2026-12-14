@@ -49,13 +49,25 @@ codegen-units = 1
 lto           = true
 
 [features]
+# Square jump experiment for the authored player, disabled in shipping builds.
+aletha-jump = []
+aletha-motion = []
+aletha-stride = ["aletha-motion"]
+stance-exchange = []
+# Only for rooms enclosed by solid walls around their portal openings.
+sealed-interiors = []
+# For sealed levels whose sliding door slabs are solid and fully opaque.
+opaque-shutters = ["sealed-interiors"]
+# Experimental visibility through vertically rising, opaque end-wall doors.
+rising-shutters = ["opaque-shutters"]
+grid-far-rows = []
 # Measurement builds only: tag projections with a primitive class through
 # PSoXide's emulator-only class port (`psx_telemetry::emit::sort_class`) so
 # `frontend launch --sort-log` splits depth-sort errors by class pair. It turns
 # on psx-telemetry's `emit`, so the engine's own telemetry writes run too.
 sort-probe = ["psx-telemetry/emit"]
-# Measurement builds only: `stance-hud-open` keeps the stance HUD unfolded and `stance-hud-off` draws
-# none, so its cost is the difference of two runs of one route (`EDITOR_PLAYTEST_FEATURES`).
+# The cockpit is always open. Keep the former open switch compatible with measurement scripts.
+# Use stance-hud-off as the comparison build.
 stance-hud-open = []
 stance-hud-off = []
 default = [

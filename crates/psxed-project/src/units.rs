@@ -237,6 +237,15 @@ fn scale_node(node: &mut SceneNode) {
                     *knockback = div_u16_min1(*knockback);
                 }
             }
+            LogicNodeKind::Ladder {
+                height, dismount, ..
+            } => {
+                *height = div_u16_min1(*height);
+                *dismount = div_u16_min1(*dismount);
+            }
+            LogicNodeKind::Lift { distance, .. } => {
+                *distance = div_u16_min1(*distance);
+            }
             LogicNodeKind::Door { slide, .. } => {
                 if let Some(slide) = slide {
                     slide.distance = div_u16_min1(slide.distance);

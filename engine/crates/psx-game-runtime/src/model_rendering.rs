@@ -413,6 +413,36 @@ impl PlayerActorPoseSnapshot {
     pub const fn pose(&self) -> &ActorPoseSnapshot {
         &self.pose
     }
+
+    /// Advance an in-place clip by distance before sampling articulation.
+    /// The gameplay clock and the outgoing sample remain independent.
+    pub fn set_cycle_q12(&mut self, cycle: u16) {
+        let frames = self.pose.animation().frame_count().saturating_sub(1);
+        self.pose
+            .set_phase_q12(u32::from(cycle.min(4095)) * u32::from(frames));
+    }
+
+    /// Set a masked layer before articulation without moving the retained pose.
+    /// A primary weight of zero shows only the layer on the selected joints.
+    pub fn set_joint_layer(
+        &mut self,
+        animation: Animation<'static>,
+        phase: u32,
+        mask: u32,
+        primary_weight: u16,
+    ) {
+        self.pose
+            .set_weighted_joint_layer(animation, phase, mask, primary_weight);
+    }
+
+    /// Compose the final procedural layer without copying the model or pose.
+    pub fn set_articulation<const N: usize>(
+        &mut self,
+        rig: &'static [psx_engine::articulation::Bend; N],
+        turns: [i16; N],
+    ) {
+        self.pose.set_articulation(rig, turns);
+    }
 }
 
 impl RuntimeModelAsset {
@@ -1262,6 +1292,7 @@ pub(crate) fn player_pose_blend<const MAX_RUNTIME_MODEL_CLIPS: usize>(
     clips: &[Option<Animation<'static>>; MAX_RUNTIME_MODEL_CLIPS],
     blend: Option<AnimFade<PlayerAnim>>,
     blend_speed_q8: u16,
+    outgoing_cycle_q12: Option<u16>,
     video_hz: VideoHz,
 ) -> Option<ModelPoseBlend<'static>> {
     let blend = blend?;
@@ -1271,14 +1302,18 @@ pub(crate) fn player_pose_blend<const MAX_RUNTIME_MODEL_CLIPS: usize>(
     let action = blend.from.action();
     let clip_local = character.clip_for(blend.from);
     let anim = runtime_model.clip(clips, clip_local)?;
-    let phase = animation_phase_at_tick_q12(
-        anim,
-        blend.local_tick,
-        video_hz,
-        character.action_loops(action),
-        blend_speed_q8,
-        character.action_frame_range(action),
-    );
+    let phase = if let Some(cycle) = outgoing_cycle_q12 {
+        u32::from(cycle.min(4095)) * u32::from(anim.frame_count().saturating_sub(1))
+    } else {
+        animation_phase_at_tick_q12(
+            anim,
+            blend.local_tick,
+            video_hz,
+            character.action_loops(action),
+            blend_speed_q8,
+            character.action_frame_range(action),
+        )
+    };
     anim.looped_pose_sample_q12(phase)
         .map(|sample| ModelPoseBlend {
             joint_mask: u32::MAX,
@@ -1316,6 +1351,53 @@ pub fn resolve_player_actor_pose<
     elapsed_tick: SimTick,
     video_hz: VideoHz,
 ) -> Option<PlayerActorPoseSnapshot> {
+    resolve_player_actor_pose_with_cycle(
+        tables,
+        character,
+        models,
+        clips,
+        x,
+        y,
+        z,
+        yaw,
+        anim_action,
+        clip_local,
+        anim_start_tick,
+        blend,
+        speeds,
+        cached_clip_first_root_xz,
+        elapsed_tick,
+        video_hz,
+        None,
+    )
+}
+
+/// As [`resolve_player_actor_pose`], optionally sampling the outgoing
+/// clip from a distance clock. One Q12 unit interval spans the full
+/// loop, excluding the duplicate endpoint. Use only for in-place loops.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_player_actor_pose_with_cycle<
+    const MAX_RUNTIME_MODELS: usize,
+    const MAX_RUNTIME_MODEL_CLIPS: usize,
+>(
+    tables: ModelTables,
+    character: &RuntimeCharacter,
+    models: &[Option<RuntimeModelAsset>; MAX_RUNTIME_MODELS],
+    clips: &[Option<Animation<'static>>; MAX_RUNTIME_MODEL_CLIPS],
+    x: i32,
+    y: i32,
+    z: i32,
+    yaw: Angle,
+    anim_action: CharacterAnimationAction,
+    clip_local: ModelClipIndex,
+    anim_start_tick: SimTick,
+    blend: Option<AnimFade<PlayerAnim>>,
+    speeds: PlayerActionSpeeds,
+    cached_clip_first_root_xz: Option<[i32; 2]>,
+    elapsed_tick: SimTick,
+    video_hz: VideoHz,
+    outgoing_cycle_q12: Option<u16>,
+) -> Option<PlayerActorPoseSnapshot> {
     let model = models.get(character.model.to_usize()).copied().flatten()?;
     let animation = model.clip(clips, clip_local)?;
     let local_tick = elapsed_tick.saturating_sub(anim_start_tick);
@@ -1327,7 +1409,15 @@ pub fn resolve_player_actor_pose<
         speeds.action_q8,
         character.action_frame_range(anim_action),
     );
-    let blend_from = player_pose_blend(character, model, clips, blend, speeds.blend_q8, video_hz);
+    let blend_from = player_pose_blend(
+        character,
+        model,
+        clips,
+        blend,
+        speeds.blend_q8,
+        outgoing_cycle_q12,
+        video_hz,
+    );
     // Resolved once per clip and then carried on the snapshot: the caller hands
     // last tick's value back whenever the clip has not changed, which removes
     // one full pose decode from every simulation tick.

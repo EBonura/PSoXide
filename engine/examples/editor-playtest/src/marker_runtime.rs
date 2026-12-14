@@ -4,19 +4,6 @@ use psx_gpu::material::BlendMode;
 use psx_gpu::prim::{LineMono, QuadGouraudBlended, TriGouraud};
 use psx_gte::lighting::ProjectedLit;
 
-const TARGET_LOCK_OUTER_RADIUS: i32 = 25;
-const TARGET_LOCK_OUTER_CORNER: i32 = 17;
-const TARGET_LOCK_OUTER_STEM_END: i32 = 7;
-const TARGET_LOCK_INNER_RADIUS: i32 = 20;
-const TARGET_LOCK_INNER_CORNER: i32 = 14;
-const TARGET_LOCK_INNER_STEM_END: i32 = 6;
-const TARGET_LOCK_SPOKE_INNER: i32 = 7;
-const TARGET_LOCK_SPOKE_OUTER: i32 = 12;
-const TARGET_LOCK_CENTER_HALF: i32 = 2;
-const TARGET_LOCK_WHITE: (u8, u8, u8) = (224, 240, 244);
-const TARGET_LOCK_CYAN: (u8, u8, u8) = (32, 220, 224);
-/// Horizon's ember, matching the HUD stance diamond.
-const TARGET_LOCK_EMBER: (u8, u8, u8) = (236, 88, 52);
 const TARGET_LOCK_PULSE_FRAMES: u32 = 72;
 
 const ARCHIVE_BEACON_MIN_HEIGHT: i32 = 6;
@@ -749,7 +736,7 @@ pub(super) fn draw_lock_target_indicator(
     center.sx = center.sx.saturating_sub(4);
     center.sy = center.sy.saturating_sub(2);
 
-    draw_target_reticle(gpu, center, elapsed_tick, stance);
+    draw_target_reticle(gpu, center, elapsed_tick, stance, true);
 }
 
 /// Shared bracket artwork for lock-on and free aiming. Only lock-on applies
@@ -759,101 +746,86 @@ pub(super) fn draw_target_reticle(
     center: ProjectedVertex,
     elapsed_tick: SimTick,
     stance: psx_game_runtime::vitality::VitalityChannelId,
+    locked: bool,
 ) {
+    if !(0..SCREEN_W).contains(&center.sx) || !(0..SCREEN_H).contains(&center.sy) {
+        return;
+    }
     let (breath, brightness) = target_lock_pulse(elapsed_tick);
-    let white = target_lock_color(TARGET_LOCK_WHITE, brightness);
-    // The inner bracket carries the active stance.
-    let cyan = target_lock_color(
-        match stance {
-            psx_game_runtime::vitality::VitalityChannelId::One => TARGET_LOCK_EMBER,
-            psx_game_runtime::vitality::VitalityChannelId::Two => TARGET_LOCK_CYAN,
+    let accent = target_lock_color(
+        if stance == VitalityChannelId::One {
+            (255, 176, 79)
+        } else {
+            (85, 254, 244)
         },
         brightness,
     );
-
-    // Each quadrant is an octagonal white bracket, a smaller cyan bracket,
-    // and one diagonal spoke aimed at the centre. Keeping the parts separate
-    // lets the whole reticle breathe without rotating like the old triangles.
-    for (sx, sy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-        let outer_radius = TARGET_LOCK_OUTER_RADIUS + breath;
-        let outer_corner = TARGET_LOCK_OUTER_CORNER + breath;
-        draw_target_lock_line(
-            gpu,
-            center,
-            (sx * outer_corner, sy * outer_radius),
-            (sx * outer_radius, sy * outer_corner),
-            white,
-        );
-        draw_target_lock_line(
-            gpu,
-            center,
-            (sx * outer_radius, sy * outer_corner),
-            (sx * outer_radius, sy * TARGET_LOCK_OUTER_STEM_END),
-            white,
-        );
-
-        let inner_radius = TARGET_LOCK_INNER_RADIUS + breath;
-        let inner_corner = TARGET_LOCK_INNER_CORNER + breath;
-        draw_target_lock_line(
-            gpu,
-            center,
-            (sx * inner_corner, sy * inner_radius),
-            (sx * inner_radius, sy * inner_corner),
-            cyan,
-        );
-        draw_target_lock_line(
-            gpu,
-            center,
-            (sx * inner_radius, sy * inner_corner),
-            (sx * inner_radius, sy * TARGET_LOCK_INNER_STEM_END),
-            cyan,
-        );
-
-        draw_target_lock_line(
-            gpu,
-            center,
-            (sx * TARGET_LOCK_SPOKE_INNER, sy * TARGET_LOCK_SPOKE_INNER),
-            (sx * TARGET_LOCK_SPOKE_OUTER, sy * TARGET_LOCK_SPOKE_OUTER),
-            cyan,
-        );
+    let (x, y) = (center.sx, center.sy);
+    let wide = stance == VitalityChannelId::One;
+    let r = if wide { 45 } else { 26 } + breath as i16;
+    let gate = if locked {
+        (255, 85, 61)
+    } else {
+        (85, 254, 244)
+    };
+    for side in [-1, 1] {
+        let edge = x + side * r;
+        for v in [-1, 1] {
+            let top = y + v * if wide { 18 } else { 13 };
+            let tip = edge - side * 5;
+            for (offset, col) in [(1, (3, 10, 16)), (0, gate)] {
+                let (a, b, c) = col;
+                gpu.draw(&LineMono::new(
+                    edge,
+                    top + offset,
+                    edge,
+                    top - v * 6 + offset,
+                    a,
+                    b,
+                    c,
+                ));
+                gpu.draw(&LineMono::new(
+                    edge,
+                    top + offset,
+                    tip,
+                    top + v * 5 + offset,
+                    a,
+                    b,
+                    c,
+                ));
+                gpu.draw(&LineMono::new(
+                    tip,
+                    top + v * 5 + offset,
+                    tip - side * if wide { 19 } else { 9 },
+                    top + v * 5 + offset,
+                    a,
+                    b,
+                    c,
+                ));
+            }
+        }
+        let x1 = edge - side * 7;
+        gpu.draw(&LineMono::new(x1, y + 1, edge, y + 1, 4, 10, 14));
+        gpu.draw(&LineMono::new(x1, y, edge, y, accent.0, accent.1, accent.2));
     }
-
-    let half = TARGET_LOCK_CENTER_HALF;
-    let left = clamp_i16(i32::from(center.sx).saturating_sub(half));
-    let top = clamp_i16(i32::from(center.sy).saturating_sub(half));
-    let right = clamp_i16(i32::from(center.sx).saturating_add(half + 1));
-    let bottom = clamp_i16(i32::from(center.sy).saturating_add(half + 1));
-    for verts in [
-        [(left, top), (right, top), (left, bottom)],
-        [(right, top), (right, bottom), (left, bottom)],
-    ] {
-        gpu.set_draw_mode(TextureMaterial::blended(
-            0,
-            0,
-            (cyan.0, cyan.1, cyan.2),
-            BlendMode::Average,
-        ));
-        gpu.draw(&TriFlat::new(verts, cyan.0, cyan.1, cyan.2).translucent());
-    }
+    overlay::draw_rect(gpu, x - 1, y - 1, 3, 3, (3, 11, 15));
+    overlay::draw_rect(gpu, x, y, 1, 1, (235, 255, 255));
 }
 
-/// Health (left arc) and energy (right arc) around the shared aim brackets.
-/// The health arc and its outline take the colour of the stance the target
-/// holds, so the stance reads even when its health is low; energy is in the
-/// ammunition gems' colour.
+/// Keep enemy vitals tied to the target and clear of the attack tell.
 pub(super) fn draw_lock_target_readout(
     gpu: &mut Gpu,
     mut center: ProjectedVertex,
     stance: VitalityChannelId,
     health: u16,
     energy: u16,
+    tell: lock_ring::Tell,
 ) {
     center.sx = center.sx.saturating_sub(4);
     center.sy = center.sy.saturating_sub(2);
     if center.sx < 0 || center.sx >= SCREEN_W || center.sy < 0 || center.sy >= SCREEN_H {
         return;
     }
-    let muted = (44, 48, 52);
     let line = |gpu: &mut Gpu, a: (i32, i32), b: (i32, i32), color| {
         let x0 = center.sx.saturating_add(a.0 as i16);
         let y0 = center.sy.saturating_add(a.1 as i16);
@@ -863,63 +835,45 @@ pub(super) fn draw_lock_target_readout(
         gpu.draw(&LineMono::new(x0, y0 + 1, x1, y1 + 1, 4, 10, 14));
         gpu.draw(&LineMono::new(x0, y0, x1, y1, r, g, b));
     };
-    let point = |angle: i32, radius: i32| {
-        (
-            psx_math::cos_q12(angle as u16) * radius / 4096,
-            psx_math::sin_q12(angle as u16) * radius / 4096,
-        )
-    };
-    // At native 320x240, broad filled sectors keep a clean silhouette.
-    // Stacking thin radial lines lets their shadows cut holes in neighbours.
-    let sector = |gpu: &mut Gpu, a: i32, b: i32, inner: i32, outer: i32, color: (u8, u8, u8)| {
-        let screen = |angle, radius| {
-            let (x, y) = point(angle, radius);
-            (center.sx + x as i16, center.sy + y as i16)
+    // The tell sits above the sight.
+    // Only the lock target gets this tell. A windup warns of the incoming
+    // strike. The two halves meet only while a bolt can actually break it.
+    use lock_ring::Tell;
+    if tell == Tell::Guard {
+        for y in [-33, -29] {
+            line(gpu, (-8, y), (8, y), (169, 201, 234));
+        }
+    } else if tell != Tell::Quiet {
+        let opening = tell == Tell::Open;
+        let (gap, tint) = match tell {
+            Tell::Broken(age) => (2 + i32::from(age), (255 - age * 11, 255, 255)),
+            Tell::Open => (0, (80, 255, 248)),
+            _ => (6, (255, 174, 68)),
         };
-        let corners = [
-            screen(a, inner),
-            screen(a, outer),
-            screen(b, outer),
-            screen(b, inner),
-        ];
-        gpu.draw(&TriFlat::new(
-            [corners[0], corners[1], corners[2]],
-            color.0,
-            color.1,
-            color.2,
-        ));
-        gpu.draw(&TriFlat::new(
-            [corners[0], corners[2], corners[3]],
-            color.0,
-            color.1,
-            color.2,
-        ));
-    };
-    for (is_health, fill, start) in [
-        (true, health, 130 * 4096 / 360),
-        (false, energy, -50 * 4096 / 360),
-    ] {
-        let rgb = if is_health {
-            stance_rgb(stance)
-        } else {
-            ENERGY_RGB
-        };
-        for segment in 0..10 {
-            let a = start + segment * 100 * 4096 / 3600;
-            let b = a + 7 * 4096 / 360;
-            let amount = (i32::from(fill.min(4096)) * 10 - segment * 4096).clamp(0, 4096);
-            sector(gpu, a - 8, b + 8, 47, 54, (4, 10, 14));
-            sector(gpu, a, b, 48, 53, muted);
-            if amount > 0 {
-                sector(gpu, a, a + (b - a) * amount / 4096, 48, 53, rgb);
-            }
-            if is_health {
-                // An independent outline never pretends to be remaining HP.
-                let end = start + (segment + 1) * 100 * 4096 / 3600;
-                line(gpu, point(a, 57), point(end, 57), rgb);
+        for side in [-1, 1] {
+            let tip = (side * (gap + 7), -31);
+            for dy in [-7, 7] {
+                line(gpu, (side * gap, -31 + dy), tip, tint);
             }
         }
+        if opening {
+            let (x, y) = (center.sx, center.sy - 31);
+            gpu.draw(&psx_gpu::prim::QuadFlat::new(
+                [(x, y - 4), (x - 4, y), (x + 4, y), (x, y + 4)],
+                224,
+                255,
+                255,
+            ));
+        }
     }
+    // Offset the lock readout from the player silhouette in close quarters.
+    let right = center.sx <= SCREEN_W - 111;
+    let side = if right { 1 } else { -1 };
+    let top = if center.sy > 66 { -26 } else { 26 };
+    let join = side * 58;
+    let x = center.sx + if right { 62 } else { -106 };
+    line(gpu, (side * 48, top / 2), (join, top), (164, 207, 222));
+    overlay::target_rails(gpu, x, center.sy + top as i16 - 2, stance, health, energy);
 }
 
 /// One slow triangle wave drives both the two-pixel radial breath and a mild
@@ -941,49 +895,6 @@ fn target_lock_pulse(elapsed_tick: SimTick) -> (i32, u8) {
 fn target_lock_color(color: (u8, u8, u8), brightness: u8) -> (u8, u8, u8) {
     let scale = |channel: u8| ((u16::from(channel) * u16::from(brightness)) / 255) as u8;
     (scale(color.0), scale(color.1), scale(color.2))
-}
-
-/// Draw a two-pixel screen-space line. The second raster line is offset away
-/// from the centre on the minor axis, keeping mirrored parts symmetrical and
-/// giving horizontal, vertical, and diagonal pieces even weight at 320x240.
-fn draw_target_lock_line(
-    gpu: &mut Gpu,
-    center: ProjectedVertex,
-    from: (i32, i32),
-    to: (i32, i32),
-    color: (u8, u8, u8),
-) {
-    let dx = to.0 - from.0;
-    let dy = to.1 - from.1;
-    let second_pixel = if dx.abs() >= dy.abs() {
-        (0, (from.1 + to.1).signum())
-    } else {
-        ((from.0 + to.0).signum(), 0)
-    };
-    for offset in [(0, 0), second_pixel] {
-        let x0 = clamp_i16(
-            i32::from(center.sx)
-                .saturating_add(from.0)
-                .saturating_add(offset.0),
-        );
-        let y0 = clamp_i16(
-            i32::from(center.sy)
-                .saturating_add(from.1)
-                .saturating_add(offset.1),
-        );
-        let x1 = clamp_i16(
-            i32::from(center.sx)
-                .saturating_add(to.0)
-                .saturating_add(offset.0),
-        );
-        let y1 = clamp_i16(
-            i32::from(center.sy)
-                .saturating_add(to.1)
-                .saturating_add(offset.1),
-        );
-        gpu.set_draw_mode(TextureMaterial::blended(0, 0, color, BlendMode::Average));
-        gpu.draw(&LineMono::new(x0, y0, x1, y1, color.0, color.1, color.2).translucent());
-    }
 }
 
 #[cfg(test)]

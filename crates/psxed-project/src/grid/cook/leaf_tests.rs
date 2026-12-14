@@ -100,6 +100,10 @@ fn a_hall_of_big_leaves_is_four_records_and_stands_like_the_sector_hall() {
     assert_eq!(a.tables[0].sectors.len(), 4);
     assert_eq!(b.tables[0].sectors.len(), 64);
     assert!(a.tables[0].tree.is_some() && b.tables[0].tree.is_none());
+    let flat_bits = psx_grid::SECTOR_FLAT_FLOOR | psx_grid::SECTOR_FLAT_CEIL;
+    for sector in &a.tables[0].sectors {
+        assert_eq!(sector.flags & (flat_bits | psx_grid::SECTOR_CLEAR), flat_bits);
+    }
     assert_eq!(a.tables[0].quads.len(), b.tables[0].quads.len());
     assert_eq!(a.tables[0].vertices, b.tables[0].vertices);
     assert!(a.report.warnings.is_empty(), "{:?}", a.report.warnings);
@@ -149,6 +153,11 @@ fn a_subdivided_corner_with_fine_steps_cooks_without_a_hole() {
     );
     let tree = cooked.tables[0].tree.as_ref().unwrap();
     assert!(tree.blocks.len() >= psx_grid::SUBBLOCK_ENTRIES);
+    for &id in &tree.blocks[..psx_grid::SUBBLOCK_ENTRIES] {
+        let tread = &cooked.tables[0].sectors[usize::from(id)];
+        assert_ne!(tread.flags & psx_grid::SECTOR_FLAT_FLOOR, 0);
+        assert_eq!(tread.flags & psx_grid::SECTOR_CLEAR, 0);
+    }
     // Each tread is its own height: the floor under tread i is 64 (i + 1)
     // grid units, 5 runtime units per 64 at the default scale 5/4 per click.
     let native = super::motor_harness::native(&world);

@@ -309,6 +309,159 @@ fn settle_gte_matrix_write() {
     }
 }
 
+/// Low two bits give the coordinate shift. Remaining bits hold the
+/// pre-shift strip origin. Invalid bands select the full map.
+struct ReflectionBands([u16; 8]);
+
+impl ReflectionBands {
+    #[inline(always)]
+    fn new(width: u8) -> Self {
+        let w = u16::from(width) << 2;
+        Self(if width >= 4 {
+            [0, 2, w | 2, (2 * w) | 2, (3 * w) | 2, 0, 0, 0]
+        } else {
+            [0; 8]
+        })
+    }
+}
+
+/// Average the accepted face depths during the first reflection DIVU.
+/// For n = abs(sum), q starts at floor(n/2) + floor(n/8). Adding
+/// q >> 4, q >> 8 and q >> 16 in turn approximates 2n/3 from below.
+/// The unrounded product is (2n/3)(1 - 2^-32). Each shift loses
+/// less than one unit and subsequent factors multiply that error by
+/// at most 16/15. After halving, n - 3q is in 0..=10, where
+/// floor(11r/32) equals floor(r/3). Restore the sign for truncation
+/// toward zero. No multiply touches HI/LO while the divider is busy.
+#[inline(always)]
+fn reflection_coords_and_depth(
+    xy: [u32; 2],
+    divisor: u32,
+    mask: u32,
+    points: [&ProjectedVertex; 3],
+    gradient: u16,
+    band: &u16,
+) -> (i32, i32, i32, u16, [i16; 3]) {
+    const fn deltas(scale: i16) -> [i16; 16] {
+        let mut table = [0; 16];
+        let mut i = 0;
+        while i < 16 {
+            let du = (i as i16 & 3) * 2 - 3;
+            let dv = (i as i16 >> 2) * 2 - 3;
+            table[i] = dv * 1024 + du * scale;
+            i += 1;
+        }
+        table
+    }
+    static OFFSETS: [[i16; 16]; 2] = [deltas(4), deltas(1)];
+    #[cfg(target_arch = "mips")]
+    {
+        let (a, b, c): (i32, i32, i32);
+        let (u, v, depth, descriptor): (i32, i32, i32, u32);
+        // SAFETY: all addresses are aligned live references. The numerators
+        // consume both products before this block. Keep HI/LO local and
+        // separate MFLO from the next write by two instructions.
+        unsafe {
+            core::arch::asm!(
+                ".set push", ".set noreorder", ".set noat",
+                "divu $zero, {sum}, {r}",
+                "lw {sum}, {z}({u})",
+                "lw {t}, {z}({t})",
+                "lw {s}, {z}({s})",
+                "addu {sum}, {sum}, {t}",
+                "addu {sum}, {sum}, {s}",
+                // Absolute sum in sum, sign in base, quotient in t.
+                "sra {base}, {sum}, 31",
+                "xor {sum}, {sum}, {base}",
+                "subu {sum}, {sum}, {base}",
+                "srl {t}, {sum}, 1",
+                "srl {s}, {sum}, 3",
+                "addu {t}, {t}, {s}",
+                "srl {s}, {t}, 4",
+                "addu {t}, {t}, {s}",
+                "srl {s}, {t}, 8",
+                "addu {t}, {t}, {s}",
+                "srl {s}, {t}, 16",
+                "addu {t}, {t}, {s}",
+                "srl {t}, {t}, 1",
+                "sll {s}, {t}, 1",
+                "addu {s}, {s}, {t}",
+                "subu {sum}, {sum}, {s}",
+                "sll {s}, {sum}, 1",
+                "sll {u}, {sum}, 3",
+                "addu {sum}, {sum}, {s}",
+                "addu {sum}, {sum}, {u}",
+                "srl {sum}, {sum}, 5",
+                "addu {sum}, {sum}, {t}",
+                "xor {sum}, {sum}, {base}",
+                "subu {sum}, {sum}, {base}",
+                "mflo {u}",
+                "and {u}, {u}, {mask}",
+                "lhu {desc}, 0({desc})",
+                "divu $zero, {v}, {r}",
+                // The band descriptor selects one of two adjacent 32-byte
+                // rows. A 4-bit corner index can only address bytes 0..31.
+                "andi {base}, {desc}, 2",
+                "sll {base}, {base}, 4",
+                "addu {base}, {base}, {offsets}",
+                "sll {t}, {gradient}, 1",
+                "srl {s}, {gradient}, 3",
+                "srl {r}, {gradient}, 7",
+                "andi {t}, {t}, 30",
+                "andi {s}, {s}, 30",
+                "andi {r}, {r}, 30",
+                "addu {t}, {base}, {t}",
+                "addu {s}, {base}, {s}",
+                "addu {r}, {base}, {r}",
+                "lh {t}, 0({t})",
+                "lh {s}, 0({s})",
+                "lh {r}, 0({r})",
+                "mflo {v}",
+                "and {v}, {v}, {mask}",
+                "nop",
+                ".set pop",
+                // Both numerators and the divisor die at their DIVU.
+                // Reuse their registers for depth, V and the last delta.
+                sum = inout(reg) xy[0] => depth,
+                v = inout(reg) xy[1] => v,
+                r = inout(reg) divisor => c,
+                // Each address is dead after its load. The first becomes U,
+                // the other two accumulate depth before indexing OFFSETS.
+                u = inout(reg) points[0] as *const ProjectedVertex => u,
+                t = inout(reg) points[1] as *const ProjectedVertex => a,
+                s = inout(reg) points[2] as *const ProjectedVertex => b,
+                desc = inout(reg) band as *const u16 => descriptor,
+                z = const core::mem::offset_of!(ProjectedVertex, sz),
+                mask = in(reg) mask,
+                base = out(reg) _,
+                offsets = in(reg) OFFSETS.as_ptr(),
+                gradient = in(reg) u32::from(gradient),
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        (
+            u,
+            v,
+            depth,
+            descriptor as u16,
+            [a as i16, b as i16, c as i16],
+        )
+    }
+    #[cfg(not(target_arch = "mips"))]
+    {
+        let [u, v] = xy.map(|x| ((x / divisor) & mask) as i32);
+        (
+            u,
+            v,
+            (points[0].sz + points[1].sz + points[2].sz) / 3,
+            *band,
+            [0, 4, 8].map(|n| {
+                OFFSETS[usize::from(*band & 2 != 0)][usize::from((gradient >> n) & 15u16)]
+            }),
+        )
+    }
+}
+
 /// The three UV words of a facet-reflection face, identical to
 /// [`facet_reflection_face`] for every face with a joint in `joints`.
 ///
@@ -320,13 +473,15 @@ fn settle_gte_matrix_write() {
 /// general routine's, line for line.
 #[inline(always)]
 fn facet_reflection_words(
+    points: [&ProjectedVertex; 3],
+    bands: &ReflectionBands,
     words: [u16; 3],
     joints: &[JointViewTransform],
     rotation: &mut ReflectionJoint,
     width: u8,
     height: u8,
     roughness: u8,
-) -> [u16; 3] {
+) -> ([u16; 3], i32) {
     let joint = usize::from(words[1] >> 8);
     if joint != rotation.joint {
         rotation.joint = joint;
@@ -343,7 +498,7 @@ fn facet_reflection_words(
         };
     }
     if !rotation.loaded {
-        return [0; 3];
+        return ([0; 3], (points[0].sz + points[1].sz + points[2].sz) / 3);
     }
     let n = Vec3I16::new(
         words[0] as u8 as i8 as i16,
@@ -353,52 +508,99 @@ fn facet_reflection_words(
     let d = psx_gte::scene::rotate_vector_unshifted_scheduled(n);
     // Projection scales X/Y by four to improve GTE precision; undo that
     // anisotropy before normal lookup. Uniform model scale cancels in L1.
-    let nx = d.x / (MODEL_GTE_XY_SCALE * 8);
-    let ny = d.y / (MODEL_GTE_XY_SCALE * 8);
-    let nz = d.z / 8;
-    let len = (nx.abs() + ny.abs() + nz.abs()).max(1);
-    let quantum_mask = !((1u32 << roughness.min(3)) - 1);
-    let coord = |n: i32, size: u8| {
-        let max = u32::from(size.max(1)) - 1;
-        let x = (len + n) as u32 * max / (2 * len) as u32;
-        (x & quantum_mask) as u16
+    // Divide the magnitudes first. This preserves truncation towards zero
+    // without a signed shift fixup followed by a branch for each absolute
+    // value. Three products of an i16 and i8 fit comfortably in an i32.
+    let axis = |v: i32, scale: u32| {
+        let sign = v >> 31;
+        let magnitude = (((v ^ sign) - sign) as u32 / scale) as i32;
+        (magnitude, (magnitude ^ sign) - sign)
     };
-    let u = i32::from(coord(nx, width));
-    let v = i32::from(coord(ny, height));
+    let (ax, nx) = axis(d.x, MODEL_GTE_XY_SCALE as u32 * 8);
+    let (ay, ny) = axis(d.y, MODEL_GTE_XY_SCALE as u32 * 8);
+    let (az, _) = axis(d.z, 8);
+    let len = (ax + ay + az).max(1);
+    let quantum_mask = !((1u32 << roughness.min(3)) - 1);
+    // A 128-square matcap uses the same 127 scale on both axes. The
+    // shift and subtraction leave HI/LO free for the two exact divisions.
+    let xy = [(len + nx) as u32, (len + ny) as u32];
+    let scaled = if (width, height) == (128, 128) {
+        #[cfg(target_arch = "mips")]
+        {
+            let [mut u, mut v] = xy;
+            // SAFETY: register-only arithmetic. Each shift fits in u32
+            // for the bounded dot products above. LLVM otherwise folds
+            // this pair back into two MULT/MFLO sequences.
+            unsafe {
+                core::arch::asm!(
+                    "sll {tmp}, {u}, 7",
+                    "subu {u}, {tmp}, {u}",
+                    "sll {tmp}, {v}, 7",
+                    "subu {v}, {tmp}, {v}",
+                    u = inout(reg) u,
+                    v = inout(reg) v,
+                    tmp = out(reg) _,
+                    options(nostack, nomem, preserves_flags, pure),
+                );
+            }
+            [u, v]
+        }
+        #[cfg(not(target_arch = "mips"))]
+        {
+            xy.map(|v| (v << 7) - v)
+        }
+    } else {
+        [
+            xy[0] * u32::from(width.saturating_sub(1)),
+            xy[1] * u32::from(height.saturating_sub(1)),
+        ]
+    };
     let gradient = words[2];
-    if gradient & 0xf000 == 0 {
-        let word = (u as u16) | ((v as u16) << 8);
-        return [word; 3];
+    let (u, v, depth, descriptor, deltas) = reflection_coords_and_depth(
+        scaled,
+        (2 * len) as u32,
+        quantum_mask,
+        points,
+        gradient,
+        &bands.0[usize::from((gradient >> 12) & 7)],
+    );
+    let shift = descriptor & 3;
+    let strip = shift != 0;
+    let origin = descriptor >> 2;
+    let center_u = (origin + u as u16) >> shift;
+    let center = center_u | ((v as u16) << 8);
+    if gradient & 0x8000 == 0 {
+        return ([center; 3], depth);
     }
-    let band = (gradient >> 12) & 7;
     let (wmax, hmax) = (i32::from(width.max(1)) - 1, i32::from(height.max(1)) - 1);
     // Gradient offsets are at most 12 texels either way, so a lookup at
     // least 12 texels inside the map on both axes can skip every clamp.
-    let inside = u >= 12 && v >= 12 && u + 12 <= wmax && v + 12 <= hmax;
-    let strip = (1..=4).contains(&band) && width >= 4;
+    // All four signed margins must be nonnegative. Their combined sign
+    // bit also handles textures narrower than the gradient footprint.
+    let inside = ((u - 12) | (v - 12) | (wmax - 12 - u) | (hmax - 12 - v)) >= 0;
+    if inside {
+        // Each signed delta is a multiple of four, so strip division
+        // commutes with adding the delta. The margin guarantees no carry
+        // or borrow between packed U and V, even at a strip boundary.
+        return (
+            deltas.map(|offset| center.wrapping_add_signed(offset)),
+            depth,
+        );
+    }
     let mut out = [0u16; 3];
     for (k, word) in out.iter_mut().enumerate() {
-        let (du, dv) = if gradient & 0x8000 != 0 {
-            let bits = gradient >> (k * 4);
-            (
-                (i32::from(bits & 3) * 2 - 3) * 4,
-                (i32::from((bits >> 2) & 3) * 2 - 3) * 4,
-            )
-        } else {
-            (0, 0)
-        };
-        let (cu, cv) = if inside {
-            (u + du, v + dv)
-        } else {
-            ((u + du).clamp(0, wmax), (v + dv).clamp(0, hmax))
-        };
+        let bits = gradient >> (k * 4);
+        let du = (i32::from(bits & 3) * 2 - 3) * 4;
+        let dv = (i32::from((bits >> 2) & 3) * 2 - 3) * 4;
+        let cu = (u + du).clamp(0, wmax);
+        let cv = (v + dv).clamp(0, hmax);
         let mut mapped_u = cu as u16;
         if strip {
-            mapped_u = ((band - 1) * u16::from(width) + mapped_u) >> 2;
+            mapped_u = (origin + mapped_u) >> 2;
         }
         *word = mapped_u | ((cv as u16) << 8);
     }
-    out
+    (out, depth)
 }
 
 fn model_face_with_uv_mapping(
@@ -458,7 +660,7 @@ struct PreparedModelDepthSlots {
     /// `multu` instead of a `div` (about 35 interlocked cycles each).
     span: InvariantDivisor31,
     band_slots: i32,
-    exact_power_of_two_shift: u8,
+    scale_q30: i32,
 }
 
 impl PreparedModelDepthSlots {
@@ -475,15 +677,19 @@ impl PreparedModelDepthSlots {
             InvariantDivisor31::new(span.max(1) as u32)
         );
         let band_slots = back.saturating_sub(front) as i32;
-        let exact_power_of_two_shift = if back > front && far > near && band_slots > 0 {
-            let quantum = span / band_slots;
-            if span % band_slots == 0 && quantum > 0 && quantum & (quantum - 1) == 0 {
-                (quantum as u32).trailing_zeros() as u8
-            } else {
-                u8::MAX
-            }
+        // For spans up to 32768 the rounded-up Q30 ratio is exact after
+        // truncation. Its error times any interior offset is strictly below
+        // 1/span, the smallest nonzero gap to the next integer. The original
+        // product also cannot saturate here. Split the numerator at bit 15
+        // to reuse the range's prepared divisor with 31-bit operands.
+        let scale_q30 = if band_slots > 0 && band_slots <= span && span <= 32768 {
+            let divider = options.depth_range.span_divisor();
+            let high = (band_slots as u32) << 15;
+            let whole = divider.divide(high);
+            let rem = high - whole * span as u32;
+            ((whole << 15) + divider.divide((rem << 15) + span as u32 - 1)) as i32
         } else {
-            u8::MAX
+            0
         };
         // A degenerate band (empty slot range or empty depth range) always
         // answers `front`. Folding that into `near` here, instead of testing
@@ -500,7 +706,7 @@ impl PreparedModelDepthSlots {
             far: if degenerate { i32::MAX } else { far },
             span: options.depth_range.span_divisor(),
             band_slots,
-            exact_power_of_two_shift,
+            scale_q30,
         }
     }
 
@@ -513,8 +719,8 @@ impl PreparedModelDepthSlots {
             return self.back;
         }
         let offset = depth - self.near;
-        if self.exact_power_of_two_shift != u8::MAX {
-            return self.front + ((offset as usize) >> self.exact_power_of_two_shift);
+        if self.scale_q30 != 0 {
+            return self.front + psx_math::int32::mul_shr_i32(offset, self.scale_q30, 30) as usize;
         }
         // `offset` is positive here and `band_slots` too, so the saturating
         // product stays below 2^31, the divisor's exact domain.
@@ -1013,12 +1219,8 @@ impl<'a, 'ot, const OT_DEPTH: usize> WorldRenderPass<'a, 'ot, OT_DEPTH> {
         let active_blend = blend_from.active();
         let transform_pose = |pose: JointPose| {
             if MODEL_GTE_JOINT_TRANSLATION {
-                textured_model_part_gte_transform_with_view_gte_translation(
-                    view_instance,
-                    view_origin_translation,
-                    pose,
-                    local_to_world,
-                )
+                load_joint_view(&view_instance);
+                transform_loaded_joint(view_origin_translation, pose, local_to_world)
             } else if MODEL_GTE_JOINT_COMPOSE {
                 textured_model_part_gte_transform_with_view_gte_compose(
                     camera_view,
@@ -1044,118 +1246,135 @@ impl<'a, 'ot, const OT_DEPTH: usize> WorldRenderPass<'a, 'ot, OT_DEPTH> {
             && MODEL_GTE_JOINT_PACKED_TRANSLATION
             && active_blend.is_none();
         if let Some(sample) = pose_sample.filter(|_| !packed_joints && joint_count <= 32) {
-            // Loop fission for the I-cache. `pose()` is about 3.3 KiB of
-            // straight-line decode and the joint transform most of another
-            // 2 KiB, and they collide in the 4 KiB direct-mapped I-cache, so
-            // decoding and transforming joint by joint refilled both on every
-            // joint. Decode every pose first, staged in its joint's output
-            // slot (a JointViewTransform holds the same matrix and
-            // translation), then transform them all. Decoding, the crossfade
-            // and the pose translation touch no GTE state, so the GTE sees the
-            // same commands in the same order. `present` needs one bit per
-            // joint; more than 32 joints take the fused loop below.
-            //
-            // Only the joints the model draws are transformed, and only those
-            // and their ancestors are decoded (the masks are measured at load);
-            // nothing reads the other slots. A version 7 joint's translation
-            // follows its parent, so the first loop stages each joint's own
-            // clip pose (parents first, so a child derives from the staged
-            // parent); the crossfade and the pose translation, which are not
-            // part of the clip pose, run in the second loop.
-            let sampled = model.sampled_joints();
-            let drawn = model.drawn_joints();
-            let parent_relative = sample.is_parent_relative();
-            let finish = |pose: JointPose, joint: u16| {
-                let pose = match &active_blend {
-                    Some(blend) => blend.blend_toward(pose, joint),
-                    None => pose,
-                };
-                apply_model_pose_translation(pose, pose_translation)
-            };
-            let mut present = 0u32;
-            for joint in 0..joint_count {
-                if sampled & (1 << joint) == 0 {
-                    continue;
-                }
-                let joint_index = joint as u16;
-                let pose = if !parent_relative {
-                    sample
-                        .pose(joint_index)
-                        .map(|pose| finish(pose, joint_index))
-                } else {
-                    match sample.parent(joint_index) {
-                        // With no crossfade the pose translation goes on the
-                        // absolute joints only: a derived child adds its
-                        // parent's translation, so it inherits it exactly.
-                        None if active_blend.is_none() => sample
-                            .pose_after_parent(joint_index, None)
-                            .map(|pose| apply_model_pose_translation(pose, pose_translation)),
-                        None => sample.pose_after_parent(joint_index, None),
-                        Some(parent) if present & (1 << parent) != 0 => {
-                            let staged = &joint_view_transforms[parent as usize];
-                            let parent_pose = JointPose {
-                                matrix: staged.rotation.m,
-                                translation: staged.translation,
-                            };
-                            sample.pose_after_parent(joint_index, Some(&parent_pose))
-                        }
-                        // A parent after its child: the sampler walks the chain.
-                        Some(_) => sample.pose(joint_index),
-                    }
-                };
-                if let Some(pose) = pose {
-                    joint_view_transforms[joint] = JointViewTransform {
-                        rotation: Mat3I16 { m: pose.matrix },
-                        translation: pose.translation,
+            let prepare_joints = || {
+                // Loop fission for the I-cache. `pose()` is about 3.3 KiB of
+                // straight-line decode and the joint transform most of another
+                // 2 KiB, and they collide in the 4 KiB direct-mapped I-cache, so
+                // decoding and transforming joint by joint refilled both on every
+                // joint. Decode every pose first, staged in its joint's output
+                // slot (a JointViewTransform holds the same matrix and
+                // translation), then transform them all. Decoding, the crossfade
+                // and the pose translation touch no GTE state, so the GTE sees the
+                // same commands in the same order. `present` needs one bit per
+                // joint; more than 32 joints take the fused loop below.
+                //
+                // Only the joints the model draws are transformed, and only those
+                // and their ancestors are decoded (the masks are measured at load);
+                // nothing reads the other slots. A version 7 joint's translation
+                // follows its parent, so the first loop stages each joint's own
+                // clip pose (parents first, so a child derives from the staged
+                // parent); the crossfade and the pose translation, which are not
+                // part of the clip pose, run in the second loop.
+                let sampled = model.sampled_joints();
+                let drawn = model.drawn_joints();
+                let parent_relative = sample.is_parent_relative();
+                let finish = |pose: JointPose, joint: u16| {
+                    let pose = match &active_blend {
+                        Some(blend) => blend.blend_toward(pose, joint),
+                        None => pose,
                     };
-                    present |= 1 << joint;
-                }
-            }
-            if parent_relative && active_blend.is_some() {
-                // Every clip pose is staged; now the crossfade and the pose
-                // translation, which children must not inherit. The index also
-                // tests the masks and names the joint, so the loop stays a range.
-                #[allow(clippy::needless_range_loop)]
+                    apply_model_pose_translation(pose, pose_translation)
+                };
+                let mut present = 0u32;
                 for joint in 0..joint_count {
-                    if (drawn & present) & (1 << joint) == 0 {
+                    if sampled & (1 << joint) == 0 {
                         continue;
                     }
-                    let staged = &mut joint_view_transforms[joint];
-                    let pose = finish(
-                        JointPose {
-                            matrix: staged.rotation.m,
-                            translation: staged.translation,
-                        },
-                        joint as u16,
-                    );
-                    *staged = JointViewTransform {
-                        rotation: Mat3I16 { m: pose.matrix },
-                        translation: pose.translation,
+                    let joint_index = joint as u16;
+                    let pose = if !parent_relative {
+                        sample
+                            .pose(joint_index)
+                            .map(|pose| finish(pose, joint_index))
+                    } else {
+                        match sample.parent(joint_index) {
+                            // With no crossfade the pose translation goes on the
+                            // absolute joints only: a derived child adds its
+                            // parent's translation, so it inherits it exactly.
+                            None if active_blend.is_none() => sample
+                                .pose_after_parent(joint_index, None)
+                                .map(|pose| apply_model_pose_translation(pose, pose_translation)),
+                            None => sample.pose_after_parent(joint_index, None),
+                            Some(parent) if present & (1 << parent) != 0 => {
+                                let staged = &joint_view_transforms[parent as usize];
+                                let parent_pose = JointPose {
+                                    matrix: staged.rotation.m,
+                                    translation: staged.translation,
+                                };
+                                sample.pose_after_parent(joint_index, Some(&parent_pose))
+                            }
+                            // A parent after its child: the sampler walks the chain.
+                            Some(_) => sample.pose(joint_index),
+                        }
+                    };
+                    if let Some(pose) = pose {
+                        joint_view_transforms[joint] = JointViewTransform {
+                            rotation: Mat3I16 { m: pose.matrix },
+                            translation: pose.translation,
+                        };
+                        present |= 1 << joint;
+                    }
+                }
+                if parent_relative && active_blend.is_some() {
+                    // Every clip pose is staged; now the crossfade and the pose
+                    // translation, which children must not inherit. The index also
+                    // tests the masks and names the joint, so the loop stays a range.
+                    #[allow(clippy::needless_range_loop)]
+                    for joint in 0..joint_count {
+                        if (drawn & present) & (1 << joint) == 0 {
+                            continue;
+                        }
+                        let staged = &mut joint_view_transforms[joint];
+                        let pose = finish(
+                            JointPose {
+                                matrix: staged.rotation.m,
+                                translation: staged.translation,
+                            },
+                            joint as u16,
+                        );
+                        *staged = JointViewTransform {
+                            rotation: Mat3I16 { m: pose.matrix },
+                            translation: pose.translation,
+                        };
+                    }
+                }
+                // Parent-relative decoding may load its own rotation. Only
+                // share the view once all sampling and blending is done.
+                if MODEL_GTE_JOINT_TRANSLATION && drawn & present != 0 {
+                    load_joint_view(&view_instance);
+                }
+                for (joint, joint_view_transform) in joint_view_transforms
+                    .iter_mut()
+                    .enumerate()
+                    .take(joint_count)
+                {
+                    if drawn & (1 << joint) == 0 {
+                        continue;
+                    }
+                    super::player_vert_debug::set_joint_slot(joint as u8);
+                    *joint_view_transform = if present & (1 << joint) != 0 {
+                        let pose = JointPose {
+                            matrix: joint_view_transform.rotation.m,
+                            translation: joint_view_transform.translation,
+                        };
+                        let (rotation, translation) = if MODEL_GTE_JOINT_TRANSLATION {
+                            #[cfg(feature = "verify-facet-reflections")]
+                            assert!(scene::read_rotation() == view_instance, "stale joint view");
+                            transform_loaded_joint(view_origin_translation, pose, local_to_world)
+                        } else {
+                            transform_pose(pose)
+                        };
+                        JointViewTransform {
+                            rotation,
+                            translation,
+                        }
+                    } else {
+                        JointViewTransform::default()
                     };
                 }
-            }
-            for (joint, joint_view_transform) in joint_view_transforms
-                .iter_mut()
-                .enumerate()
-                .take(joint_count)
-            {
-                if drawn & (1 << joint) == 0 {
-                    continue;
-                }
-                super::player_vert_debug::set_joint_slot(joint as u8);
-                *joint_view_transform = if present & (1 << joint) != 0 {
-                    let (rotation, translation) = transform_pose(JointPose {
-                        matrix: joint_view_transform.rotation.m,
-                        translation: joint_view_transform.translation,
-                    });
-                    JointViewTransform {
-                        rotation,
-                        translation,
-                    }
-                } else {
-                    JointViewTransform::default()
-                };
-            }
+            };
+            // SAFETY: this bounded joint pass ends before projection claims
+            // the scratchpad. The link guard verifies nested animation calls.
+            unsafe { ModelFaceWalkerStack::run(prepare_joints) };
         } else if let Some(sample) = pose_sample {
             for (joint, joint_view_transform) in joint_view_transforms
                 .iter_mut()
@@ -1178,8 +1397,8 @@ impl<'a, 'ot, const OT_DEPTH: usize> WorldRenderPass<'a, 'ot, OT_DEPTH> {
                         })
                         .or_else(|| {
                             sample.pose(joint_index).map(|pose| {
-                                textured_model_part_gte_transform_with_view_gte_translation(
-                                    view_instance,
+                                load_joint_view(&view_instance);
+                                transform_loaded_joint(
                                     view_origin_translation,
                                     apply_model_pose_translation(pose, pose_translation),
                                     local_to_world,
@@ -1401,36 +1620,39 @@ impl<'a, 'ot, const OT_DEPTH: usize> WorldRenderPass<'a, 'ot, OT_DEPTH> {
                 // SXY/SZ FIFOs, so N must be read before N+1 starts).
                 // Inputs go straight from the vertex slice to the GTE --
                 // no staging copies, no per-vertex blend checks.
-                let mut pending: Option<(usize, [scene::Projected; 3])> = None;
-                while global_index + 3 <= run_end {
+                // Splitting the same run on both sides proves each RTPT has
+                // three destinations before the first kick. Keep the pending
+                // destination with its result instead of re-indexing the mesh.
+                let (inputs, tail) = vertices[global_index..run_end].as_chunks::<3>();
+                let (outputs, _) = projected_vertices[global_index..run_end].as_chunks_mut::<3>();
+                let mut pending = None;
+                for (input, output) in inputs.iter().zip(outputs) {
                     let kicked = scene::start_project_triple(
-                        vertices[global_index].position,
-                        vertices[global_index + 1].position,
-                        vertices[global_index + 2].position,
+                        input[0].position,
+                        input[1].position,
+                        input[2].position,
                     );
-                    if let Some((done_index, triple)) = pending.take() {
+                    if let Some((dst, triple)) = pending.take() {
                         commit_projected_triple(
-                            done_index,
                             triple,
                             near_z,
-                            projected_vertices,
+                            dst,
                             &mut all_projected_vertices_in_front,
                             &mut projected_extent_code,
                         );
                     }
-                    pending = Some((global_index, kicked.read()));
-                    global_index += 3;
+                    pending = Some((output, kicked.read()));
                 }
-                if let Some((done_index, triple)) = pending.take() {
+                if let Some((dst, triple)) = pending {
                     commit_projected_triple(
-                        done_index,
                         triple,
                         near_z,
-                        projected_vertices,
+                        dst,
                         &mut all_projected_vertices_in_front,
                         &mut projected_extent_code,
                     );
                 }
+                global_index = run_end - tail.len();
                 while global_index < run_end {
                     let projected = project_gte_model_vertex(vertices[global_index]);
                     all_projected_vertices_in_front &=
@@ -2198,18 +2420,21 @@ impl<'a, 'ot, const OT_DEPTH: usize> WorldRenderPass<'a, 'ot, OT_DEPTH> {
             && faces.len() <= triangles.remaining()
             && faces.len() <= self.commands.len().saturating_sub(self.command_len)
         {
-            // As for the authored-UV walker, projection has released its
-            // scratchpad region. This path neither clips nor subdivides.
-            // The post-link stack guard proves the complete call tree fits.
-            unsafe {
-                ModelFaceWalkerStack::run(|| {
-                    self.submit_facet_reflection_extent_safe(
-                        triangles, projected, faces, joints, packet, options, width, height,
-                        roughness, stats, considered,
-                    );
-                });
+            // Reserve the upper bound once. The batch commits just the visible
+            // prefix on drop. Sinks without fixed slots take the mapped path.
+            if let Some(mut batch) = triangles.reserve_batch(faces.len()) {
+                // SAFETY: projection has released scratchpad. This walker
+                // neither clips nor subdivides. The link guard checks stack use.
+                unsafe {
+                    ModelFaceWalkerStack::run(|| {
+                        self.submit_facet_reflection_extent_safe(
+                            &mut batch, projected, faces, joints, packet, options, width, height,
+                            roughness, stats, considered,
+                        );
+                    });
+                }
+                return false;
             }
-            return false;
         }
         self.submit_facet_reflection_mapped_batch(
             triangles,
@@ -2253,35 +2478,53 @@ impl<'a, 'ot, const OT_DEPTH: usize> WorldRenderPass<'a, 'ot, OT_DEPTH> {
         let depth_slots = PreparedModelDepthSlots::new::<OT_DEPTH>(options);
         let mut culled = 0u16;
         let mut submitted = 0usize;
+        let bands = ReflectionBands::new(width);
         let mut rotation = ReflectionJoint::new();
         for source in faces {
             // SAFETY: the caller validated all indices and projected all
             // vertices, and preflighted a packet/command for every face.
             let (face, addresses) =
                 unsafe { model_face_addresses_scheduled(source, projected.as_ptr()) };
-            let p = unsafe { [*addresses[0], *addresses[1], *addresses[2]] };
+            let p = unsafe { [&*addresses[0], &*addresses[1], &*addresses[2]] };
             let xy = [(p[0].sx, p[0].sy), (p[1].sx, p[1].sy), (p[2].sx, p[2].sy)];
-            if options.cull_mode == CullMode::Back && psx_gte::scene::screen_area_scheduled(xy) <= 0
-            {
+            // Extract the packed normal, joint and gradient while NCLIP runs.
+            let (area, words, bank) = if options.cull_mode == CullMode::Back {
+                psx_gte::scene::screen_area_and_unpack_model_face_scheduled(xy, face.corner_words)
+            } else {
+                (1, face.uv_words(), face.palette_bank())
+            };
+            if area <= 0 {
                 culled = culled.wrapping_add(1);
                 continue;
             }
-            let uv_words = facet_reflection_words(
-                face.uv_words(),
+            let (uv_words, mean_depth) = facet_reflection_words(
+                p,
+                &bands,
+                words,
                 joints,
                 &mut rotation,
                 width,
                 height,
                 roughness,
             );
+            // Run on the guest so this also checks register scheduling,
+            // rotation changes and the actual cooked normal/gradient words.
+            #[cfg(feature = "verify-facet-reflections")]
+            assert!(
+                uv_words
+                    == facet_reflection_face(face, joints, width, height, roughness).uv_words(),
+                "facet reflection UV mismatch"
+            );
+            #[cfg(feature = "verify-facet-reflections")]
+            assert_eq!(mean_depth, (p[0].sz + p[1].sz + p[2].sz) / 3);
             let triangle = unsafe {
                 triangles.push_unchecked(TriTextured::with_packet_material_packed_uv_words(
                     xy,
                     uv_words,
-                    packet.with_clut_bank(face.palette_bank()),
+                    packet.with_clut_bank(bank),
                 ))
             } as *mut TriTextured as *mut u32;
-            let depth = ((p[0].sz + p[1].sz + p[2].sz) / 3).saturating_add(options.depth_bias);
+            let depth = mean_depth.saturating_add(options.depth_bias);
             unsafe {
                 commands
                     .add(command_start + submitted)
@@ -3827,6 +4070,37 @@ mod prepared_model_depth_tests {
     }
 
     #[test]
+    fn prepared_slots_match_every_depth_on_grid_and_rounding_boundaries() {
+        // Cover the classic grid, shifted bands, a unit span, both
+        // sides of the Q30 limit, and the saturating product fallback.
+        for (front, slots, span) in [
+            (0, 2046, 2731),
+            (13, 510, 16320),
+            (5, 1, 1),
+            (3, 4097, 4096),
+            (0, 32766, 32767),
+            (0, 32767, 32768),
+            (0, 32768, 32768),
+            (0, 2046, 32769),
+            (0, 65535, 65536),
+            (0, 65536, 65536),
+        ] {
+            let range = DepthRange::new(-513, span - 513);
+            let band = DepthBand::new(front, front + slots);
+            let options = WorldSurfaceOptions::new(band, range);
+            let prepared = PreparedModelDepthSlots::new::<65537>(options);
+            for depth in range.near() - 1..=range.far() + 1 {
+                let expected = band.slot_depth::<65537>(range, CameraDepth::new(depth));
+                assert_eq!(
+                    prepared.slot(depth),
+                    expected.index(),
+                    "slots={slots} span={span} depth={depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn prepared_depth_slots_match_generic_mapping() {
         let depths = [
             i32::MIN,
@@ -3845,10 +4119,9 @@ mod prepared_model_depth_tests {
             i32::MAX,
         ];
         // Shipping playtest mapping: 16,320 depth units over 510 slots,
-        // exactly 32 units per slot (the shift fast path).
+        // exactly 32 units per slot.
         assert_matches_generic::<512>(DepthBand::new(0, 510), DepthRange::new(64, 16_384), &depths);
-        // Non-power-of-two quantum and non-divisible spans retain the exact
-        // generic multiply/divide mapping.
+        // Non-divisible spans use the exact Q30 mapping.
         assert_matches_generic::<512>(DepthBand::new(7, 403), DepthRange::new(40, 12_345), &depths);
         assert_matches_generic::<32>(
             DepthBand::new(3, usize::MAX),
@@ -4769,18 +5042,23 @@ mod facet_reflection_tests {
         use psx_gpu::ot::OrderingTable;
         extern crate std;
         use std::vec::Vec;
-        const ZERO: TriTextured = TriTextured::new([(0, 0); 3], [(0, 0); 3], 0, 0, (0, 0, 0));
         let vertices = [
             ProjectedVertex::new(-20, -30, 512),
             ProjectedVertex::new(40, -10, 800),
             ProjectedVertex::new(10, 60, 1200),
+            // Repeat the silhouette farther away. Alternating batches of
+            // three faces must change OT slots even with backface culling.
+            ProjectedVertex::new(-20, -30, 2311),
+            ProjectedVertex::new(40, -10, 3031),
+            ProjectedVertex::new(10, 60, 3984),
         ];
         let faces: [_; 37] = core::array::from_fn(|i| {
             let indices = match i % 3 {
                 0 => [0, 1, 2],
                 1 => [0, 2, 1],
                 _ => [0, 0, 2],
-            };
+            }
+            .map(|index| index + ((i / 3) % 2) as u16 * 3);
             TexturedModelRenderFace::new_with_palette_bank(
                 indices,
                 [
@@ -4790,7 +5068,14 @@ mod facet_reflection_tests {
                 ],
                 (i % 4) as u8,
             )
-            .with_corner_uv_word(2, if i % 2 == 0 { 0x8f30 } else { 0 })
+            .with_corner_uv_word(
+                2,
+                if i % 2 == 0 {
+                    0x8f30 | (((i / 2) % 5) as u16) << 12
+                } else {
+                    0
+                },
+            )
         });
         let joints = [joint([[16384, 0, 0], [0, 16384, 0], [0, 0, 4096]])];
         for cull in [CullMode::Back, CullMode::None] {
@@ -4799,13 +5084,15 @@ mod facet_reflection_tests {
                     let mut ot_storage = OrderingTable::<8>::new();
                     let mut ot = OtFrame::begin(&mut ot_storage);
                     let mut commands = [WorldTriCommand::EMPTY; 48];
-                    let mut packets = [ZERO; 48];
+                    // Exercise the packet batch used on console. A typed
+                    // slice would fall back to the staged walker in both runs.
+                    let mut scratch = crate::PrimitivePacketScratch::<48>::ZERO;
                     let mut stats = TexturedModelRenderStats::default();
                     let mut considered = 0;
                     let mut slots = Vec::new();
                     let count;
                     {
-                        let mut triangles = PrimitiveArena::new(&mut packets);
+                        let mut triangles = crate::PrimitivePacketArena::new(&mut scratch);
                         let mut pass = WorldRenderPass::new_bucketed(&mut ot, &mut commands);
                         let material = TextureMaterial::opaque(0x1234, 0x5678, (116, 132, 152));
                         let options =
@@ -4868,6 +5155,8 @@ mod facet_reflection_tests {
                         };
                         assert!(!overflow);
                         count = triangles.len();
+                        assert_eq!(triangles.used_slots(), count);
+                        assert_eq!(pass.command_len, count);
                         for i in 0..pass.command_len {
                             // The bucketed pass initialized precisely this prefix.
                             let command = unsafe {
@@ -4876,25 +5165,12 @@ mod facet_reflection_tests {
                             slots.push(command.slot_words);
                         }
                     }
-                    let words: Vec<_> = packets[..count]
-                        .iter()
-                        .map(|p| {
-                            [
-                                p.tag,
-                                p.tex_window,
-                                p.color_cmd,
-                                p.v0,
-                                p.uv0_clut,
-                                p.v1,
-                                p.uv1_tpage,
-                                p.v2,
-                                p.uv2,
-                            ]
-                        })
-                        .collect();
+                    let words =
+                        scratch.words_mut()[..count * crate::PRIMITIVE_PACKET_SLOT_WORDS].to_vec();
                     (words, slots, stats, considered)
                 };
                 let fused = run(0);
+                assert!(fused.1.windows(2).any(|pair| pair[0] != pair[1]));
                 assert_eq!(fused, run(1));
                 // Dash used the general unsplit walker. Check its actual
                 // packets, OT slots, culling and submission against the fused
@@ -5008,6 +5284,41 @@ mod facet_reflection_words_tests {
         *seed >> 8
     }
 
+    #[test]
+    fn reflection_matches_at_signed_rounding_and_gradient_edges() {
+        let mut joints = [JointViewTransform::ZERO; 1];
+        // Unit X selects the first column. Include both sides of the
+        // truncation points and a normal whose scaled length is zero.
+        for x in [-33, -32, -31, 0, 31, 32, 33, i16::MAX, i16::MIN] {
+            for z in [-9, -8, -7, 0, 7, 8, 9] {
+                joints[0].rotation.m = [[x, 0, 0], [x.saturating_neg(), 0, 0], [z, 0, 0]];
+                let mut rotation = ReflectionJoint::new();
+                for width in [0, 1, 3, 4, 23, 24, 25, 26, 128, 255] {
+                    for gradient in [
+                        0x800f, 0x9f30, 0xaff0, 0xb00f, 0xc0ff, 0xdfff, 0xefff, 0xffff,
+                    ] {
+                        let face = TexturedModelRenderFace::ZERO
+                            .with_corner_uv_word(0, 1)
+                            .with_corner_uv_word(2, gradient);
+                        let expected = facet_reflection_face(face, &joints, width, 25, 0);
+                        let (actual, _) = facet_reflection_words(
+                            [&ProjectedVertex::new(0, 0, 0); 3],
+                            &ReflectionBands::new(width),
+                            face.uv_words(),
+                            &joints,
+                            &mut rotation,
+                            width,
+                            25,
+                            0,
+                        );
+                        assert_eq!(actual, expected.uv_words(), "x={x} z={z} width={width}");
+                    }
+                }
+                rotation.restore();
+            }
+        }
+    }
+
     /// The GTE-backed path must give exactly the words the general
     /// per-corner routine gives, gradient and strip bits included.
     #[test]
@@ -5022,7 +5333,7 @@ mod facet_reflection_words_tests {
             }
         }
         let mut rotation = ReflectionJoint::new();
-        for case in 0..8000u32 {
+        for case in 0..10400u32 {
             let nx = (next(&mut seed) & 0xff) as u8;
             let ny = (next(&mut seed) & 0xff) as u8;
             let nz = (next(&mut seed) & 0xff) as u8;
@@ -5038,8 +5349,11 @@ mod facet_reflection_words_tests {
                 u16::from(nz) | joint << 8,
                 gradient,
             ];
-            let (width, height) =
-                [(64u8, 64u8), (128, 64), (32, 96), (1, 1), (4, 8)][(case % 5) as usize];
+            let (width, height) = if case < 8000 {
+                [(64u8, 64u8), (128, 64), (32, 96), (1, 1), (4, 8)][(case % 5) as usize]
+            } else {
+                (128, 128)
+            };
             let roughness = ((case / 5) % 4) as u8;
             let face = TexturedModelRenderFace {
                 corner_words: [
@@ -5049,8 +5363,22 @@ mod facet_reflection_words_tests {
                 ],
             };
             let general = facet_reflection_face(face, &joints, width, height, roughness).uv_words();
-            let fast =
-                facet_reflection_words(words, &joints, &mut rotation, width, height, roughness);
+            let z = case as i32 * 11;
+            let (fast, depth) = facet_reflection_words(
+                [
+                    &ProjectedVertex::new(3, 4, z),
+                    &ProjectedVertex::new(7, 9, 80001),
+                    &ProjectedVertex::new(23, 13, 139),
+                ],
+                &ReflectionBands::new(width),
+                words,
+                &joints,
+                &mut rotation,
+                width,
+                height,
+                roughness,
+            );
+            assert_eq!(depth, (z + 80140) / 3, "depth for case {case}");
             assert_eq!(fast, general, "case {case}");
         }
     }

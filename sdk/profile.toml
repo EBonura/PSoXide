@@ -28,7 +28,7 @@ psx-rt   = ["host-tty", "boot-trace", "entry-census", "scratchpad-stack-check", 
 psx-io   = ["console-diag"]
 psx-telemetry = ["emit", "debug-log", "receipts"]
 psx-cdstream  = ["trace"]
-psx-engine    = ["boot-trace", "emulator-telemetry", "debug-log", "hardware-boot-visual", "room-surface-profile", "vert-debug"]
+psx-engine    = ["boot-trace", "emulator-telemetry", "debug-log", "hardware-boot-visual", "room-surface-profile", "vert-debug", "verify-facet-reflections"]
 psx-game-runtime = ["cd-stream-benchmark", "collision-debug-overlay", "panel-meter"]
 psx-goldsrc   = ["emulator-telemetry", "performance-telemetry", "warp-probe"]
 

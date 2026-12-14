@@ -342,6 +342,7 @@ impl Samples {
 /// The triangles of the level in world space.
 pub struct World {
     tris: WorldTriangles,
+    pub(crate) near_sectors: f32,
     textures: Option<TextureSet>,
     /// Plan centre of each room's owned sectors (`None` for a room that draws nothing).
     pub centres: Vec<Option<[f32; 2]>>,
@@ -372,6 +373,7 @@ impl World {
         }
         Self {
             tris,
+            near_sectors: NEAR_SECTORS,
             textures,
             centres,
             low,
@@ -399,7 +401,7 @@ impl World {
     /// Render the rooms `keep` names, as seen by `cam`, with `ss * ss` samples a pixel.
     pub fn render(&self, cam: &Camera, ss: usize, keep: &dyn Fn(usize) -> bool) -> Samples {
         let mut out = Samples::new(cam.width * ss, cam.height * ss);
-        let near = self.sector * NEAR_SECTORS;
+        let near = self.sector * self.near_sectors;
         let scale = ss as f32;
         for (room, (range, lo, hi)) in self.tris.rooms.iter().enumerate() {
             if range.is_empty() || !keep(room) {

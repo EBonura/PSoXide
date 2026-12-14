@@ -197,6 +197,7 @@ std::thread_local! {
         const { core::cell::RefCell::new(std::collections::VecDeque::new()) };
     static HOST_PLAY_FAILS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static HOST_PLAYING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    pub(crate) static HOST_PAUSE_PENDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -541,6 +542,27 @@ pub fn vblank_count() -> u32 {
     {
         0
     }
+}
+
+/// Silence a completed fade now. Keep the lease until Pause completes.
+pub(crate) fn begin_fade_stop() {
+    #[cfg(target_arch = "mips")]
+    {
+        psx_spu::enable_cd_audio(false);
+        let _ = with_player(|player| player.stop());
+    }
+    #[cfg(all(not(target_arch = "mips"), test))]
+    HOST_PLAYING.with(|flag| flag.set(false));
+}
+
+/// A data reader may already have finished the stop and taken the drive.
+pub(crate) fn fade_stop_pending() -> bool {
+    #[cfg(target_arch = "mips")]
+    return with_player(|player| player.poll_stop()).unwrap_or(false);
+    #[cfg(all(not(target_arch = "mips"), test))]
+    return music_holds() && HOST_PAUSE_PENDING.with(|pending| pending.get());
+    #[cfg(all(not(target_arch = "mips"), not(test)))]
+    false
 }
 
 /// Stop routing the audio and Pause the drive (it stays spun up).

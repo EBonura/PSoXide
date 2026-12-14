@@ -5,8 +5,8 @@
 
 use super::*;
 use psx_engine::ui::{
-    draw_expanding_message_panel, draw_interaction_prompt_panel, draw_item_acquired_panel,
-    draw_message_panel,
+    draw_expanding_message_panel_styled, draw_interaction_prompt_panel_styled,
+    draw_item_acquired_panel_styled, draw_message_panel_styled, PanelStyle,
 };
 pub(crate) use psx_engine::ui::{MessagePageMeta, MessagePanelVariant};
 
@@ -60,7 +60,14 @@ pub(crate) fn draw_interaction_prompt_animated(
     frame: u16,
     cross_prompt: Option<UiTextureSlot>,
 ) {
-    draw_interaction_prompt_panel(gpu, font, prompt, frame, cross_prompt);
+    draw_interaction_prompt_panel_styled(
+        PanelStyle::Cockpit,
+        gpu,
+        font,
+        prompt,
+        frame,
+        cross_prompt,
+    );
 }
 
 pub(crate) fn draw_interactable_message(
@@ -94,7 +101,8 @@ pub(crate) fn draw_message_page(
     typewriter_frame: u16,
     cross_prompt: Option<UiTextureSlot>,
 ) {
-    draw_message_panel(
+    draw_message_panel_styled(
+        PanelStyle::Cockpit,
         gpu,
         font,
         page_text,
@@ -120,7 +128,8 @@ pub(crate) fn draw_expanding_poi_message(
     typewriter_frame: u16,
     cross_prompt: Option<UiTextureSlot>,
 ) {
-    draw_expanding_message_panel(
+    draw_expanding_message_panel_styled(
+        PanelStyle::Cockpit,
         gpu,
         font,
         action,
@@ -143,7 +152,8 @@ pub(crate) fn draw_acquired_module(
     typewriter_frame: u16,
     cross_prompt: Option<UiTextureSlot>,
 ) {
-    draw_item_acquired_panel(
+    draw_item_acquired_panel_styled(
+        PanelStyle::Cockpit,
         gpu,
         font,
         item_name,
@@ -491,7 +501,14 @@ impl DbgLine {
 }
 
 #[inline(never)]
-fn draw_rect(gpu: &mut Gpu, x: i16, y: i16, width: i16, height: i16, color: (u8, u8, u8)) {
+pub(super) fn draw_rect(
+    gpu: &mut Gpu,
+    x: i16,
+    y: i16,
+    width: i16,
+    height: i16,
+    color: (u8, u8, u8),
+) {
     if width <= 0 || height <= 0 {
         return;
     }
@@ -508,201 +525,54 @@ fn draw_rect(gpu: &mut Gpu, x: i16, y: i16, width: i16, height: i16, color: (u8,
     ));
 }
 
-/// A rectangle with its top-left and bottom-right corners chamfered.
-///
-/// The authored stance shells carried `corner_cut: 2` on exactly those two
-/// corners, and that slant is the HUD's signature. When the bars moved into
-/// the overlay so a swap could animate, the cut did not come with them and
-/// both bars went square.
-///
-/// The overlay's primitive is a four-point polygon and a two-corner chamfer is
-/// a hexagon, so this draws three quads split at the cut columns: a sliver
-/// with a sloped top edge, the square middle, and a sliver with a sloped
-/// bottom edge. At the authored cut of two pixels the outer two are slivers,
-/// so the whole shell costs two extra polygons.
-#[inline(never)]
-fn draw_chamfered(gpu: &mut Gpu, x: i16, y: i16, w: i16, h: i16, cut: i16, color: (u8, u8, u8)) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    // A cut wider than half the box would cross the slopes over each other.
-    let cut = cut.min(w / 2).min(h / 2).max(0);
-    if cut == 0 {
-        draw_rect(gpu, x, y, w, h, color);
-        return;
-    }
-    let (r, g, b) = color;
-    // Left sliver: top edge rises from (x, y + cut) to (x + cut, y).
-    gpu.draw(&QuadFlat::new(
-        [(x, y + cut), (x + cut, y), (x, y + h), (x + cut, y + h)],
-        r,
-        g,
-        b,
-    ));
-    draw_rect(gpu, x + cut, y, w - cut * 2, h, color);
-    // Right sliver: bottom edge falls from (x + w - cut, y + h) to (x + w, y + h - cut).
-    gpu.draw(&QuadFlat::new(
-        [
-            (x + w - cut, y),
-            (x + w, y),
-            (x + w - cut, y + h),
-            (x + w, y + h - cut),
-        ],
-        r,
-        g,
-        b,
-    ));
-}
-
-/// Draw the targeted enemy's health and energy with the same visual grammar
-/// as the player HUD, at a much smaller scale. The health bar is on top, in
-/// the colour of the stance the enemy holds (the stance reads off it); the
-/// energy bar sits under it in the ammunition gems' colour.
 pub(crate) fn draw_enemy_vitality_hud(
     gpu: &mut Gpu,
-    font: &FontAtlas,
+    _font: &FontAtlas,
     left_x: i16,
     top_y: i16,
     stance: VitalityChannelId,
-    health_q12: u16,
-    energy_q12: u16,
+    hp: u16,
+    en: u16,
 ) {
-    let (health, energy) = enemy_vitality_resting_geometry(left_x, top_y);
-    draw_vitality_bar(
-        gpu,
-        font,
-        health.bounds,
-        health.cut,
-        health_q12,
-        vitality_channel_rgb(stance),
-        "",
-    );
-    draw_vitality_bar(
-        gpu,
-        font,
-        energy.bounds,
-        energy.cut,
-        energy_q12,
-        ENERGY_RGB,
-        "",
-    );
+    target_rails(gpu, left_x, top_y, stance, hp, en);
 }
 
-#[inline(always)]
-fn vitality_channel_rgb(channel: VitalityChannelId) -> (u8, u8, u8) {
-    if channel == VitalityChannelId::One {
-        (234, 82, 48)
-    } else {
-        (76, 202, 181)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct VitalityBarGeometry {
-    bounds: (i16, i16, i16, i16),
-    cut: i16,
-}
-
-/// The enemy bars share one left edge and touch at one horizontal edge. The
-/// health shell is one pixel taller above and below and appreciably wider,
-/// while the whole 76x18 cluster stays smaller than the player's HUD.
-#[inline(always)]
-fn enemy_vitality_resting_geometry(
-    left_x: i16,
-    top_y: i16,
-) -> (VitalityBarGeometry, VitalityBarGeometry) {
-    let health = VitalityBarGeometry {
-        bounds: (left_x, top_y, 76, 10),
-        cut: 5,
-    };
-    let energy = VitalityBarGeometry {
-        bounds: (left_x, top_y + 10, 56, 8),
-        cut: 4,
-    };
-    (health, energy)
-}
-
-#[inline(never)]
-fn draw_vitality_bar(
+pub(super) fn target_rails(
     gpu: &mut Gpu,
-    font: &FontAtlas,
-    (x, y, w, h): (i16, i16, i16, i16),
-    cut: i16,
-    fill_q12: u16,
-    rgb: (u8, u8, u8),
-    label: &str,
+    x: i16,
+    y: i16,
+    stance: VitalityChannelId,
+    hp: u16,
+    en: u16,
 ) {
-    draw_chamfered(gpu, x, y, w, h, cut, (rgb.0 / 2, rgb.1 / 2, rgb.2 / 2));
-    draw_chamfered(
-        gpu,
-        x + 1,
-        y + 1,
-        w - 2,
-        h - 2,
-        cut.saturating_sub(1),
-        (rgb.0 / 11, rgb.1 / 11, rgb.2 / 11),
-    );
-
-    const LABEL_SLOT_W: i16 = 28;
-    const LABEL_INK_H: i16 = 6;
-    const LABEL_TOP_BEARING: i16 = 1;
-    // Enemy bars deliberately omit a redundant HRZ/ZTH legend. Give that
-    // space back to their health fill instead of leaving an unexplained gap.
-    let has_label = !label.is_empty();
-    let fill_x = x + if has_label { LABEL_SLOT_W } else { 5 };
-    let fill_w = (w - if has_label { 34 } else { 10 }).max(0);
-    let fill_h = (h - 10).max(3);
-    let fill_y = y + (h - fill_h) / 2;
-    let filled = ((i32::from(fill_w) * i32::from(fill_q12.min(4096))) >> 12) as i16;
+    let color = if stance == VitalityChannelId::One {
+        (255, 158, 76)
+    } else {
+        (78, 243, 232)
+    };
+    let ink = (6, 14, 22);
+    draw_rect(gpu, x - 1, y - 1, 48, 7, ink);
+    draw_rect(gpu, x, y, 46, 2, (70, 82, 98));
     draw_rect(
         gpu,
-        fill_x,
-        fill_y,
-        fill_w,
-        fill_h,
-        (rgb.0 / 12, rgb.1 / 12, rgb.2 / 12),
+        x,
+        y,
+        (i32::from(hp.min(4096)) * 46 + 4095 >> 12) as i16,
+        2,
+        color,
     );
-    if filled > 0 {
-        draw_rect(gpu, fill_x, fill_y, filled, fill_h, rgb);
-        let mut step = 1;
-        while step < 8 {
-            let tx = fill_x + (fill_w * step) / 8;
-            if tx < fill_x + filled {
-                draw_rect(
-                    gpu,
-                    tx,
-                    fill_y,
-                    1,
-                    fill_h,
-                    (rgb.0 / 3, rgb.1 / 3, rgb.2 / 3),
-                );
-            }
-            step += 1;
-        }
+    draw_rect(
+        gpu,
+        x,
+        y + 4,
+        (i32::from(en.min(4096)) * 46 + 4095 >> 12) as i16,
+        1,
+        (219, 238, 246),
+    );
+    for dx in [11, 23, 35] {
+        draw_rect(gpu, x + dx, y, 1, 2, ink);
     }
-    // These fixed three-letter uppercase labels use rows 1..=6 of the 5x8
-    // atlas. Centre their visible ink rather than the atlas cell, whose blank
-    // first and last rows made the compact inactive shell look bottom-heavy.
-    if has_label {
-        let label_w = font.text_width(label) as i16;
-        let label_x = x + (LABEL_SLOT_W - label_w + 1) / 2;
-        let label_y = y + (h - LABEL_INK_H) / 2 - LABEL_TOP_BEARING;
-        font.draw_text(label_x, label_y, label, (rgb.0, rgb.1, rgb.2));
-    }
-}
-
-#[cfg(test)]
-mod vitality_hud_tests {
-    use super::enemy_vitality_resting_geometry;
-
-    #[test]
-    fn enemy_bars_are_smaller_left_aligned_and_edge_attached() {
-        let (health, energy) = enemy_vitality_resting_geometry(160, 34);
-        assert_eq!(health.bounds.3, energy.bounds.3 + 2);
-        assert_eq!(health.bounds.1 + health.bounds.3, energy.bounds.1);
-        assert_eq!(health.bounds.0, 160);
-        assert_eq!(energy.bounds.0, 160);
-    }
+    draw_rect(gpu, x - 4, y - 1, 2, 6, color);
 }
 
 pub(crate) fn draw_opening_skip(gpu: &mut Gpu, font: &FontAtlas, progress: u8) {
@@ -785,23 +655,81 @@ pub(crate) fn draw_opening_fade(gpu: &mut Gpu, fb: &DoubleBuffer, amount: u8) {
     }
 }
 
-/// The tether meter, shown under the stance HUD while the player is attached to an arch: how many
-/// ticks of the airborne allowance are left. The stance HUD itself shows health and ammunition.
-pub(crate) fn draw_tether_meter(gpu: &mut Gpu, font: &FontAtlas, ticks_left: u16) {
+/// Six one-second sections. Keep a lit pixel until the actual detach tick.
+fn tether_width(ticks: u16) -> i16 {
     use psx_game_runtime::combat_flow::AIR_TICKS;
-    let rgb = if ticks_left < 120 {
-        (255, 96, 64)
+    (u32::from(ticks.min(AIR_TICKS)) * 108).div_ceil(u32::from(AIR_TICKS)) as i16
+}
+
+/// Below the heading scale only while latched. Match the hook prompt's dark
+/// backing so the button remains legible against the lit arch.
+pub(crate) fn draw_tether_meter(
+    gpu: &mut Gpu,
+    font: &FontAtlas,
+    ticks_left: u16,
+    blade: bool,
+    charged: bool,
+) {
+    let (light, shade) = if ticks_left < 120 {
+        ((255, 216, 144), (224, 80, 32))
     } else {
-        (180, 210, 220)
+        ((184, 255, 248), (32, 168, 176))
     };
-    draw_rect(gpu, 8, 42, 48, 6, (25, 30, 34));
-    draw_rect(
-        gpu,
-        9,
-        43,
-        (u32::from(ticks_left.min(AIR_TICKS)) * 46 / u32::from(AIR_TICKS)) as i16,
-        4,
-        rgb,
-    );
-    font.draw_text(8, 50, "TETHER", rgb);
+    let ink = (8, 22, 30);
+    let width = tether_width(ticks_left);
+    draw_rect(gpu, 12, 43, 110, 5, ink);
+    draw_rect(gpu, 13, 44, width, 3, shade);
+    draw_rect(gpu, 13, 44, width, 1, light);
+    for x in [30, 48, 66, 84, 102] {
+        draw_rect(gpu, x, 44, 1, 3, ink);
+    }
+
+    // Circle is the same input as evade. A hollow ring distinguishes the
+    // control from a filled ammunition pip, even on a monochrome display.
+    let label = loc::tr("ui.prompt.release", "RELEASE");
+    draw_rect(gpu, 12, 48, font.text_width(label) as i16 + 16, 12, ink);
+    let red = (255, 112, 96);
+    for y in [50, 57] {
+        draw_rect(gpu, 17, y, 4, 1, red);
+    }
+    for x in [15, 22] {
+        draw_rect(gpu, x, 52, 1, 4, red);
+    }
+    for x in [16, 21] {
+        for y in [51, 56] {
+            draw_rect(gpu, x, y, 1, 1, red);
+        }
+    }
+    font.draw_text(25, 50, label, (216, 240, 248));
+    if blade {
+        let cut = if charged {
+            loc::tr("ui.arch.critical", "R2 CRIT")
+        } else {
+            loc::tr("ui.arch.cut", "R2 DROP")
+        };
+        let x = 32 + font.text_width(label) as i16;
+        draw_rect(gpu, x - 3, 48, font.text_width(cut) as i16 + 6, 12, ink);
+        font.draw_text(
+            x,
+            50,
+            cut,
+            if charged {
+                (255, 218, 120)
+            } else {
+                (128, 228, 212)
+            },
+        );
+    }
+}
+
+#[test]
+fn tether_tracks_the_air_allowance_in_seconds() {
+    use psx_game_runtime::combat_flow::AIR_TICKS;
+    assert_eq!(tether_width(0), 0);
+    assert_eq!(tether_width(1), 1);
+    for seconds in 1..=6 {
+        assert_eq!(tether_width(seconds * 60), seconds as i16 * 18);
+    }
+    assert_eq!(tether_width(AIR_TICKS), 108);
+    assert_eq!(tether_width(u16::MAX), 108);
 }

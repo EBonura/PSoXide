@@ -1344,6 +1344,34 @@ pub(crate) enum ModelAnimationPolicy {
     StaticBindPose,
 }
 
+fn direct_clip_joints(
+    sockets: &[u16],
+    bindings: &[(u16, Option<ResourceId>)],
+    animation: Option<ResourceId>,
+) -> Vec<u16> {
+    let mut joints = sockets.to_vec();
+    for &(joint, clip) in bindings {
+        if clip.is_none() || animation.is_none() || clip == animation {
+            joints.push(joint);
+        }
+    }
+    joints.sort_unstable();
+    joints.dedup();
+    joints
+}
+
+#[test]
+fn direct_reads_keep_shared_and_unresolved_joints_on_every_clip() {
+    let swipe = Some(crate::ResourceId(1));
+    let slash = Some(crate::ResourceId(2));
+    let bindings = [(7, swipe), (8, swipe), (7, slash), (5, None), (4, slash)];
+    let direct = |clip| direct_clip_joints(&[4], &bindings, clip);
+    assert_eq!(direct(swipe), [4, 5, 7, 8]);
+    assert_eq!(direct(slash), [4, 5, 7]);
+    assert_eq!(direct(Some(crate::ResourceId(3))), [4, 5]);
+    assert_eq!(direct(None), [4, 5, 7, 8]);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_model_for_instance(
     project: &ProjectDocument,
@@ -1374,28 +1402,33 @@ pub(crate) fn register_model_for_instance(
         return None;
     };
     let resolved_clips = project.resolved_model_animation_clips(model_resource_id);
-    // Joints gameplay reads one at a time (sockets: weapons, the scarf anchor,
-    // trails; every Character on this model's hurtboxes, hitboxes and
-    // projectile emitters). Their clips keep absolute translations there, so
-    // such a read is one decode; the renderer derives the rest from parents.
+    // Keep direct joint reads cheap for sockets, hurtboxes and emitters.
+    // An explicitly bound strike only needs its hit joints on that clip.
+    // Unresolved bindings retain the conservative all-clip policy. Still
+    // check every endpoint against the compression budget on every clip.
     let mut capsule_points: Vec<(u16, [i32; 3])> = Vec::new();
-    let gameplay_joints: Vec<u16> = {
-        let mut joints: Vec<u16> = model.attachments.iter().map(|s| s.joint).collect();
-        for resource in &project.resources {
-            if let ResourceData::Character(character) = &resource.data {
-                if character.model == Some(model_resource_id) {
-                    joints.extend(character.combat_capsules.iter().map(|c| c.joint));
-                    for c in &character.combat_capsules {
-                        capsule_points.push((c.joint, c.capsule.start));
-                        capsule_points.push((c.joint, c.capsule.end));
-                    }
+    let mut hit_joints = Vec::new();
+    for resource in &project.resources {
+        if let ResourceData::Character(character) = &resource.data {
+            if character.model == Some(model_resource_id) {
+                for c in &character.combat_capsules {
+                    let clip = match c.role {
+                        crate::CombatCapsuleRole::Hitbox { action, .. } => {
+                            crate::clip_window::ClipTrim::action_clip(
+                                project,
+                                character.animation_set,
+                                action,
+                            )
+                        }
+                        _ => None,
+                    };
+                    hit_joints.push((c.joint, clip));
+                    capsule_points.push((c.joint, c.capsule.start));
+                    capsule_points.push((c.joint, c.capsule.end));
                 }
             }
         }
-        joints.sort_unstable();
-        joints.dedup();
-        joints
-    };
+    }
     if resolved_clips.is_empty() && animation_policy == ModelAnimationPolicy::AuthoredRequired {
         report.error_at(
             PlaytestValidationTarget::Resource(model_resource_id),
@@ -1769,6 +1802,7 @@ pub(crate) fn register_model_for_instance(
         // otherwise have read, and the baked frame bounds below describe the
         // keyed clip the runtime will actually decode.
         let socket_joints: Vec<u16> = model.attachments.iter().map(|s| s.joint).collect();
+        let gameplay_joints = direct_clip_joints(&socket_joints, &hit_joints, animation_resource);
         let pack = |bytes: Vec<u8>| {
             crate::animation_tracks::pack_tracks(
                 bytes,

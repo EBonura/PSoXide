@@ -338,14 +338,15 @@ impl<'a> GridCollision<'a> {
     }
 
     /// Fold the first crossing of the ray with any plane of `room` into
-    /// `hit` (`consider` keeps the earliest).
+    /// `hit` (`consider` keeps the earliest). Return whether any plane
+    /// could affect the discrete endpoint, even without an analytic hit.
     #[inline(never)]
-    pub(crate) fn ray_planes(&self, room: usize, q: &Query<'_>, hit: &mut Raw) {
+    pub(crate) fn ray_planes(&self, room: usize, q: &Query<'_>, hit: &mut Raw) -> bool {
         let Some(view) = self.view(room) else {
-            return;
+            return false;
         };
         if view.col_planes.is_empty() {
-            return;
+            return false;
         }
         let rec = self.rec(room);
         let a = [
@@ -361,8 +362,9 @@ impl<'a> GridCollision<'a> {
         let hi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
         let [bx0, bz0, bx1, bz1] = view.plane_box;
         if hi[0] < bx0 || lo[0] > bx1 || hi[2] < bz0 || lo[2] > bz1 {
-            return;
+            return false;
         }
+        let mut nearby = false;
         for (index, plane) in view.col_planes.iter().enumerate() {
             if plane.flags & COLPLANE_PRIMARY == 0 {
                 continue;
@@ -373,12 +375,14 @@ impl<'a> GridCollision<'a> {
             if box_misses(plane, &lo, &hi) {
                 continue;
             }
+            nearby = true;
             match plane.kind {
                 plane_kind::WALL => self.ray_wall(room, index, plane, &a, &b, q, hit),
                 plane_kind::PLATFORM => self.ray_platform(room, index, plane, &a, &b, q, hit),
                 _ => self.ray_blocker(room, index, plane, &a, &b, hit),
             }
         }
+        nearby
     }
 
     #[allow(clippy::too_many_arguments)]

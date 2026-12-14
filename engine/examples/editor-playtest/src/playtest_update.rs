@@ -626,16 +626,9 @@ impl Playtest {
         self.spawn = RoomPoint::new(spawn.x, spawn.y, spawn.z);
         self.character = character;
         let spawn_camera_yaw = Angle::from_q12(spawn.yaw as u16);
-        // A characterless project has no model-authored forward-axis
-        // correction. Its lightweight debug motor should therefore face the
-        // camera's view direction, not the orbit direction from player to
-        // camera; otherwise the first forward input performs a 180-degree
-        // walking arc and narrow starter corridors are effectively unusable.
-        let spawn_motor_yaw = if character.is_none() {
-            spawn_camera_yaw.add(Angle::HALF)
-        } else {
-            spawn_camera_yaw
-        };
+        // A spawn records the orbit from player to camera. Motor movement
+        // follows the opposite heading regardless of the model's local axes.
+        let spawn_motor_yaw = spawn_camera_yaw.add(Angle::HALF);
         self.game_entities
             .actor_motor_mut()
             .snap_to(self.spawn, spawn_motor_yaw);
@@ -747,7 +740,17 @@ impl Playtest {
         }
         // The one read of the combat buttons and the stick: every combat rule
         // below reads this intent, never the pad.
-        let intent = pad_intent(ctx, self.analog_deadzone, self.camera.yaw());
+        // A shoulder view must not turn a straight approach into a spiral.
+        // Rotate the stick in the duel plane while hard locked.
+        let orbit = self.camera.yaw();
+        #[cfg(feature = "stance-exchange")]
+        let orbit = self
+            .lock_target_position()
+            .and_then(|target| {
+                psx_engine::yaw_to_point(self.game_entities.actor_motor().position(), target)
+            })
+            .map_or(orbit, |bearing| bearing.add(Angle::HALF));
+        let intent = pad_intent(ctx, self.analog_deadzone, orbit);
         // First gameplay update after loading: anchor the animation
         // epoch here so value-based phases do not inherit the variable
         // loading duration (see `gameplay_epoch` in main.rs).
@@ -820,8 +823,12 @@ impl Playtest {
             }
         }
 
-        // Swap stance, which changes weapon. A refused press is silent: the
-        // cooldown is the only reason, and it is already on the HUD.
+        // Occupied lifts and ladders bypass normal locomotion, including
+        // its camera pass. Follow every step, including the dismount.
+        if self.advance_traversal() {
+            self.render_camera = self.update_follow_camera(ctx);
+            return;
+        }
         if self.step_hook(ctx, &intent) {
             return;
         }
@@ -939,7 +946,30 @@ impl Playtest {
                 }
             }
         }
+        if !action_locked
+            && !poi_interaction_consumed
+            && self.active_interactable.is_none()
+            && ctx.just_pressed(INTERACT_BUTTON)
+            && self.begin_traversal()
+        {
+            telemetry::stage_end(telemetry::stage::UPDATE_ACTOR);
+            return;
+        }
         let mut circle = self.update_evade_run_button(&intent, delta_vblanks);
+        #[cfg(feature = "aletha-motion")]
+        {
+            // During a locked tap, keep facing the opponent until Circle
+            // becomes a hold. Otherwise sprint turning spoils a sidestep.
+            if self.is_locked() && !self.evade_run_hold_consumed {
+                circle.sprint = false;
+            }
+            if ctx.just_pressed(button::L1) && self.abilities().dash() {
+                circle.evade = true;
+                circle.sprint = false;
+                // Releasing an overlapping Circle must never queue a second step.
+                self.evade_run_hold_consumed = true;
+            }
+        }
         // Only a character with the mobility kit dodges; Circle still runs.
         if !self.player_kits().can_dodge() {
             circle.evade = false;
@@ -976,6 +1006,8 @@ impl Playtest {
                 .clear();
         }
 
+        #[cfg(feature = "stance-exchange")]
+        self.refresh_arch_guide(ctx.sim_tick);
         self.refresh_hook_target();
         let lock_facing_yaw = if self.ranged_ready.ready(now.as_u32()) {
             Some(self.ranged_facing_yaw())
@@ -1037,7 +1069,7 @@ impl Playtest {
         } else {
             let mut input = stick_input;
             input.evade = evade;
-            if evade && !stick_deflected {
+            if evade && !stick_deflected && !(cfg!(feature = "aletha-motion") && ctx.just_pressed(button::L1)) {
                 // A tap let go of the stick before the release: dodge the
                 // way the press pointed, not straight ahead.
                 input.move_x = self.evade_latched_move.0;
@@ -1086,11 +1118,13 @@ impl Playtest {
             input = CharacterMotorInput::default();
         }
         // Authored player locomotion has two gaits, with no partial-stick slow walk.
+        #[cfg(not(feature = "aletha-motion"))]
         if self.character.is_some() {
             input = input.with_full_move_intent();
         }
         // Ramp walking startup, but let released input stop the motor immediately.
         let stick_active = input.move_x.raw() != 0 || input.move_z.raw() != 0;
+        #[cfg(not(feature = "aletha-motion"))]
         if !action_locked && !self.ranged_ready.ready(now.as_u32()) {
             input = self.walk_transition_input(input, stick_active, now, ctx.video_hz);
         }
@@ -1101,6 +1135,8 @@ impl Playtest {
         let in_liquid = self
             .player_contents_memo(config.height)
             .is_some_and(|sample| sample.water_level > 0);
+        #[cfg(feature = "aletha-motion")]
+        let facing = self.plan_stride(&mut input, &mut config, now);
         config = crate::playtest_runtime::liquid_motor_rule(config, in_liquid);
         if action_locked && player_anim_is_attack(self.body.state) {
             if let Some(character) = self.character.as_ref() {
@@ -1139,7 +1175,7 @@ impl Playtest {
             psx_engine::FixedScratch::<CharacterCollisionAabb, MAX_STATIC_PROP_AABB_BLOCKERS>::new(
             );
         if self
-            .collect_static_prop_aabb_blockers_checked_into(&mut aabb_blockers)
+            .collect_prop_blockers_for(&mut aabb_blockers, Some(near.y))
             .is_none()
         {
             // Cooked collision state is authoritative. A malformed or
@@ -1148,8 +1184,10 @@ impl Playtest {
             telemetry::stage_end(telemetry::stage::SIM_COLLISION);
             return;
         }
-        let falling_before_solve = !self.game_entities.actor_motor().grounded()
-            && self.game_entities.actor_motor().vertical_speed_q8() < -256;
+        let vertical_speed = self.game_entities.actor_motor().vertical_speed_q8();
+        let falling_before_solve =
+            !self.game_entities.actor_motor().grounded() && vertical_speed < -256;
+        let before_motion = self.game_entities.actor_motor().position();
         let motor_frame = if self.hook_attached.is_some() {
             self.game_entities
                 .actor_motor_mut()
@@ -1164,6 +1202,36 @@ impl Playtest {
                 // No world cooked yet (the placeholder manifest).
                 return;
             };
+            #[cfg(feature = "aletha-jump")]
+            if ctx.just_pressed(button::SQUARE)
+                && self.character.is_some()
+                && !self.inventory_overlay_active
+                && !poi_interaction_consumed
+                && !in_liquid
+                && !action_locked
+                && !input.evade
+                && self.game_entities.actor_action().lock_until <= now
+                && !self.ranged_ready.firing(now.as_u32())
+                && !self
+                    .game_entities
+                    .actor()
+                    .stance
+                    .swap_in_progress(&self.player_stance_config)
+            {
+                // The cooker scales gravity with the level. At 32 Q8 units
+                // per tick, 26 ticks of impulse give a 40-unit apex.
+                let impulse = config
+                    .gravity_per_tick_q8
+                    .saturating_mul(26)
+                    .clamp(0, i16::MAX as i32);
+                if self
+                    .game_entities
+                    .actor_motor_mut()
+                    .try_jump(impulse as i16)
+                {
+                    self.jump_in_flight = true;
+                }
+            }
             world_rt
                 .update_motor(
                     &mut self.game_entities.actor_motor_mut(),
@@ -1177,6 +1245,11 @@ impl Playtest {
                 .expect("grid player trace failed")
         };
         telemetry::stage_end(telemetry::stage::SIM_SOLVE);
+        #[cfg(feature = "aletha-motion")]
+        if let Some(yaw) = facing {
+            self.game_entities.actor_motor_mut().face(yaw);
+        }
+        self.support_on_deck(before_motion);
         self.player_moved_last_tick = motor_frame.moved;
         self.advance_hazard_push(blockers.as_slice(), aabb_blockers.as_slice());
 
@@ -1211,7 +1284,19 @@ impl Playtest {
                 i32::from(self.game_entities.health(0)),
             ]);
         }
+        // Carry a moving jump straight into the gait on level ground and
+        // shallow slopes. Keep the committed landing for drops or a stop.
+        let running_landing = self.jump_in_flight
+            && stick_active
+            && !action_locked
+            && vertical_speed >= config.gravity_per_tick_q8.saturating_mul(-32);
         if falling_before_solve
+            && !running_landing
+            // Let the descending cut finish through floor contact.
+            && !(cfg!(feature = "stance-exchange")
+                && self.fall_from_arch
+                && self.body.state == PlayerAnim::HeavyAttack
+                && self.game_entities.actor_action().lock_until > now)
             && self.game_entities.actor_motor().grounded()
             && !matches!(
                 self.body.state,
@@ -1233,6 +1318,7 @@ impl Playtest {
             telemetry::debug_log("player fall:land");
         }
         if self.game_entities.actor_motor().grounded() {
+            self.jump_in_flight = false;
             self.fall_from_arch = false;
         }
         #[cfg(feature = "emulator-telemetry")]
@@ -1258,7 +1344,9 @@ impl Playtest {
             self.body.state
         } else if self.hook_attached.is_none()
             && !self.game_entities.actor_motor().grounded()
-            && self.game_entities.actor_motor().vertical_speed_q8() < 0
+            // Hold the airborne pose through the zero-velocity apex.
+            && (cfg!(feature = "aletha-jump")
+                || self.game_entities.actor_motor().vertical_speed_q8() < 0)
             && self.character.is_some_and(|c| {
                 c.action_clip(CharacterAnimationAction::Fall)
                     .to_option()
@@ -1269,6 +1357,12 @@ impl Playtest {
             PlayerAnim::Fall
         } else {
             let motor_anim = fighter_anim::locomotion_anim(motor_frame.anim);
+            if running_landing {
+                if let Some(gait) = gait_of(motor_anim) {
+                    self.loco = LocoPhase::Cruise;
+                    self.loco_gait = gait;
+                }
+            }
             if self.ranged_ready.ready(now.as_u32()) && !motor_anim.is_motor_fixed_action() {
                 self.loco = LocoPhase::Idle;
                 if motor_anim == PlayerAnim::Idle && self.ranged_ready.firing(now.as_u32()) {
@@ -1277,6 +1371,17 @@ impl Playtest {
                     Self::ranged_locomotion(motor_anim)
                 }
             } else {
+                #[cfg(feature = "aletha-motion")]
+                {
+                    if motor_anim.is_motor_fixed_action()
+                        && !self.character.as_ref().is_some_and(|c| c.supports_action(motor_anim.action()))
+                    {
+                        PlayerAnim::Roll
+                    } else {
+                        motor_anim
+                    }
+                }
+                #[cfg(not(feature = "aletha-motion"))]
                 self.walk_transition_state(motor_anim, stick_active, now, ctx.video_hz)
             }
         };
@@ -1286,11 +1391,24 @@ impl Playtest {
         );
         if new_state != self.body.state {
             self.switch_player_anim(new_state, now, ctx.video_hz);
-            if new_state == PlayerAnim::Fall && !self.fall_from_arch {
-                self.body.start = SimTick::from_u32(now.as_u32().saturating_sub(14));
+            if new_state == PlayerAnim::Fall && !self.fall_from_arch && !self.jump_in_flight {
+                // Drops enter the descending part of the leap without the knee drive.
+                let offset = if cfg!(feature = "aletha-jump") {
+                    40
+                } else {
+                    14
+                };
+                self.body.start = SimTick::from_u32(now.as_u32().saturating_sub(offset));
             }
             if new_state == PlayerAnim::RangedAttack {
                 self.body.start = SimTick::from_u32(self.ranged_ready.fire_started);
+            }
+            #[cfg(all(feature = "aletha-motion", feature = "camera-pose-log"))]
+            match new_state {
+                PlayerAnim::DashLeft => telemetry::debug_log("player step:left"),
+                PlayerAnim::DashRight => telemetry::debug_log("player step:right"),
+                PlayerAnim::Quickstep => telemetry::debug_log("player step:back"),
+                _ => {}
             }
             if new_state == PlayerAnim::Roll {
                 telemetry::debug_log("player roll:start");
@@ -1313,14 +1431,23 @@ impl Playtest {
                         character.action_frame_range(self.body.state.action()),
                     )
                     .unwrap_or(0);
-                let local_tick = now.saturating_sub(self.body.start);
-                if psx_game_runtime::fighter_anim::footfall(
+                #[cfg(feature = "aletha-motion")]
+                let step = self.advance_stride(
+                    before_motion,
+                    motor_frame.position,
+                    previous_anim,
+                    cycle,
+                    now,
+                );
+                #[cfg(not(feature = "aletha-motion"))]
+                let step = psx_game_runtime::fighter_anim::footfall(
                     true,
                     previous_anim.is_gait(),
-                    local_tick,
+                    now.saturating_sub(self.body.start),
                     u32::from(delta_vblanks),
                     cycle,
-                ) {
+                );
+                if step {
                     self.queue_gameplay_sfx(LevelGameplaySfxEvent::Footstep);
                 }
             }
@@ -1784,6 +1911,10 @@ impl Playtest {
             if bound && self.start_player_anim_action(anim, now, ctx.video_hz) {
                 // The strike starts: the crit strike when a crit is armed.
                 self.game_entities.actor_mut().start_attack();
+                #[cfg(feature = "stance-exchange")]
+                if anim == PlayerAnim::HeavyAttack {
+                    self.drop_strike();
+                }
                 // The attack owns the motor input until it ends, so the
                 // lock-on turn in the motor never runs during the swing. A
                 // dodge or sprint leaves the body on its old heading (the

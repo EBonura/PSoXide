@@ -354,6 +354,21 @@ impl<'a> GridCollision<'a> {
         all_flat
     }
 
+    // A sloped ceiling contributes no interval when even its lowest
+    // corner clears the swept head, including height interpolation slack.
+    // Keep the ordinary floor test. Split levels have a second corner set.
+    #[inline(never)]
+    fn flat_below_ceiling(sector: &Sector, scan: &Scan) -> bool {
+        let flags = sector.flags;
+        if flags & SECTOR_SPLIT_LEVEL != 0
+            || (flags & SECTOR_HAS_FLOOR != 0 && flags & SECTOR_FLAT_FLOOR == 0)
+        {
+            return false;
+        }
+        let head = scan.y0.max(scan.y1) + scan.h - scan.oy + 3;
+        sector.ceil.iter().all(|&height| i32::from(height) >= head)
+    }
+
     /// Flat floor (or none) and flat solid ceiling (or none): the sector's
     /// slab intervals are the same everywhere in it.
     #[inline(always)]
@@ -550,7 +565,7 @@ impl<'a> GridCollision<'a> {
             } else {
                 &[]
             };
-            let flat = Self::slabs_flat(sector);
+            let flat = Self::slabs_flat(sector) || Self::flat_below_ceiling(sector, scan);
             if i == 0 && scan.r <= leaf.size && extras.is_empty() {
                 let r = scan.r;
                 let inside = llx >= r && llx + r < leaf.size && llz >= r && llz + r < leaf.size;
@@ -785,5 +800,39 @@ impl<'a> GridCollision<'a> {
         let mut scan = Scan::any(p, 0, 0, false);
         self.scan_column(&mut scan);
         scan.found
+    }
+}
+
+#[cfg(test)]
+mod overhead_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_must_clear_every_corner_at_both_ends() {
+        let mut roof = Sector {
+            flags: SECTOR_HAS_FLOOR | SECTOR_FLAT_FLOOR | SECTOR_HAS_CEIL | SECTOR_CEIL_SOLID,
+            ceil: [140, 160, 180, 200],
+            ..Sector::default()
+        };
+        for (from, to) in [(80, 110), (110, 80)] {
+            let mut scan = Scan::sweep([0, from, 0], to, 12, 40, true);
+            scan.oy = 13;
+            assert!(GridCollision::flat_below_ceiling(&roof, &scan));
+            for i in 0..4 {
+                let old = roof.ceil[i];
+                roof.ceil[i] = 139;
+                assert!(!GridCollision::flat_below_ceiling(&roof, &scan));
+                roof.ceil[i] = old;
+            }
+            for flags in [
+                roof.flags | SECTOR_SPLIT_LEVEL,
+                roof.flags & !SECTOR_FLAT_FLOOR,
+            ] {
+                assert!(!GridCollision::flat_below_ceiling(
+                    &Sector { flags, ..roof },
+                    &scan
+                ));
+            }
+        }
     }
 }

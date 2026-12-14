@@ -212,3 +212,42 @@ fn a_column_test_made_before_a_room_arrived_is_not_reused_after() {
     assert_eq!(Some(after), ask(&mut GridTraceProvider::new(&world), step));
     assert!(!after.start_solid, "{after:?}");
 }
+
+#[test]
+fn repeated_perch_sweep_rechecks_a_moving_door() {
+    use psx_engine::{
+        CharacterBlockerTraceProvider, CharacterCollisionAabb, CharacterCollisionCylinder,
+    };
+
+    let built = build(&[Room::flat([0, 0, 0], 8, 4, 0)]);
+    built.run(|world| {
+        let query = body([100, 0, 150], [440, 120, 150]);
+        let mut memo = TraceMemo::new();
+        for (bottom, blocked) in [(200, false), (0, true), (200, false)] {
+            let door = [CharacterCollisionAabb::new(
+                RoomPoint::new(240, bottom, 80),
+                RoomPoint::new(260, bottom + 160, 220),
+            )];
+            let mut grid = GridTraceProvider::new(world).with_memo(&mut memo);
+            let mut provider = CharacterBlockerTraceProvider::new_with_aabbs(&mut grid, &[], &door);
+            assert_eq!(provider.traversal_clear(query), !blocked);
+            assert_eq!(memo.len(), 1);
+        }
+        // Walk under the far end, then intercept the rising path.
+        for (x, clear) in [(410, true), (160, false)] {
+            let actors = [CharacterCollisionCylinder::new(
+                RoomPoint::new(x, 0, 150),
+                12,
+                60,
+            )];
+            let mut grid = GridTraceProvider::new(world).with_memo(&mut memo);
+            let mut provider = CharacterBlockerTraceProvider::new(&mut grid, &actors);
+            assert_eq!(provider.traversal_clear(query), clear);
+            assert_eq!(
+                provider.traversal_clear(body([440, 120, 150], [100, 0, 150])),
+                clear
+            );
+            assert!(!provider.traversal_clear(body([x, 140, 150], [x, 20, 150])));
+        }
+    });
+}

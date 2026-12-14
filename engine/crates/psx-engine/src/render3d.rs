@@ -2328,8 +2328,87 @@ fn textured_model_part_gte_transform_with_view_gte_compose(
     (rotation, translation)
 }
 
-fn textured_model_part_gte_transform_with_view_gte_translation(
-    view_instance: Mat3I16,
+#[inline]
+fn load_joint_view(view_instance: &Mat3I16) {
+    scene::load_rotation(view_instance);
+    scene::load_translation(Vec3I32::ZERO);
+}
+
+// Check the live GTE results before the next joint overwrites V0. Reading
+// MACs and narrowing in software is the pre-batching matrix path.
+#[cfg(feature = "verify-facet-reflections")]
+#[inline(never)]
+fn check_joint_columns(model: &Mat3I16, rotation: &Mat3I16) {
+    for col in 0..3 {
+        let v = Vec3I16::new(model.m[0][col], model.m[1][col], model.m[2][col]);
+        let mac = scene::transform_vertex_scheduled(v);
+        assert!(
+            rotation.m[0][col] == clamp_i16(mac.x)
+                && rotation.m[1][col] == clamp_i16(mac.y)
+                && rotation.m[2][col] == clamp_i16(mac.z),
+            "joint rotation IR/MAC mismatch"
+        );
+    }
+}
+
+// Compose one staged joint after load_joint_view. RT and TR stay live.
+fn transform_loaded_joint(
+    view_origin_translation: Vec3I32,
+    pose: JointPose,
+    local_to_world: LocalToWorldScale,
+) -> (Mat3I16, Vec3I32) {
+    let t = pose.translation;
+    let scale = local_to_world.scale().raw();
+    // Bias the signed 17-bit range into 0..2^17. With scale below
+    // 1/2, each product fits i32 and its Q12 result fits the GTE
+    // without a translation shift, including negative floor rounding.
+    let biased = |v: i32| (v as u32).wrapping_add(1 << 16);
+    if scale >= 2048 || (biased(t.x) | biased(t.y) | biased(t.z)) >= 1 << 17 {
+        return transform_wide_joint(view_origin_translation, pose, local_to_world);
+    }
+    let coord = |v: i32| ((v * scale) >> 12) as i16;
+    let translation = Vec3I16::new(coord(t.x), coord(t.y), coord(t.z));
+    // A shrinking scale also keeps every rounded matrix entry in i16.
+    // Transpose in the same order as scaled_pose_matrix.
+    let model = Mat3I16 {
+        m: core::array::from_fn(|row| {
+            core::array::from_fn(|col| {
+                ((i32::from(pose.matrix[col][row]) * scale + 2048) >> 12) as i16
+            })
+        }),
+    };
+    #[cfg(feature = "verify-facet-reflections")]
+    {
+        assert_eq!(model, scaled_pose_matrix(pose, local_to_world));
+        let reference = Vec3I32::new(
+            local_to_world.apply(t.x),
+            local_to_world.apply(t.y),
+            local_to_world.apply(t.z),
+        );
+        assert_eq!(
+            quantize_pose_translation_for_gte(reference),
+            (translation, 0)
+        );
+    }
+    player_vert_debug::record_compose_input(&model, translation);
+    let rotation = scene::compose_loaded_rotation_scheduled(&model);
+    #[cfg(feature = "verify-facet-reflections")]
+    check_joint_columns(&model, &rotation);
+    let offset = scene::transform_vertex_scheduled(translation);
+    let origin = view_origin_translation;
+    (
+        rotation,
+        Vec3I32::new(
+            origin.x.saturating_add(offset.x),
+            origin.y.saturating_add(offset.y),
+            origin.z.saturating_add(offset.z),
+        ),
+    )
+}
+
+#[inline(never)]
+#[cold]
+fn transform_wide_joint(
     view_origin_translation: Vec3I32,
     pose: JointPose,
     local_to_world: LocalToWorldScale,
@@ -2342,8 +2421,11 @@ fn textured_model_part_gte_transform_with_view_gte_translation(
     );
     let (pose_translation, pose_translation_shift) =
         quantize_pose_translation_for_gte(scaled_pose_translation);
-    let (rotation, view_pose_translation) =
-        gte_compose_joint_rotation_and_translation(view_instance, model, pose_translation);
+    player_vert_debug::record_compose_input(&model, pose_translation);
+    let rotation = scene::compose_loaded_rotation_scheduled(&model);
+    #[cfg(feature = "verify-facet-reflections")]
+    check_joint_columns(&model, &rotation);
+    let view_pose_translation = scene::transform_vertex_scheduled(pose_translation);
     let translation = Vec3I32::new(
         view_origin_translation
             .x
@@ -2449,11 +2531,11 @@ fn compute_view_origin_translation(
 fn quantize_pose_translation_for_gte(translation: Vec3I32) -> (Vec3I16, u8) {
     let mut max_abs = translation
         .x
-        .saturating_abs()
-        .max(translation.y.saturating_abs())
-        .max(translation.z.saturating_abs());
+        .unsigned_abs()
+        .max(translation.y.unsigned_abs())
+        .max(translation.z.unsigned_abs());
     let mut shift = 0u8;
-    while max_abs > i16::MAX as i32 && shift < 15 {
+    while max_abs > i16::MAX as u32 && shift < 15 {
         max_abs = (max_abs + 1) >> 1;
         shift += 1;
     }
@@ -2506,14 +2588,13 @@ fn round_shift_i32(value: i32, shift: u8) -> i32 {
     if shift == 0 {
         return value;
     }
-    // psx-numeric-allow-next-line: depth-key widening; single 64-bit product from one mult
-    let value = value as i64;
-    // psx-numeric-allow-next-line: depth-key widening bias; the 64-bit value is already allowed on the line above
-    let half = 1i64 << (shift - 1);
-    if value >= 0 {
-        ((value + half) >> shift) as i32
+    // The largest magnitude is 2^31. Adding the half unit for a
+    // shift of 1..=15 still fits u32, and the result fits i32.
+    let rounded = ((value.unsigned_abs() + (1u32 << (shift - 1))) >> shift) as i32;
+    if value < 0 {
+        -rounded
     } else {
-        -(((-value + half) >> shift) as i32)
+        rounded
     }
 }
 
@@ -3175,10 +3256,9 @@ fn projected_from_gte(projected: scene::Projected) -> ProjectedVertex {
 /// the scalar work that hides the GTE op latency.
 #[inline(always)]
 fn commit_projected_triple(
-    base: usize,
     triple: [scene::Projected; 3],
     near_z: i32,
-    out: &mut [ProjectedVertex],
+    out: &mut [ProjectedVertex; 3],
     all_in_front: &mut bool,
     extent_code: &mut u32,
 ) {
@@ -3187,7 +3267,7 @@ fn commit_projected_triple(
         let p = triple[k];
         *all_in_front &= (p.sz as i32) >= near_z;
         *extent_code |= crate::projection::gpu_extent_box_code([p.sx, p.sy]);
-        out[base + k] = ProjectedVertex::new(p.sx, p.sy, p.sz as i32);
+        out[k] = ProjectedVertex::new(p.sx, p.sy, p.sz as i32);
         k += 1;
     }
 }

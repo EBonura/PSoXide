@@ -15,7 +15,7 @@
 //! (`psoxide_hazard::heap_guard::verdict`) and the guard's numbers. A level the cook passes is one
 //! the guard passes, to within the model's error (the guard prints it on every build).
 
-use super::{PlaytestPackage, StreamedClass};
+use super::{budget, PlaytestPackage, StreamedClass};
 use psx_grid::render::GridRenderer;
 use psx_grid::LevelView;
 
@@ -327,7 +327,30 @@ pub fn image_bytes(package: &PlaytestPackage) -> usize {
 /// so `heap-guard` can print the model's error against the link.
 #[must_use]
 pub fn modelled_image_bytes(package: &PlaytestPackage) -> usize {
+    let slots = budget::cooked_manifest_packet_capacity(package);
+    baseline_image_bytes(package) + (slots - budget::PLAYTEST_PACKET_LIMIT) * budget::SLOT_BYTES
+}
+
+// The measured fixed image already includes the baseline packet arena.
+// Use that baseline to size the extra storage without recursing through
+// image_bytes, which accounts for the final arena.
+fn baseline_image_bytes(package: &PlaytestPackage) -> usize {
     IMAGE_FIXED_BYTES + persistent_arena_bytes(package) + table_bytes(package)
+}
+
+/// Space available for extra packets after reserving the entire cooked
+/// room pool, allocator margin, link uncertainty and tight-heap allowance.
+pub(super) fn packet_headroom_bytes(package: &PlaytestPackage) -> usize {
+    let Some(b) = plan(package) else {
+        return 0;
+    };
+    let reserved = baseline_image_bytes(package)
+        + IMAGE_SLACK_BYTES
+        + b.pool
+        + b.need()
+        + MARGIN_BYTES
+        + TIGHT_SPARE_BYTES;
+    GUEST_RAM_BYTES.saturating_sub(reserved)
 }
 
 /// KiB of room pool the guest can hold for `package`, whatever the cook does with its rooms: the
@@ -505,6 +528,28 @@ mod tests {
 
     fn pool_pages(package: &PlaytestPackage) -> usize {
         package.world_geometry.pool.pool_pages
+    }
+
+    #[test]
+    fn larger_room_arena_is_charged_to_the_image_and_yields_to_the_room_pool() {
+        let (dir, project) = starter_project("packets");
+        let (package, report) = super::super::build_package(&project, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(report.is_ok(), "{:?}", report.error_messages());
+        let mut package = package.expect("a grid world");
+        package.world_geometry.max_room_surfaces = 5600;
+        let capacity = budget::cooked_manifest_packet_capacity(&package);
+        assert!(capacity > budget::PLAYTEST_PACKET_LIMIT);
+        assert_eq!(
+            modelled_image_bytes(&package) - baseline_image_bytes(&package),
+            (capacity - budget::PLAYTEST_PACKET_LIMIT) * budget::SLOT_BYTES
+        );
+        assert_eq!(refusal(&package), None);
+        package.world_geometry.pool.pool_pages = GUEST_RAM_BYTES / 2048;
+        assert_eq!(
+            budget::cooked_manifest_packet_capacity(&package),
+            budget::PLAYTEST_PACKET_LIMIT
+        );
     }
 
     #[test]

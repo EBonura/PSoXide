@@ -112,3 +112,92 @@ fn what_cannot_be_captured_is_refused_whole() {
     );
     assert!(w == before);
 }
+
+#[test]
+fn gauge_retains_wall_finish_when_moved_turned_and_raised() {
+    use crate::face_uv::UvMode;
+    use crate::grid::{
+        bands::{Anchor, BandSet},
+        Axis, EdgeKey, EdgeOverride,
+    };
+    let mut w = source();
+    let r = &mut w.rooms[0];
+    let mut gauge = BandSet::single("Gauge", None);
+    for (i, y) in [640, 768, 896, 1024].into_iter().enumerate() {
+        assert!(gauge.insert_line(i, Anchor::Abs(y)));
+    }
+    gauge.bands[2].uv.mode = UvMode::fit(1, 1);
+    gauge.bands[2].uv.offset_texels = [11, -4];
+    let key = EdgeKey {
+        x: 4,
+        z: 0,
+        len: 4,
+        axis: Axis::X,
+    };
+    r.band_sets = vec![BandSet::single("Unused", None), gauge.clone()];
+    r.edge_overrides.edit(key, |o| {
+        *o = EdgeOverride {
+            band_set: Some(1),
+            solid: Some(false),
+            top_delta: [7, 13],
+            ..Default::default()
+        }
+    });
+    let bay = capture_bay(&w, 0, CellRect::from_corners([1, 0], [3, 2])).unwrap();
+    assert_eq!(bay.bands.len(), 1);
+    assert_eq!(bay.bands[0].lines[0], Anchor::Abs(128));
+    let stored = ron::ser::to_string(&bay).unwrap();
+    let loaded: super::capture::BayTemplate = ron::from_str(&stored).unwrap();
+    let turned = loaded.turned(1).unwrap();
+    assert_eq!(turned.turned(3).unwrap(), bay);
+    repeat_bay(&mut w, 0, &turned, [6, 0], Along::Z, 2, 1536).unwrap();
+    let room = &w.rooms[0];
+    assert_eq!(room.band_sets.len(), 3);
+    for z in [8, 20] {
+        let e = room
+            .edge_overrides
+            .get(&EdgeKey {
+                x: 24,
+                z,
+                len: 4,
+                axis: Axis::Z,
+            })
+            .unwrap();
+        assert_eq!(e.solid, Some(false));
+        assert_eq!(e.top_delta, [13, 7]);
+        assert_eq!(e.band_set, Some(2));
+    }
+    let set = &room.band_sets[2];
+    assert_eq!(set.lines[0], Anchor::Abs(1664));
+    assert_eq!(set.bands, gauge.bands);
+    assert_eq!(room.band_sets[1], gauge);
+}
+
+#[test]
+fn missing_band_capacity_does_not_damage_the_target() {
+    use crate::grid::{
+        bands::{Anchor, BandSet, MAX_BAND_SETS},
+        Axis, EdgeKey,
+    };
+    let mut w = source();
+    let r = &mut w.rooms[0];
+    let mut trim = BandSet::single("Gauge", None);
+    trim.insert_line(0, Anchor::Abs(640));
+    r.band_sets = vec![trim; MAX_BAND_SETS];
+    r.edge_overrides.edit(
+        EdgeKey {
+            x: 4,
+            z: 0,
+            len: 4,
+            axis: Axis::X,
+        },
+        |e| e.band_set = Some(0),
+    );
+    let bay = capture_bay(&w, 0, CellRect::from_corners([1, 0], [3, 2])).unwrap();
+    let before = w.clone();
+    assert_eq!(
+        repeat_bay(&mut w, 0, &bay, [6, 0], Along::X, 1, 1024),
+        Err(CaptureRefusal::BandLimit)
+    );
+    assert_eq!(w, before);
+}

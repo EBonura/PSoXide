@@ -273,9 +273,18 @@ pub fn cook_level(
 /// that and is in one piece, and is refused when its busiest position needs
 /// more.
 pub fn cook_level_within(
+    input: CookInput<'_>,
+    occluded: Option<&dyn Fn([f64; 3], [f64; 3]) -> bool>,
+    pool_ceiling_kib: usize,
+) -> Result<CookedLevel, String> {
+    cook_with_tile_policy(input, occluded, pool_ceiling_kib, false)
+}
+
+pub(crate) fn cook_with_tile_policy(
     mut input: CookInput<'_>,
     occluded: Option<&dyn Fn([f64; 3], [f64; 3]) -> bool>,
     pool_ceiling_kib: usize,
+    join_split_tiles: bool,
 ) -> Result<CookedLevel, String> {
     let world = input.world;
     let issues = limits::validate(world);
@@ -357,6 +366,7 @@ pub fn cook_level_within(
             cols,
             portal_world,
             pool_ceiling_kib,
+            join_split_tiles,
         )
     })?
 }
@@ -391,6 +401,39 @@ fn gather_field(
     .ok_or_else(|| "the global light solve was cancelled".to_string())
 }
 
+/// Attach the highest guaranteed band to each ordinary cell face after
+/// all LOD matching. Free planes and merged faces have no single owner.
+fn mark_upper_faces(chunk: &mut RoomChunk, size: i32) {
+    let width = usize::from(chunk.width);
+    let lo = i32::from(chunk.min_y);
+    let bands = psx_grid::face_bands(lo, i32::from(chunk.max_y), chunk.flags);
+    for (index, cell) in chunk.cells.iter().enumerate() {
+        let x = (index % width) as i32 * size;
+        let z = (index / width) as i32 * size;
+        let first = usize::from(cell.first);
+        for quad in &mut chunk.quads[first..first + usize::from(cell.count)] {
+            let mut floor = i32::MAX;
+            for &id in &quad.v {
+                let v = chunk.vertices[usize::from(id)];
+                if !(x..=x + size).contains(&i32::from(v.x))
+                    || !(z..=z + size).contains(&i32::from(v.z))
+                {
+                    floor = i32::MIN;
+                    break;
+                }
+                floor = floor.min(i32::from(v.y));
+            }
+            // The intermediate cut (bit 6) sits between bits 3 and 4.
+            for i in [3, 2, 4, 1, 0] {
+                if floor >= bands[i] {
+                    quad.flags2 |= 4 << i;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// The rest of [`cook_level`], once the collision tables and the shadow query
 /// exist.
 #[allow(clippy::too_many_arguments)]
@@ -407,12 +450,25 @@ fn cook_rooms(
     mut cols: Vec<collision::Tables>,
     portal_world: &GridWorld,
     pool_ceiling_kib: usize,
+    join_split_tiles: bool,
 ) -> Result<CookedLevel, String> {
     let mut materials = render::MaterialSet::default();
     let mut tables: Vec<RoomChunk> = Vec::new();
     let mut records: Vec<RoomRecord> = Vec::new();
     let mut any_sky = false;
     let mut any_planes = false;
+    // Per-room coefficients fitted to recorded camera paths. A different
+    // layout can change the useful thresholds, never the visible surface.
+    let mut fits = Vec::new();
+    if join_split_tiles {
+        if let Ok(setting) = std::env::var("PSXED_GRID_FACE_BANDS") {
+            for value in setting.split(',') {
+                fits.push(value.trim().parse::<u8>().map_err(|_| {
+                    format!("PSXED_GRID_FACE_BANDS expects comma-separated bytes, got {value:?}")
+                })?);
+            }
+        }
+    }
     // The light probes, baked by the rig the quads are coloured with.
     let mut probe_tables = {
         let rig = crate::grid::lighting::BakeRig {
@@ -455,11 +511,13 @@ fn cook_rooms(
         }
         let ambient = room.ambient;
         let mut ren = render::build(&mut cx, index, origin, ambient)?;
-        let mut lod = lod::build(
+        let mut lod = lod::build_with_tile_policy(
             room.width,
             room.depth,
             s as i32,
             input.lod_far_cells > 0,
+            join_split_tiles,
+            None,
             &mut ren,
         );
         // The room's quads name its own material table (`MATERIAL_USE`), so a
@@ -492,7 +550,7 @@ fn cook_rooms(
         let has_planes = !col.planes.is_empty() || !ren.plane_refs.is_empty();
         any_planes |= has_planes;
         report.warnings.extend(col.warnings.iter().cloned());
-        let chunk = RoomChunk {
+        let mut chunk = RoomChunk {
             room_id: index as u16,
             flags: (if lod.quads.is_empty() {
                 0
@@ -517,15 +575,64 @@ fn cook_rooms(
             walls: col.walls,
             splitbs: col.splitbs,
             col_planes: col.planes,
-            plane_refs: ren.plane_refs,
+            plane_refs: std::mem::take(&mut ren.plane_refs),
             vertices: ren.vertices,
             quads: ren.quads,
             cells: ren.cells,
-            material_use: ren.material_use,
+            material_use: std::mem::take(&mut ren.material_use),
             lod_blocks: lod.blocks,
             lod_quads: lod.quads,
             ..RoomChunk::default()
         };
+        if join_split_tiles
+            && input.texture_repeat
+            && input.lod_far_cells > 0
+            && std::env::var("PSXED_GRID_LOD_REPEAT").as_deref() == Ok("1")
+        {
+            // Spend only the padding at the end of the already allocated room.
+            // Material indices have been remapped to the room's own slots.
+            let bytes = chunk.to_bytes().len();
+            let spare = pages(bytes) * SECTOR_BYTES - bytes;
+            let slots = chunk.lod_quads.len() + spare / core::mem::size_of::<psx_grid::Quad>();
+            let mut repeat_tiles = [false; 256];
+            for (slot, &id) in chunk.material_use.iter().enumerate() {
+                let mat = materials.slots[usize::from(id)].1;
+                repeat_tiles[slot] =
+                    mat.can_repeat() && mat.texels == [64, 64] && mat.blend == 0 && !mat.scrolls();
+            }
+            ren.vertices = std::mem::take(&mut chunk.vertices);
+            ren.cells = std::mem::take(&mut chunk.cells);
+            ren.quads = std::mem::take(&mut chunk.quads);
+            for cell in &mut ren.cells {
+                cell.flags &= !psx_grid::CELL_HAS_LOD;
+            }
+            for quad in &mut ren.quads {
+                quad.flags &= !psx_grid::QUAD_LOD_COVERED;
+            }
+            let packed = lod::build_with_tile_policy(
+                room.width,
+                room.depth,
+                s as i32,
+                true,
+                true,
+                Some((&repeat_tiles, slots)),
+                &mut ren,
+            );
+            chunk.vertices = ren.vertices;
+            chunk.cells = ren.cells;
+            chunk.quads = ren.quads;
+            chunk.lod_blocks = packed.blocks;
+            chunk.lod_quads = packed.quads;
+            if !chunk.lod_quads.is_empty() {
+                chunk.flags |= CHUNK_HAS_LOD;
+                chunk.lod_far_cells = input.lod_far_cells;
+            }
+            assert!(pages(chunk.to_bytes().len()) <= pages(bytes));
+        }
+        if join_split_tiles {
+            chunk.flags |= u16::from(fits.get(index).copied().unwrap_or_default()) << 8;
+            mark_upper_faces(&mut chunk, s as i32);
+        }
         report.rooms.push(RoomReport {
             name: room.name.clone(),
             width: room.width,
@@ -736,3 +843,89 @@ pub(crate) mod tests;
 mod uv_pin_tests;
 #[cfg(test)]
 mod uv_tests;
+
+#[test]
+fn upper_marks_preserve_order_lod_and_sky_and_require_every_corner() {
+    use psx_grid::{Quad, RCell, Vtx, CELL_HAS_LOD, CELL_OPEN_SKY, QUAD2_REPEAT, QUAD_LOD_COVERED};
+    let mut room = RoomChunk {
+        width: 1,
+        depth: 1,
+        min_y: -201,
+        max_y: 606,
+        ..Default::default()
+    };
+    let flags = CELL_HAS_LOD | CELL_OPEN_SKY;
+    room.cells.push(RCell {
+        count: 10,
+        flags,
+        ..Default::default()
+    });
+    for (x, y, z) in [
+        (0, 299, 80),
+        (80, -2, 0),
+        (81, 299, 40),
+        (40, 299, -1),
+        (80, -1, 0),
+        (0, 99, 0),
+        (40, 199, 0),
+        (20, 399, 0),
+        (40, 148, 40),
+        (40, 149, 40),
+    ] {
+        room.vertices.push(Vtx { x, y, z, pad: 0 });
+    }
+    for corner in 0..10 {
+        room.quads.push(Quad {
+            v: [0, 0, 0, corner],
+            flags: QUAD_LOD_COVERED,
+            flags2: QUAD2_REPEAT,
+            ..Default::default()
+        });
+    }
+    let mut expected = room.quads.clone();
+    for (q, mark) in expected.iter_mut().zip([32, 0, 0, 0, 4, 8, 16, 32, 8, 64]) {
+        q.flags2 |= mark;
+    }
+    mark_upper_faces(&mut room, 80);
+    assert_eq!(room.cells[0].flags, flags);
+    assert_eq!(room.quads, expected);
+}
+
+#[test]
+fn fitted_height_marks_respect_the_lowest_corner() {
+    use psx_grid::{Quad, RCell, Vtx};
+    let mut chunk = RoomChunk {
+        width: 1,
+        depth: 1,
+        min_y: -15,
+        max_y: 640,
+        flags: 19 << 8,
+        ..Default::default()
+    };
+    let floors = [206, 207, 227, 228, 268, 269, 328, 329, 389, 390];
+    chunk.cells.push(RCell {
+        count: floors.len() as u8,
+        ..Default::default()
+    });
+    chunk.vertices.push(Vtx {
+        x: 0,
+        y: 640,
+        z: 0,
+        pad: 0,
+    });
+    for (i, y) in floors.into_iter().enumerate() {
+        chunk.vertices.push(Vtx {
+            x: 80,
+            y,
+            z: 80,
+            pad: 0,
+        });
+        chunk.quads.push(Quad {
+            v: [0, 0, 0, (i + 1) as u16],
+            ..Default::default()
+        });
+    }
+    mark_upper_faces(&mut chunk, 80);
+    let marks: Vec<_> = chunk.quads.iter().map(|q| q.flags2).collect();
+    assert_eq!(marks, [0, 4, 4, 8, 8, 64, 64, 16, 16, 32]);
+}

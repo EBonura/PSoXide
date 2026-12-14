@@ -645,6 +645,8 @@ pub struct VramRuntime<
     /// the unified allocator on gameplay exit. `Empty` while the sky is not
     /// resident.
     sky_page_region: VramHandle,
+    /// Primary picture atlas when the level has no cube sky.
+    card_pages: Option<(VramHandle, u16)>,
     /// A second picture atlas for the far panels (four pages in a row), kept
     /// for the gameplay: its run in the allocator and the texture-page word of its first
     /// page. `Empty` and 0 until [`Self::reserve_panel_atlas`] gets one.
@@ -731,6 +733,7 @@ impl<
             sky_page_tpage_words: [0; 2],
             sky_clut_words: [0; SKY_PANORAMA_PALETTE_BANDS],
             sky_page_region: VramHandle::Empty,
+            card_pages: None,
             panel_atlas_region: VramHandle::Empty,
             panel_atlas_word: 0,
             panel_atlas_tried: false,
@@ -2293,9 +2296,24 @@ impl<
         ))
     }
 
+    /// In an interior without a cube sky there is no sky texture to reuse.
+    /// Reserve the primary 24 by 4 card slots directly. Each tile carries
+    /// its own palette, so no sky asset or dedicated CLUT is needed.
+    pub fn reserve_card_atlas(&mut self) -> Option<((u16, u16), u16)> {
+        if self.card_pages.is_none() {
+            let (page, region) = self
+                .allocator
+                .alloc_page_run(6, TextureDepth::Bit4, 256)
+                .or_else(|| self.allocator.alloc_page_run(6, TextureDepth::Bit4, 0))?;
+            self.card_pages = Some((region, page.uv_word(0)));
+        }
+        let word = self.card_pages.as_ref()?.1;
+        Some((((word & 15) * 64, ((word >> 4) & 1) * 256), word))
+    }
+
     /// A second atlas of four pages for the far panels' tiles (64 slots): its top-left
     /// pixel and the texture-page word of its first page. Idempotent; `None` when the
-    /// allocator has no six pages in a row to give.
+    /// allocator has no four pages in a row to give.
     pub fn reserve_panel_atlas(&mut self) -> Option<((u16, u16), u16)> {
         if matches!(self.panel_atlas_region, VramHandle::Empty) {
             if self.panel_atlas_tried {
@@ -2361,6 +2379,9 @@ impl<
     /// active resource set. Menu images and fonts are re-acquired separately;
     /// no model, sky, shadow, or particle allocation crosses this edge.
     pub fn release_gameplay_vram(&mut self) {
+        if let Some((region, _)) = self.card_pages.take() {
+            self.allocator.free(region);
+        }
         self.release_streamed_sky();
         if !matches!(self.panel_atlas_region, VramHandle::Empty) {
             self.allocator.free(core::mem::replace(
@@ -2855,6 +2876,21 @@ mod tests {
         let vram = TestVram::new(ARENA_LAYOUT);
         assert_eq!(vram.allocator.clut_bounds(), ARENA_LAYOUT.clut_band);
         assert!(vram.allocator.clut_band_is_reserved());
+    }
+
+    #[test]
+    fn indoor_cards_reserve_six_pages_once_and_release_on_exit() {
+        let mut vram = TestVram::new(ARENA_LAYOUT);
+        vram.reserve_static_vram_regions(ARENA_LAYOUT);
+        let a = vram.reserve_card_atlas().unwrap();
+        assert_eq!(vram.reserve_card_atlas(), Some(a));
+        let b = vram.reserve_panel_atlas().unwrap();
+        let ((x, y), _) = a;
+        let ((u, v), _) = b;
+        assert!(y != v || x + 384 <= u || u + 256 <= x);
+        vram.release_gameplay_vram();
+        assert!(vram.card_pages.is_none());
+        assert_eq!(vram.reserve_card_atlas(), Some(a));
     }
 
     /// New slots come from the bottom of the table, or from the top while the

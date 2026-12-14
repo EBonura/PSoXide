@@ -180,7 +180,7 @@ impl<'a> GridCollision<'a> {
     /// that is not a sub-block): a sector, or a leaf of two or four sectors
     /// whose origin follows from the room's `origin_mod`.
     #[inline(always)]
-    fn leaf_of_sector<'v>(
+    pub(super) fn leaf_of_sector<'v>(
         &self,
         view: &CollisionView<'v>,
         cx: usize,

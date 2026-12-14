@@ -29,6 +29,34 @@ const SLAB_MARGIN: i32 = 3;
 /// `slab_cross` result: the ray starts strictly inside the slab.
 const START_IN: i32 = 1 << 18;
 
+/// Prove the entire ray misses this column before resolving the leaf frame.
+/// Heights are room-local and monotone along the ray. Keep the same margin
+/// as slabs_matter, including both outer faces of a thick slab.
+#[inline(always)]
+fn clear_column(sector: &Sector, lo: i32, hi: i32) -> bool {
+    let f = sector.flags;
+    if sector.ext != NO_EXT || f & SECTOR_SPLIT_LEVEL != 0 {
+        return false;
+    }
+    if f & SECTOR_HAS_FLOOR != 0 {
+        let floor = i32::from(sector.floor[0]);
+        if f & SECTOR_FLAT_FLOOR == 0
+            || (lo <= floor + SLAB_MARGIN && hi >= floor - SLAB_THICKNESS - SLAB_MARGIN)
+        {
+            return false;
+        }
+    }
+    if f & SECTOR_CEIL_SOLID != 0 && f & SECTOR_HAS_CEIL != 0 {
+        let ceil = i32::from(sector.ceil[0]);
+        if f & SECTOR_FLAT_CEIL == 0
+            || (hi >= ceil - SLAB_MARGIN && lo <= ceil + SLAB_THICKNESS + SLAB_MARGIN)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Record a hit in the accumulator if it is earlier than the current one.
 #[inline(always)]
 pub(super) fn consider(raw: &mut Raw, q: i32, code: u8, src: Src) {
@@ -187,6 +215,20 @@ fn axis_range(a: i32, dv: i32, ext: i32) -> (i32, i32) {
     }
 }
 
+/// Slot range in one axis of a divided sector. The sampled position is
+/// monotone, with signed division truncating toward zero as in axis_range.
+/// Include the preceding even slot at the low end: only the top-left slot
+/// of a half-sector leaf resolves it. No later slot can own an earlier one.
+#[inline(always)]
+fn ray_slots(a: i32, delta: i32, q0: i32, q1: i32, quarter: i32) -> (i32, i32) {
+    let p = a + delta * q0 / 4096;
+    let r = a + delta * q1 / 4096;
+    (
+        GridCollision::quarter_of(p.min(r), quarter) & !1,
+        GridCollision::quarter_of(p.max(r), quarter),
+    )
+}
+
 impl<'a> GridCollision<'a> {
     /// Point trace with Quake semantics. The earliest analytic hit is built
     /// in `raw.fraction/normal/src`, then validated against the discrete slab
@@ -201,10 +243,13 @@ impl<'a> GridCollision<'a> {
             return;
         }
         raw.fraction = 4097;
+        let mut check_endpoint = self.foreign || self.validate;
         for room in self.rooms_near(q.plan_lo(), q.plan_hi()) {
             self.ray_walk(room, q, raw);
             if self.planes {
-                self.ray_planes(room, q, raw);
+                // A distant bridge must not force every camera ray to scan
+                // the entire endpoint column. Still test every room for hits.
+                check_endpoint |= self.ray_planes(room, q, raw);
             }
         }
         if raw.start_solid {
@@ -216,7 +261,7 @@ impl<'a> GridCollision<'a> {
         }
         let found = raw.fraction <= 4096;
         let t = if found { raw.fraction } else { 4096 };
-        if (self.foreign || self.validate || self.planes) && self.blocked_t(q, t) {
+        if check_endpoint && self.blocked_t(q, t) {
             // The analytic hit and the discrete predicate disagree by a
             // rounding sliver (or a foreign room): settle on a clear sample.
             let (mut lo, mut hi) = (0, t);
@@ -414,43 +459,60 @@ impl<'a> GridCollision<'a> {
             return;
         };
         let (cx, cz) = (c.cx as usize, c.cz as usize);
-        let slots = Self::cell_slots(view, cx, cz);
-        if slots == 1 {
-            if let Some(leaf) = self.cell_leaf(view, cx, cz, 0) {
-                self.ray_leaf(q, c, hit, &leaf);
+        let Some(&entry) = view.index.get(cz * view.width() + cx) else {
+            return;
+        };
+        if entry & INDEX_SUB == 0 {
+            let id = entry & INDEX_ID;
+            if id == NO_LEAF {
+                return;
             }
+            let Some(sector) = view.sectors.get(usize::from(id)) else {
+                return;
+            };
+            if !c.multi && clear_column(sector, c.ylo, c.yhi) {
+                return;
+            }
+            let leaf = self.leaf_of_sector(view, cx, cz, id);
+            self.ray_leaf(q, c, hit, &leaf);
             return;
         }
         let (q0, q1, entry) = (c.q0, c.q1, c.entry);
-        for k in 0..slots {
-            let Some(leaf) = self.cell_leaf(view, cx, cz, k) else {
-                continue;
-            };
-            let (x0, x1) = axis_range(c.ax - leaf.ox, q.d[0], leaf.size);
-            let (z0, z1) = axis_range(c.az - leaf.oz, q.d[2], leaf.size);
-            let lo = x0.max(z0).max(i32::from(q0));
-            let hi = x1.min(z1).min(i32::from(q1));
-            if lo > hi {
-                continue;
-            }
-            c.q0 = lo as i16;
-            c.q1 = hi as i16;
-            // How the ray came into this leaf: from the previous cell, or
-            // across one of the leaf's own sides.
-            c.entry = if lo <= i32::from(q0) {
-                entry
-            } else if x0 >= z0 {
-                if q.d[0] > 0 {
-                    nc::NX
-                } else {
-                    nc::PX
+        let quarter = self.s / 4;
+        let (left, right) = ray_slots(c.ax - c.cx() * self.s, q.d[0], c.q0(), c.q1(), quarter);
+        let (top, bottom) = ray_slots(c.az - c.cz() * self.s, q.d[2], c.q0(), c.q1(), quarter);
+        for row in top..=bottom {
+            for col in left..=right {
+                let k = (row * 4 + col) as usize;
+                let Some(leaf) = self.cell_leaf(view, cx, cz, k) else {
+                    continue;
+                };
+                let (x0, x1) = axis_range(c.ax - leaf.ox, q.d[0], leaf.size);
+                let (z0, z1) = axis_range(c.az - leaf.oz, q.d[2], leaf.size);
+                let lo = x0.max(z0).max(i32::from(q0));
+                let hi = x1.min(z1).min(i32::from(q1));
+                if lo > hi {
+                    continue;
                 }
-            } else if q.d[2] > 0 {
-                nc::NZ
-            } else {
-                nc::PZ
-            };
-            self.ray_leaf(q, c, hit, &leaf);
+                c.q0 = lo as i16;
+                c.q1 = hi as i16;
+                // How the ray came into this leaf: from the previous cell, or
+                // across one of the leaf's own sides.
+                c.entry = if lo <= i32::from(q0) {
+                    entry
+                } else if x0 >= z0 {
+                    if q.d[0] > 0 {
+                        nc::NX
+                    } else {
+                        nc::PX
+                    }
+                } else if q.d[2] > 0 {
+                    nc::NZ
+                } else {
+                    nc::PZ
+                };
+                self.ray_leaf(q, c, hit, &leaf);
+            }
         }
         c.q0 = q0;
         c.q1 = q1;
@@ -562,28 +624,11 @@ impl<'a> GridCollision<'a> {
             let leave = tx.min(tz);
             let q1 = (leave - 1).min(qb).max(q0);
             if let Some(sector) = sectors.get((cz * w + cx) as usize) {
-                let f = sector.flags;
-                // A column with extra spans is never skipped, whatever its
-                // ground record's flags say.
-                let special = if sector.ext != NO_EXT
+                if !clear_column(sector, ylo, yhi)
                     || spans
                         .get((cz * w + cx) as usize)
                         .is_some_and(|&run| run != NO_SPAN)
                 {
-                    true
-                } else if f & (SECTOR_HAS_FLOOR | SECTOR_CEIL_SOLID) == 0 {
-                    false
-                } else if f & (SECTOR_SPLIT_LEVEL | SECTOR_CEIL_SOLID) == 0
-                    && f & SECTOR_FLAT_FLOOR != 0
-                {
-                    // A flat floor with no solid ceiling: two compares
-                    // against the whole segment's height range decide it.
-                    let top = i32::from(sector.floor[0]);
-                    yhi >= top - SLAB_THICKNESS - SLAB_MARGIN && ylo <= top + SLAB_MARGIN
-                } else {
-                    true
-                };
-                if special {
                     c.cx = cx as i16;
                     c.cz = cz as i16;
                     c.q0 = q0 as i16;
@@ -1008,5 +1053,88 @@ impl<'a> GridCollision<'a> {
             nc::UP
         };
         consider(hit, t, code, src);
+    }
+}
+
+#[cfg(test)]
+mod clear_column_tests {
+    use super::*;
+
+    #[test]
+    fn keep_both_faces_of_flat_slabs_and_the_rounding_margin() {
+        let mut sector = Sector {
+            floor: [-100; 4],
+            ceil: [120; 4],
+            flags: SECTOR_HAS_FLOOR
+                | SECTOR_FLAT_FLOOR
+                | SECTOR_HAS_CEIL
+                | SECTOR_CEIL_SOLID
+                | SECTOR_FLAT_CEIL,
+            ext: NO_EXT,
+        };
+        let bottom = -100 - SLAB_THICKNESS - SLAB_MARGIN;
+        let top = 120 + SLAB_THICKNESS + SLAB_MARGIN;
+        assert!(clear_column(&sector, bottom - 10, bottom - 1));
+        assert!(!clear_column(&sector, bottom - 10, bottom));
+        assert!(!clear_column(&sector, -100 + SLAB_MARGIN, 0));
+        assert!(clear_column(&sector, -99 + SLAB_MARGIN, 119 - SLAB_MARGIN));
+        assert!(!clear_column(&sector, 0, 120 - SLAB_MARGIN));
+        assert!(!clear_column(&sector, top, top + 10));
+        assert!(clear_column(&sector, top + 1, top + 10));
+        assert!(!clear_column(&sector, bottom - 10, top + 10));
+        sector.ext = 0;
+        assert!(!clear_column(&sector, 0, 1));
+        sector.ext = NO_EXT;
+        sector.flags &= !SECTOR_FLAT_CEIL;
+        assert!(!clear_column(&sector, 0, 1));
+        sector.flags &= !SECTOR_CEIL_SOLID;
+        assert!(clear_column(&sector, 0, 1));
+        sector.flags &= !SECTOR_FLAT_FLOOR;
+        assert!(!clear_column(&sector, 0, 1));
+    }
+}
+
+#[cfg(test)]
+mod ray_slot_tests {
+    use super::{axis_range, ray_slots};
+
+    #[test]
+    fn clipped_slots_keep_every_intersected_quarter_and_half_owner() {
+        for quarter in [1, 3, 80, 320] {
+            let s = quarter * 4;
+            for a in [
+                -s,
+                -1,
+                0,
+                quarter - 1,
+                quarter,
+                2 * quarter,
+                s - 1,
+                s,
+                s + 1,
+            ] {
+                for d in [-2 * s, -s - 1, -3, -1, 0, 1, 3, s + 1, 2 * s] {
+                    for (q0, q1) in [
+                        (0, 4096),
+                        (0, 0),
+                        (1, 4095),
+                        (1023, 1025),
+                        (2048, 2048),
+                        (4096, 4096),
+                    ] {
+                        let (first, last) = ray_slots(a, d, q0, q1, quarter);
+                        assert!(0 <= first && first <= last && last < 4);
+                        for width in [1, 2] {
+                            for owner in (0..4).step_by(width as usize) {
+                                let (lo, hi) = axis_range(a - owner * quarter, d, width * quarter);
+                                if lo.max(q0) <= hi.min(q1) {
+                                    assert!((first..=last).contains(&owner));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

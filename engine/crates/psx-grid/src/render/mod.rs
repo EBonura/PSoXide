@@ -3,12 +3,12 @@
 //! A frame draws each visible room in turn:
 //!
 //! 1. [`GridRenderer::draw_room`] culls the room's cells by row spans against
-//!    the near, left and right planes (the vertical planes are left to the
-//!    per-corner outcodes: a column is floor to ceiling).
+//!    the near, left and right planes and tests cell heights against the
+//!    vertical planes. Upper faces can be excluded across an entire row.
 //! 2. Quads of the surviving cells are tested for facing before any vertex is
-//!    projected; survivors stamp their corners in a per-room table.
-//! 3. The stamped corners are projected on the GTE, three at a time, into a
-//!    screen and depth cache.
+//!    projected. Survivors mark queued corners in the screen cache.
+//! 3. The queued corners are projected on the GTE, three at a time. Their
+//!    screen outcodes replace the queue markers before the cache is read.
 //! 4. One textured Gouraud GP0 packet per surviving quad is written from the
 //!    cache. A quad with a corner at or behind the near plane, or one the GPU
 //!    would drop for its size, takes the shared near-plane path (world-space
@@ -35,6 +35,10 @@ use crate::view::RoomView;
 mod cards;
 mod clip;
 mod cut;
+mod doorway;
+pub use doorway::{
+    end_wall_hides_box, end_wall_hides_box_with, entrances_hidden, exits_hidden, WallCache,
+};
 mod emit;
 mod frustum;
 mod panels;
@@ -283,6 +287,17 @@ pub(crate) const OFF_BOTTOM: u16 = 8;
 pub(crate) const NEAR: u16 = 16;
 pub(crate) const OFF_ANY: u16 = OFF_LEFT | OFF_RIGHT | OFF_TOP | OFF_BOTTOM;
 
+// Bits 8..14 of a projected grid corner identify coordinates beyond
+// a 1024 by 512 rectangle around the standard screen centre. Inside,
+// every pair fits the GPU's span limits. Outside still needs an exact
+// check. Shift the union down one to keep bit 15 free for QUEUED.
+const CHECK_SPAN: u16 = 0x7f00;
+
+#[inline(always)]
+fn span_code(x: i16, y: i16) -> u16 {
+    (((x as u16).wrapping_add(352) & !1023) | ((y as u16).wrapping_add(136) & !511)) >> 1
+}
+
 /// Words of the largest fast-path packet: tag, window reset, four corners.
 pub(crate) const QUAD_PACKET_WORDS: usize = 14;
 /// Worst case for one quad through the shared path (two fan triangles).
@@ -325,11 +340,10 @@ pub struct RoomCamera<'a> {
 /// Per-frame working storage, sized for the largest room and reused.
 pub struct GridRenderer {
     pub(crate) frame: u16,
-    pub(crate) stamp: Vec<u16>,
     pub(crate) screen: Vec<GridScreen>,
     pub(crate) work: Vec<u16>,
     pub(crate) cells: Vec<u16>,
-    /// Parallel to `cells`: 1 when the cell's block draws merged quads.
+    /// Parallel to `cells`. Bit 0 selects merged LOD, bits 3..7 skip height bands.
     pub(crate) far: Vec<u8>,
     pub(crate) quads: Vec<u16>,
     /// Frame stamp per LOD block, so each block's merged quads queue once.
@@ -350,7 +364,6 @@ impl GridRenderer {
     ) -> Self {
         Self {
             frame: 0,
-            stamp: vec![0; max_vertices],
             screen: vec![GridScreen::default(); max_vertices],
             work: Vec::with_capacity(max_vertices),
             cells: Vec::with_capacity(max_cells),
@@ -393,7 +406,7 @@ impl GridRenderer {
     #[inline]
     fn fits(&self, room: &RoomView<'_>) -> bool {
         let r = &room.render;
-        r.vertices.len() <= self.stamp.len()
+        r.vertices.len() <= self.screen.len()
             && r.lod_blocks.len() <= self.block_stamp.len()
             && r.cells.len() <= self.cells.capacity()
             && r.quads.len() + r.lod_quads.len() <= self.quads.capacity()
@@ -402,8 +415,7 @@ impl GridRenderer {
 
     /// Bytes of per-frame working storage this renderer holds.
     pub fn working_bytes(&self) -> usize {
-        self.stamp.capacity() * 2
-            + self.screen.capacity() * core::mem::size_of::<GridScreen>()
+        self.screen.capacity() * core::mem::size_of::<GridScreen>()
             + self.work.capacity() * 2
             + self.cells.capacity() * 3
             + self.quads.capacity() * 2
@@ -438,6 +450,38 @@ impl GridRenderer {
         reverse: bool,
         mark: &mut dyn FnMut(GridPhase, bool),
     ) -> GridFrame {
+        self.draw_room_through(room, eye, &[], materials, out, reverse, mark)
+    }
+
+    /// Limit selection to the projected openings of a sealed interior.
+    /// Pass an empty slice for outdoor rooms or unsealed edges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_room_through(
+        &mut self,
+        room: &RoomView<'_>,
+        eye: &RoomCamera<'_>,
+        portals: &[crate::Portal],
+        materials: &[GridMaterial],
+        out: &mut [u32],
+        reverse: bool,
+        mark: &mut dyn FnMut(GridPhase, bool),
+    ) -> GridFrame {
+        self.draw_room_through_cached(room, eye, portals, materials, out, reverse, mark, None)
+    }
+    /// Pass a cache belonging to this resident set, its current epoch and
+    /// the room index. Discard the cache when loading another level.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_room_through_cached(
+        &mut self,
+        room: &RoomView<'_>,
+        eye: &RoomCamera<'_>,
+        portals: &[crate::Portal],
+        materials: &[GridMaterial],
+        out: &mut [u32],
+        reverse: bool,
+        mark: &mut dyn FnMut(GridPhase, bool),
+        cache: Option<(&mut WallCache, u32, usize)>,
+    ) -> GridFrame {
         let mut frame = GridFrame::default();
         if !self.fits(room) {
             frame.rooms_refused = 1;
@@ -445,7 +489,6 @@ impl GridRenderer {
         }
         self.frame = self.frame.wrapping_add(1);
         if self.frame == 0 {
-            self.stamp.fill(0);
             self.block_stamp.fill(0);
             self.sky_stamp.fill(0);
             self.frame = 1;
@@ -453,11 +496,42 @@ impl GridRenderer {
         #[cfg(target_arch = "mips")]
         load_gte_clip_planes(&eye.frustum.planes);
 
+        let doorway = doorway::Doorway::new(
+            eye.camera,
+            i32::from(room.col.header.depth) * eye.sector,
+            portals,
+        );
         mark(GridPhase::Cells, true);
+        let mut hidden = [0u32; 32];
+        let depth = usize::from(room.col.header.depth);
+        if !portals.is_empty()
+            && portals.iter().all(|p| {
+                p.v.iter().all(|v| v[2] == p.v[0][2])
+                    && (p.v[0][2] == 0 || i32::from(p.v[0][2]) == depth as i32 * eye.sector)
+            })
+        {
+            doorway::wall_shadows_cached(
+                &mut hidden,
+                eye.camera,
+                eye.sector,
+                usize::from(room.col.header.width),
+                depth,
+                room.col.index,
+                cache,
+            );
+        }
         // SAFETY: see `PhaseStack`.
         unsafe {
             PhaseStack::run(|| {
-                self.select_cells(room, eye.frustum, eye.sector, eye.camera, &mut frame)
+                self.select_cells(
+                    room,
+                    eye.frustum,
+                    eye.sector,
+                    eye.camera,
+                    doorway,
+                    &hidden,
+                    &mut frame,
+                )
             })
         };
         mark(GridPhase::Cells, false);

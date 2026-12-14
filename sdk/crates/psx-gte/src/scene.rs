@@ -340,7 +340,7 @@ pub fn transform_vertex(v: Vec3I16) -> Vec3I32 {
 pub fn transform_vertex_scheduled(v: Vec3I16) -> Vec3I32 {
     #[cfg(target_arch = "mips")]
     {
-        transform_vertex_mips(v)
+        transform_vertex_mips::<25>(v)
     }
     #[cfg(not(target_arch = "mips"))]
     {
@@ -406,6 +406,27 @@ pub fn rotate_vector_unshifted_scheduled(v: Vec3I16) -> Vec3I32 {
     }
 }
 
+/// MVMVA with LM clear writes signed, saturated results to IR1..3.
+/// Matrix columns need exactly this narrowing. Translations still read
+/// MAC1..3 because their world-space values can exceed the i16 range.
+#[inline(always)]
+fn rotation_column(v: Vec3I16) -> Vec3I16 {
+    #[cfg(target_arch = "mips")]
+    {
+        let ir = transform_vertex_mips::<9>(v);
+        Vec3I16::new(ir.x as i16, ir.y as i16, ir.z as i16)
+    }
+    #[cfg(not(target_arch = "mips"))]
+    {
+        transform_vertex(v);
+        Vec3I16::new(
+            read_data!(9) as i16,
+            read_data!(10) as i16,
+            read_data!(11) as i16,
+        )
+    }
+}
+
 /// Compose two Q12 rotation/scale matrices with the GTE's scheduled MVMVA
 /// path.
 ///
@@ -418,18 +439,20 @@ pub fn rotate_vector_unshifted_scheduled(v: Vec3I16) -> Vec3I32 {
 pub fn compose_rotation_scheduled(left: &Mat3I16, right: &Mat3I16) -> Mat3I16 {
     load_rotation(left);
     load_translation(Vec3I32::ZERO);
+    compose_loaded_rotation_scheduled(right)
+}
 
-    let c0 = transform_vertex_scheduled(Vec3I16::new(right.m[0][0], right.m[1][0], right.m[2][0]));
-    let c1 = transform_vertex_scheduled(Vec3I16::new(right.m[0][1], right.m[1][1], right.m[2][1]));
-    let c2 = transform_vertex_scheduled(Vec3I16::new(right.m[0][2], right.m[1][2], right.m[2][2]));
-    let clamp = |value: i32| value.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+/// Multiply the current RT by each column of `right`, leaving RT unchanged.
+/// Load zero translation and the left rotation before the first product.
+/// Reload them after any intervening operation that writes RT or TR.
+#[inline]
+pub fn compose_loaded_rotation_scheduled(right: &Mat3I16) -> Mat3I16 {
+    let c0 = rotation_column(Vec3I16::new(right.m[0][0], right.m[1][0], right.m[2][0]));
+    let c1 = rotation_column(Vec3I16::new(right.m[0][1], right.m[1][1], right.m[2][1]));
+    let c2 = rotation_column(Vec3I16::new(right.m[0][2], right.m[1][2], right.m[2][2]));
 
     Mat3I16 {
-        m: [
-            [clamp(c0.x), clamp(c1.x), clamp(c2.x)],
-            [clamp(c0.y), clamp(c1.y), clamp(c2.y)],
-            [clamp(c0.z), clamp(c1.z), clamp(c2.z)],
-        ],
+        m: [[c0.x, c1.x, c2.x], [c0.y, c1.y, c2.y], [c0.z, c1.z, c2.z]],
     }
 }
 
@@ -750,14 +773,14 @@ fn project_triangle_mips(v0: Vec3I16, v1: Vec3I16, v2: Vec3I16) -> [Projected; 3
 
 #[cfg(target_arch = "mips")]
 #[inline(always)]
-fn transform_vertex_mips(v: Vec3I16) -> Vec3I32 {
+fn transform_vertex_mips<const FIRST: u32>(v: Vec3I16) -> Vec3I32 {
     let xy = v.xy_packed();
     let z = v.z_packed();
-    let mac1: u32;
-    let mac2: u32;
-    let mac3: u32;
+    let out1: u32;
+    let out2: u32;
+    let out3: u32;
     // SAFETY: MTC2 $8/$9 into V0, two NOPs, MVMVA (RT, V0, TR), then MFC2
-    // MAC1..MAC3 (data 25..27) into $8..$10 with a final load-delay NOP. Only
+    // IR1..IR3 or MAC1..MAC3 into $8..$10 with a final load-delay NOP. Only
     // $8..$10 are written and all are declared outputs; no memory or stack is
     // touched.
     unsafe {
@@ -775,7 +798,7 @@ fn transform_vertex_mips(v: Vec3I16) -> Vec3I32 {
             ".word 0",
             // MVMVA RT,V0,TR,sf=1.
             ".word {w2}",
-            // Read MAC1/MAC2/MAC3. Consecutive MFC2 instructions fill
+            // Read the three results. Consecutive MFC2 instructions fill
             // each other's load-delay slot; only the final read needs
             // an explicit NOP before Rust observes the outputs.
             ".word {w3}",
@@ -785,16 +808,16 @@ fn transform_vertex_mips(v: Vec3I16) -> Vec3I32 {
             w0 = const psx_hw::gte::mtc2(8, 0),
             w1 = const psx_hw::gte::mtc2(9, 1),
             w2 = const psx_hw::gte::command::ROTATE_TRANSLATE_V0,
-            w3 = const psx_hw::gte::mfc2(8, 25),
-            w4 = const psx_hw::gte::mfc2(9, 26),
-            w5 = const psx_hw::gte::mfc2(10, 27),
-            inlateout("$8") xy => mac1,
-            inlateout("$9") z => mac2,
-            lateout("$10") mac3,
+            w3 = const psx_hw::gte::mfc2(8, FIRST),
+            w4 = const psx_hw::gte::mfc2(9, FIRST + 1),
+            w5 = const psx_hw::gte::mfc2(10, FIRST + 2),
+            inlateout("$8") xy => out1,
+            inlateout("$9") z => out2,
+            lateout("$10") out3,
             options(nostack, nomem, preserves_flags),
         );
     }
-    Vec3I32::new(mac1 as i32, mac2 as i32, mac3 as i32)
+    Vec3I32::new(out1 as i32, out2 as i32, out3 as i32)
 }
 
 /// Result of [`transform_vertex_probed`]: the live-schedule transform
@@ -1636,6 +1659,44 @@ mod host_smoke {
         let transformed = transform_vertex(Vec3I16::new(100, 200, 300));
 
         assert_eq!(transformed, Vec3I32::new(110, 180, 330));
+    }
+
+    #[test]
+    fn rotation_columns_match_wide_products_at_signed_limits() {
+        host::reset();
+        let mut state = 0x1234_5678u32;
+        let mut matrix = || Mat3I16 {
+            m: core::array::from_fn(|_| {
+                core::array::from_fn(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 16) as i16
+                })
+            }),
+        };
+        for _ in 0..512 {
+            let (a, b) = (matrix(), matrix());
+            let expected = Mat3I16 {
+                m: core::array::from_fn(|i| {
+                    core::array::from_fn(|j| {
+                        let dot = (0..3)
+                            .map(|k| i64::from(a.m[i][k]) * i64::from(b.m[k][j]))
+                            .sum::<i64>();
+                        (dot >> 12).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+                    })
+                }),
+            };
+            assert_eq!(compose_rotation_scheduled(&a, &b), expected);
+            // A full-width translation between joints must leave RT and TR live.
+            let _ = transform_vertex_scheduled(Vec3I16::new(-1024, 4096, 32767));
+            assert_eq!(compose_loaded_rotation_scheduled(&Mat3I16::IDENTITY), a);
+            assert_eq!(compose_loaded_rotation_scheduled(&b), expected);
+        }
+        load_rotation(&Mat3I16::IDENTITY);
+        load_translation(Vec3I32::new(90000, -80000, 120000));
+        assert_eq!(
+            transform_vertex_scheduled(Vec3I16::ZERO),
+            Vec3I32::new(90000, -80000, 120000)
+        );
     }
 
     #[test]

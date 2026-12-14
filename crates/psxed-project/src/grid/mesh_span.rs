@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::mesh::{BuiltMesh, MeshFace, Proxy};
 use super::mesh_column::{outward, texel};
+use super::units::{SECTOR_UNITS, UNITS_PER_TEXEL};
 
 /// Material slot of the top surface.
 pub const SLOT_TOP: u8 = 0;
@@ -57,6 +58,48 @@ impl Default for SpanSpec {
 }
 
 impl SpanSpec {
+    /// Split only the visible tread for affine texture interpolation and
+    /// baked lighting. Keep collision and the editor's six selection faces
+    /// on the original prism. Called after building a validated span.
+    pub(super) fn tile_tread(&self, built: &mut BuiltMesh) {
+        let length = self.length & !1;
+        let width = self.width & !1;
+        if length <= SECTOR_UNITS && width <= SECTOR_UNITS {
+            return;
+        }
+        let [low, _] = self.end_tops();
+        let point = |x: i32, z: i32| {
+            [
+                x - length / 2,
+                low + (self.rise * x) / length,
+                z - width / 2,
+            ]
+        };
+        built.faces.retain(|f| f.slot != SLOT_TOP);
+        for x in (0..length).step_by(SECTOR_UNITS as usize) {
+            for z in (0..width).step_by(SECTOR_UNITS as usize) {
+                let end = (x + SECTOR_UNITS).min(length);
+                let right = (z + SECTOR_UNITS).min(width);
+                built.faces.push(MeshFace::new(
+                    &[
+                        point(x, z),
+                        point(x, right),
+                        point(end, right),
+                        point(end, z),
+                    ],
+                    SLOT_TOP,
+                    |p| {
+                        [
+                            (p[2] + width / 2) / UNITS_PER_TEXEL,
+                            (p[0] + length / 2) / UNITS_PER_TEXEL,
+                        ]
+                    },
+                    false,
+                ));
+            }
+        }
+    }
+
     /// A level deck of `length`, with proportions that read as a bridge: a
     /// quarter as wide and an eighth as thick, within the limits.
     pub fn spanning(length: i32) -> Self {
@@ -116,7 +159,16 @@ impl SpanSpec {
         let (e_bot_l, e_bot_r) = (corner(hx, b1, -hz), corner(hx, b1, hz));
         let centre = [0.0, f64::from(t0 + t1 + b0 + b1) / 4.0, 0.0];
         let face = |ring: [[i32; 3]; 4], slot: u8| {
-            MeshFace::new(&outward(ring.to_vec(), centre), slot, texel, false)
+            // The column mapping uses elevation for V, collapsing a level
+            // deck to one line. Anchor the deck at its start corner so
+            // adjoining whole-sector spans share tile boundaries.
+            let map = |p: [i32; 3]| match slot {
+                SLOT_TOP | SLOT_UNDERSIDE => {
+                    [(p[2] + hz) / UNITS_PER_TEXEL, (p[0] + hx) / UNITS_PER_TEXEL]
+                }
+                _ => texel(p),
+            };
+            MeshFace::new(&outward(ring.to_vec(), centre), slot, map, false)
         };
         let faces = vec![
             face([s_top_l, s_top_r, e_top_r, e_top_l], SLOT_TOP),
@@ -157,6 +209,55 @@ mod tests {
             u[2] * v[0] - u[0] * v[2],
             u[0] * v[1] - u[1] * v[0],
         ]
+    }
+
+    #[test]
+    fn deck_tiles_share_edges_and_keep_one_slab() {
+        for rise in [-256, 0, 256] {
+            let spec = SpanSpec {
+                length: 2048,
+                width: 5120,
+                thickness: 512,
+                rise,
+            };
+            let mut built = spec.build().unwrap();
+            spec.tile_tread(&mut built);
+            let top: Vec<_> = built.faces.iter().filter(|f| f.slot == SLOT_TOP).collect();
+            assert_eq!(top.len(), 10);
+            assert_eq!(built.proxies.len(), 1);
+            for (i, f) in top.iter().enumerate() {
+                assert!(normal(f)[1] > 0);
+                assert_eq!(f.texels[2][0] - f.texels[0][0], 32);
+                assert_eq!(f.texels[2][1] - f.texels[0][1], 32);
+                if i < 5 {
+                    assert_eq!(f.pts[2], top[i + 5].pts[1]);
+                    assert_eq!(f.texels[3], top[i + 5].texels[0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crosscut_treads_tile_across_both_axes_independent_of_rise() {
+        for rise in [0, 256, -256] {
+            let built = SpanSpec {
+                length: 2048,
+                width: 5120,
+                thickness: 512,
+                rise,
+            }
+            .build()
+            .unwrap();
+            for face in &built.faces {
+                if face.slot == SLOT_SIDES {
+                    assert_eq!(face.texels, face.pts.map(texel));
+                } else {
+                    let mut uv = face.texels;
+                    uv.sort_unstable();
+                    assert_eq!(uv, [[0, 0], [0, 64], [160, 0], [160, 64]]);
+                }
+            }
+        }
     }
 
     #[test]

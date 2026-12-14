@@ -43,11 +43,28 @@ const _: () = assert!(
     "VRAM layout: framebuffer, CLUT band and texture pages overlap",
 );
 
+// The broken crown uses the same opaque 64x64 indexed basalt as the vault.
+// Leave authored IDs alone even if a custom project uses this high number.
+const BASALT_ID: AssetId = AssetId(0xffe1);
+const BASALT: &[u8] = include_bytes!("arch-basalt.psxt");
+pub(super) fn arch_basalt() -> Option<VramSlot> {
+    if ASSETS.iter().any(|a| a.id == BASALT_ID) {
+        return None;
+    }
+    ensure_room_texture_uploaded(BASALT_ID, BASALT)
+}
+
 /// The upload queue's byte source by AssetId (the crate's
 /// `resolve_upload_bytes` rule over this example's cooked tables and
 /// arena-owned UI cache): queued jobs re-resolve per step instead of
 /// retaining `&'static` slices, so the crate contract is plain borrows.
 fn upload_bytes_for(asset_id: AssetId) -> Option<&'static [u8]> {
+    if asset_id == BASALT_ID && !ASSETS.iter().any(|a| a.id == BASALT_ID) {
+        return Some(BASALT);
+    }
+
+    #[cfg(feature = "camera-pose-log")]
+    crate::debug_runtime::debug_log_texture_request(asset_id.0);
     #[cfg(feature = "cd-stream-bench")]
     {
         // A level texture streamed off the disc lives in the session-resident
@@ -210,17 +227,17 @@ pub(super) fn upload_particle_texture() -> Option<TextureMaterial> {
 
 /// Upload the stance HUD's atlas and palettes (see `VramRuntime::upload_stance_hud`) and say where
 /// they are, or `None` when VRAM has no room for them.
-pub(super) fn upload_stance_hud() -> Option<crate::hud_packets::HudVram> {
+pub(super) fn upload_stance_hud() -> Option<crate::cockpit::HudVram> {
     use psx_game_runtime::vram::STANCE_HUD_BLOCK;
-    let mut clut_words = [0u16; crate::hud_sprites::CLUT_COUNT];
+    let mut clut_words = [0u16; crate::cockpit::CLUT_COUNT];
     let page = vram_arena().upload_stance_hud(
-        &crate::hud_sprites::ATLAS,
-        crate::hud_sprites::ATLAS_HW_W as u16,
-        crate::hud_sprites::ATLAS_H as u16,
-        &crate::hud_sprites::CLUTS,
+        &crate::cockpit::ATLAS,
+        crate::cockpit::ATLAS_HW_W as u16,
+        crate::cockpit::ATLAS_H as u16,
+        &crate::cockpit::CLUTS,
         &mut clut_words,
     )?;
-    Some(crate::hud_packets::HudVram {
+    Some(crate::cockpit::HudVram {
         page,
         // The effects quadrant is the lower right of the page, and the atlas is in a block of it.
         atlas_u: (128 + STANCE_HUD_BLOCK.0) as u8,
@@ -339,6 +356,7 @@ pub(super) fn release_gameplay_vram() {
         #[cfg(feature = "far-cards")]
         (*core::ptr::addr_of_mut!(CARDS))
             .release_all(&mut psx_game_runtime::grid_stream::DiscTransport);
+        PANEL_WAIT_TICKS = 0;
         if let Some(panels) = (*core::ptr::addr_of_mut!(PANELS)).first_mut() {
             panels.release_all(&mut psx_game_runtime::grid_stream::DiscTransport);
         }
@@ -564,7 +582,13 @@ pub(super) fn card_bands() -> [psx_grid::render::CardBand; psx_grid::render::OUT
 /// texture-page word of its first page; `None` until the sky is resident.
 #[cfg(feature = "cd-stream-bench")]
 pub(super) fn card_atlas() -> Option<((u16, u16), u16)> {
-    let key = chunk_sky_key()?;
+    let Some(key) = chunk_sky_key() else {
+        return if has_cards() {
+            vram_arena().reserve_card_atlas()
+        } else {
+            None
+        };
+    };
     let slot = vram_arena()
         .find_sky_texture_vram_slot(SkyTextureKind::Cube, key)
         .filter(|slot| slot.ready)?;
@@ -574,6 +598,8 @@ pub(super) fn card_atlas() -> Option<((u16, u16), u16)> {
 /// Ticks the loading screen waits for the panels of the eye the level starts at.
 #[cfg(feature = "cd-stream-bench")]
 const PANELS_LOADING_TICKS: u32 = 900;
+#[cfg(feature = "cd-stream-bench")]
+static mut PANEL_WAIT_TICKS: u32 = 0;
 
 /// Loading screen: put the tiles that have landed into VRAM straight away (the frame list that
 /// carries them in the game is not running yet) and say whether every picture of the first eye is
@@ -582,12 +608,18 @@ const PANELS_LOADING_TICKS: u32 = 900;
 #[cfg(feature = "cd-stream-bench")]
 pub(super) fn panels_loaded() -> bool {
     use psx_grid::render::SLOT_BYTES;
-    static mut WAITED: u32 = 0;
     if !has_panels() {
         return true;
     }
+    // Count from world readiness even when fragmentation prevents a
+    // contiguous atlas reservation. Release resets the next load.
+    // SAFETY: only the guest loading loop and teardown access this value.
+    let expired = unsafe {
+        PANEL_WAIT_TICKS = PANEL_WAIT_TICKS.saturating_add(1);
+        PANEL_WAIT_TICKS > PANELS_LOADING_TICKS
+    };
     let Some((origin, _)) = card_atlas() else {
-        return false;
+        return expired;
     };
     let second = panel_atlas_origin();
     // SAFETY: single-threaded guest; see `step_panels`.
@@ -629,17 +661,12 @@ pub(super) fn panels_loaded() -> bool {
         }
         stream.applied(&uploads[..count]);
     }
-    // SAFETY: single-threaded guest.
-    unsafe {
-        let waited = &mut *core::ptr::addr_of_mut!(WAITED);
-        *waited += 1;
-        stream.eye_loaded() || *waited > PANELS_LOADING_TICKS
-    }
+    stream.eye_loaded() || expired
 }
 
 /// A second atlas for the far panels' tiles, as large as the sky's, from VRAM nothing else
 /// uses: its top-left pixel and first texture-page word. The allocator is asked once a
-/// gameplay; with no six pages in a row to give, the panels keep to the sky atlas's slots.
+/// gameplay; with no four pages in a row to give, the panels keep to the sky atlas's slots.
 #[cfg(feature = "cd-stream-bench")]
 pub(super) fn panel_atlas() -> Option<((u16, u16), u16)> {
     card_atlas()?;
@@ -1115,4 +1142,23 @@ pub(super) fn note_panel_draw(frame: &psx_grid::render::GridFrame) {
     sums[3] += u32::from(frame.lod_quads);
     sums[4] += u32::from(frame.robust_quads);
     sums[5] += 1;
+}
+
+#[cfg(feature = "cd-stream-bench")]
+pub(super) fn preload_arch_basalt() {
+    if !ASSETS.iter().any(|a| a.id == BASALT_ID)
+        && ENTITIES
+            .iter()
+            .any(|e| e.kind == psx_level::EntityKind::HookPoint)
+    {
+        // After authored textures, while the loading screen owns the GPU.
+        // Two passes cover pixels then palette. Retain lazy fallback if full.
+        let _ = ensure_room_texture_uploaded(BASALT_ID, BASALT);
+        for _ in 0..2 {
+            if !vram_arena().pending_room_texture_upload(BASALT_ID) {
+                break;
+            }
+            vram_arena().step_uploads(64, &upload_bytes_for);
+        }
+    }
 }

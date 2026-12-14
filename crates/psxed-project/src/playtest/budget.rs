@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::path::Path;
 
-#[cfg(test)]
 use psx_engine::PRIMITIVE_PACKET_SLOT_WORDS;
 
 use super::{
@@ -19,21 +18,22 @@ pub const PLAYTEST_PACKET_LIMIT: usize = 1536;
 /// Largest packet arena the runtime may be asked to instantiate. Content
 /// whose envelope exceeds this must be restructured, not silently degraded.
 pub const PLAYTEST_PACKET_CAPACITY_CEILING: usize = 4096;
-/// The runtime keeps a bounded packet arena at this size. The world renderer
-/// writes its packets straight into it and, with the whole topology and
-/// collision image resident, cannot afford a larger scratch on a 2 MB machine;
-/// it degrades by dropping over-cap geometry instead of failing to link.
-pub const PLAYTEST_WORLD_PACKET_CAPACITY_CEILING: usize = PLAYTEST_PACKET_LIMIT;
+/// Upper bound on a grid world's shared arena. Each level's room pool
+/// and heap requirements further constrain this at cook time.
+pub const PLAYTEST_WORLD_PACKET_CAPACITY_CEILING: usize = PLAYTEST_PACKET_CAPACITY_CEILING;
+pub(super) const SLOT_BYTES: usize = PRIMITIVE_PACKET_SLOT_WORDS * size_of::<u32>();
+const PACKET_STEP: usize = 64;
 
 /// Per-project primitive arena capacity for a cooked packet envelope:
 /// the envelope rounded up to a 64-packet step, floored at the baseline
 /// arena and capped at the runtime ceiling.
 pub const fn derived_packet_capacity(envelope_packets: usize) -> usize {
-    let rounded = envelope_packets.div_ceil(64) * 64;
+    if envelope_packets >= PLAYTEST_PACKET_CAPACITY_CEILING {
+        return PLAYTEST_PACKET_CAPACITY_CEILING;
+    }
+    let rounded = envelope_packets.div_ceil(PACKET_STEP) * PACKET_STEP;
     if rounded < PLAYTEST_PACKET_LIMIT {
         PLAYTEST_PACKET_LIMIT
-    } else if rounded > PLAYTEST_PACKET_CAPACITY_CEILING {
-        PLAYTEST_PACKET_CAPACITY_CEILING
     } else {
         rounded
     }
@@ -301,8 +301,7 @@ pub fn cooked_playtest_budgets(
         .saturating_add(usize::from(world_bytes != 0));
     let vram_asset_slots = texture_assets.len();
     let packet_count = cooked_packet_count(package);
-    let packet_limit =
-        derived_packet_capacity(packet_count).min(PLAYTEST_WORLD_PACKET_CAPACITY_CEILING);
+    let packet_limit = cooked_manifest_packet_capacity(package);
     let mut report = PlaytestBudgetReport {
         stage: PlaytestBudgetStage::Cooked,
         world_faces: world.faces,
@@ -340,8 +339,30 @@ fn cooked_packet_count(package: &PlaytestPackage) -> usize {
 /// Per-project primitive arena capacity the generated manifest publishes for
 /// this cooked package.
 pub fn cooked_manifest_packet_capacity(package: &PlaytestPackage) -> usize {
-    derived_packet_capacity(cooked_packet_count(package))
+    // Both directions of the paired arena share these slots. When full,
+    // one direction can truncate the foreground and the other the far end.
+    // The largest room is a sizing hint, not a minimum: culling, multiple
+    // visible rooms and subdivision all change the emitted packet count.
+    // Splitting a sightline into streaming cells must not shrink the arena
+    // to one cell. Reserve for the eye room and up to two visible neighbours,
+    // bounded by the actual geometry and the available resident set.
+    let world = &package.world_geometry;
+    let visible = world
+        .max_room_surfaces
+        .saturating_mul(world.pool.peak_rooms.clamp(1, 3))
+        .min(world.faces.max(world.max_room_surfaces));
+    let demand = visible.saturating_add(cooked_packet_count(package));
+    if demand <= PLAYTEST_PACKET_LIMIT {
+        return PLAYTEST_PACKET_LIMIT;
+    }
+    grid_packet_capacity(demand, super::heap_budget::packet_headroom_bytes(package))
+}
+
+fn grid_packet_capacity(demand: usize, spare_bytes: usize) -> usize {
+    let steps = spare_bytes / (SLOT_BYTES * PACKET_STEP);
+    derived_packet_capacity(demand)
         .min(PLAYTEST_WORLD_PACKET_CAPACITY_CEILING)
+        .min(PLAYTEST_PACKET_LIMIT + steps * PACKET_STEP)
 }
 
 fn authored_texture_paths(project: &ProjectDocument) -> BTreeSet<String> {
@@ -655,6 +676,22 @@ mod tests {
             PLAYTEST_PACKET_CAPACITY_CEILING
         );
         assert_eq!(PRIMITIVE_PACKET_SLOT_WORDS, 14);
+    }
+
+    #[test]
+    fn grid_arena_grows_in_whole_steps_only_when_they_fit() {
+        let step = SLOT_BYTES * PACKET_STEP;
+        assert_eq!(grid_packet_capacity(10, usize::MAX), PLAYTEST_PACKET_LIMIT);
+        assert_eq!(grid_packet_capacity(5500, step - 1), PLAYTEST_PACKET_LIMIT);
+        assert_eq!(
+            grid_packet_capacity(5500, step),
+            PLAYTEST_PACKET_LIMIT + PACKET_STEP
+        );
+        assert_eq!(grid_packet_capacity(1601, 10 * step), 1664);
+        assert_eq!(
+            grid_packet_capacity(usize::MAX, usize::MAX),
+            PLAYTEST_PACKET_CAPACITY_CEILING
+        );
     }
 
     /// A resident payload as the cook emits it: model clips carry

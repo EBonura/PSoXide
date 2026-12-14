@@ -603,6 +603,7 @@ impl Playtest {
         }
         if persistent_assets_arena().ready() && !self.runtime_models_loaded {
             self.load_runtime_models();
+            crate::vram_runtime::preload_arch_basalt();
             self.runtime_models_loaded = true;
         }
         self.runtime_models_loaded
@@ -965,6 +966,15 @@ impl Playtest {
                 // the resolver reads exactly two speeds because of it. Hand it
                 // those two numbers instead of a retuned copy of the record.
                 let blend = self.player_anim_blend(ctx.sim_tick);
+                // Stride does not use a start-up action. Its disposable
+                // project binds the short walking cycle in that spare slot.
+                #[cfg(feature = "aletha-stride")]
+                let blend = blend.map(|mut fade| {
+                    if fade.from == PlayerAnim::Walk && self.stride.walk_weight >= 2048 {
+                        fade.from = PlayerAnim::WalkWindup;
+                    }
+                    fade
+                });
                 let modifiers = self.vitality_modifiers();
                 let speeds = mr::PlayerActionSpeeds {
                     action_q8: live_action_speed_q8(modifiers, character, self.body.state),
@@ -973,6 +983,12 @@ impl Playtest {
                     }),
                 };
                 let clip_local = character.clip_for(self.body.state);
+                #[cfg(feature = "aletha-stride")]
+                let clip_local = if self.body.state == PlayerAnim::Walk && self.stride.walk_weight == 4096 {
+                    character.action_clip(CharacterAnimationAction::WalkWindup).unwrap_or(clip_local)
+                } else {
+                    clip_local
+                };
                 // The clip's first-frame root is constant for the clip, and
                 // sampling it was a whole pose decode per tick. Last tick's
                 // snapshot already carries it; reuse it while the same clip of
@@ -986,7 +1002,16 @@ impl Playtest {
                             && previous.model().index == character.model
                     })
                     .and_then(|previous| previous.clip_first_root_xz());
-                mr::resolve_player_actor_pose(
+                // Distance advances only on a successful step. On release
+                // it holds the final contact, including its fractional key.
+                #[cfg(feature = "aletha-stride")]
+                let outgoing = blend.and_then(|fade| {
+                    matches!(fade.from, PlayerAnim::Walk | PlayerAnim::WalkWindup | PlayerAnim::Run)
+                        .then_some(self.stride.phase as u16)
+                });
+                #[cfg(not(feature = "aletha-stride"))]
+                let outgoing = None;
+                mr::resolve_player_actor_pose_with_cycle(
                     model_tables(),
                     character,
                     &self.models,
@@ -1003,10 +1028,31 @@ impl Playtest {
                     cached_clip_first_root_xz,
                     ctx.sim_tick,
                     ctx.video_hz,
+                    outgoing,
                 )
             }
             None => None,
         };
+
+        // These two clips are authored in place with a constant floor anchor.
+        // Retain sub-frame distance through pose sampling instead of rounding
+        // the stride to an integer simulation tick and back to a clip phase.
+        #[cfg(feature = "aletha-stride")]
+        if matches!(self.body.state, PlayerAnim::Walk | PlayerAnim::Run) {
+            if let Some(player) = self.player_actor_pose.as_mut() {
+                player.set_cycle_q12(self.stride.phase as u16);
+                if self.body.state == PlayerAnim::Walk && (1..4096).contains(&self.stride.walk_weight) {
+                    if let Some(walk) = self.character.as_ref()
+                        .and_then(|c| c.action_clip(CharacterAnimationAction::WalkWindup).to_option())
+                        .and_then(|clip| player.model().clip(&self.clips, clip))
+                    {
+                        player.set_joint_layer(
+                            walk, player.pose().phase_q12(), u32::MAX, 4096 - self.stride.walk_weight,
+                        );
+                    }
+                }
+            }
+        }
 
         // Keep Aletha's authored legs running while the cannon plays its own
         // upper-body shot. This retained pose also owns muzzle/hurtbox sampling.
@@ -1035,17 +1081,23 @@ impl Playtest {
                             self.player_action_speed_q8(&c, PlayerAnim::RangedAttack),
                             c.action_frame_range(CharacterAnimationAction::RangedAttack),
                         );
-                        self.player_actor_pose = Some(
-                            pose.with_pose(pose.pose().with_joint_layer(fire, phase, upper_body)),
-                        );
+                        if let Some(player) = self.player_actor_pose.as_mut() {
+                            player.set_joint_layer(fire, phase, upper_body, 0);
+                        }
                     }
                 }
             }
         }
 
-        // Only a body hanging from an arch is posed differently; every other
-        // tick would copy the whole snapshot through the call for nothing.
-        if self.hook_attached.is_some() {
+        #[cfg(feature = "aletha-stride")]
+        self.articulate(ctx.sim_tick);
+
+        // Retain the grip through the first few ticks of letting go.
+        if self.hook_attached.is_some()
+            || (self.fall_from_arch
+                && self.body.state == PlayerAnim::Fall
+                && ctx.sim_tick.as_u32().wrapping_sub(self.body.start.as_u32()) < 12)
+        {
             self.player_actor_pose = self
                 .player_actor_pose
                 .map(|pose| self.arch_player_pose(pose, ctx.sim_tick));
@@ -1054,6 +1106,49 @@ impl Playtest {
         // Where rendering samples the phase is where it is worth measuring:
         // this is the number that says which cooked frame is on screen.
         if let Some(pose) = self.player_actor_pose.as_ref() {
+            #[cfg(feature = "aletha-motion")]
+            self.player_dash_assembly.observe_quickstep(pose);
+            #[cfg(all(feature = "camera-pose-log", feature = "aletha-stride"))]
+            if let Some(fade) = pose.pose().blends().crossfade {
+                let body = pose.pose();
+                if let (Some(left), Some(right)) = (
+                    body.joint_world_point(3, [162, -1754, 17]),
+                    body.joint_world_point(6, [-162, -1754, 17]),
+                ) {
+                    crate::debug_runtime::debug_log_transfer([
+                        ctx.sim_tick.as_u32() as i32,
+                        self.body.state.action().to_index() as i32,
+                        i32::from(fade.alpha_q12),
+                        self.stride.phase as i32,
+                        left.z - player.z, right.z - player.z,
+                    ]);
+                }
+            }
+            #[cfg(all(feature = "camera-pose-log", feature = "aletha-motion"))]
+            if matches!(self.body.state, PlayerAnim::Walk | PlayerAnim::Run) {
+                // Bind vertices 58 and 80 of aletha-cleft after the grid cook.
+                let body = pose.pose();
+                if let (Some(left), Some(right)) = (
+                    body.joint_world_point(3, [162, -1754, 17]),
+                    body.joint_world_point(6, [-162, -1754, 17]),
+                ) {
+                    crate::debug_runtime::debug_log_stride([
+                        ctx.sim_tick.as_u32() as i32,
+                        i32::from(self.body.state == PlayerAnim::Run),
+                        body.phase_q12() as i32,
+                        player.x,
+                        player.y,
+                        player.z,
+                        left.x,
+                        left.y,
+                        left.z,
+                        right.x,
+                        right.y,
+                        right.z,
+                    ]);
+                }
+            }
+            #[cfg(not(feature = "aletha-motion"))]
             self.player_dash_assembly.observe(pose);
             if let Some(character) = self.character.as_ref() {
                 self.player_scarf.tick(
@@ -1158,6 +1253,10 @@ impl Playtest {
                     &self.clips,
                     ctx.video_hz,
                 );
+            }
+            #[cfg(feature = "aletha-stride")]
+            if let Some((entity, _)) = owner {
+                self.articulate_enemy(index, entity, ctx.sim_tick);
             }
             self.enemy_swing_sound(index);
         }

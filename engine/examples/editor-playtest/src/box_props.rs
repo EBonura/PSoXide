@@ -62,10 +62,28 @@ impl Playtest {
         &self,
         out: &mut S,
     ) -> Option<usize> {
-        let mut count = self.box_props.collect_collision_blockers_checked_into(
+        self.collect_prop_blockers_for(out, None)
+    }
+
+    pub(super) fn collect_prop_blockers_for<S: BoundedSink<CharacterCollisionAabb>>(
+        &self,
+        out: &mut S,
+        feet: Option<i32>,
+    ) -> Option<usize> {
+        let mut count = self.box_props.collect_collision_blockers_filtered(
             BOX_PROPS.as_slice(),
             self.room_index,
             out,
+            |index, max| {
+                // Ordinary boxes have a step-height buffer. Do not let it
+                // trap a rider standing on (or stepping off) a deck.
+                !feet.is_some_and(|y| {
+                    y >= max.y
+                        && LOGIC.iter().any(|r| {
+                            r.kind == psx_level::logic_kind::LIFT && usize::from(r.link) == index
+                        })
+                })
+            },
         )?;
         count += psx_game_runtime::arch_props::collect_arch_prop_collision_blockers_checked_into(
             ARCH_PROPS.as_slice(),

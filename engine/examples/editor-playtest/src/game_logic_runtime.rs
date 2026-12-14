@@ -823,6 +823,20 @@ impl Playtest {
             if stats.hits.saturating_add(stats.parries) == 0 && swing.crit {
                 self.duel_log_fighter_event(ctx, swing.attacker, duel::DUEL_EVENT_CRIT);
             }
+            // A plate raised against bolts exposes a seam to the blade.
+            #[cfg(feature = "stance-exchange")]
+            let exploit = swing.attacker == RuntimeGameEntities::ACTOR_SLOT
+                && lock_ring::guarded(
+                    self.bolt_guard,
+                    slot,
+                    self.gameplay_tick(ctx.sim_tick).as_u32(),
+                );
+            #[cfg(feature = "stance-exchange")]
+            let damage = if exploit {
+                damage.saturating_add(damage / 2)
+            } else {
+                damage
+            };
             let strike = Strike {
                 attacker: self.fighter_id(swing.attacker),
                 kind: HitKind::Melee,
@@ -833,6 +847,10 @@ impl Playtest {
             };
             let outcome =
                 self.land_on_fighter(ctx, slot, strike, Some(swing.position), swing.heavy);
+            #[cfg(feature = "stance-exchange")]
+            if exploit && outcome.connected && !outcome.parried {
+                self.bolt_guard = None;
+            }
             stats.parries = stats.parries.saturating_add(u16::from(outcome.parried));
             stats.hits = stats.hits.saturating_add(u16::from(outcome.connected));
             stats.staggers = stats.staggers.saturating_add(u16::from(outcome.staggered));
@@ -1024,7 +1042,35 @@ impl Playtest {
         if !outcome.connected {
             return outcome;
         }
+        // A committed hit earns a voluntary return. A bolt still in flight
+        // after changing stance must never refund the new stance.
+        #[cfg(feature = "stance-exchange")]
+        if attacker == Some(actor) && victim != actor {
+            let stance = &mut self.game_entities.actor_mut().stance;
+            let earned = match strike.kind {
+                HitKind::Melee => stance.active() == VitalityChannelId::One,
+                HitKind::Projectile => stance.active() == VitalityChannelId::Two,
+                _ => false,
+            };
+            if earned && stance.swap_cooldown() > 0 {
+                stance.clear_cooldown();
+                self.queue_gameplay_sfx(LevelGameplaySfxEvent::StanceSwapReady);
+                telemetry::debug_log("exchange:ready");
+            }
+            #[cfg(feature = "camera-pose-log")]
+            telemetry::debug_log(if strike.kind == HitKind::Projectile {
+                "exchange:shot-hit"
+            } else if heavy {
+                "exchange:heavy-hit"
+            } else {
+                "exchange:light-hit"
+            });
+        }
         if strike.kind == HitKind::Projectile && opening && outcome.staggered {
+            if attacker == Some(actor) && victim != actor {
+                crate::stance_hud::hud().last_interrupt =
+                    Some((victim, self.gameplay_tick(ctx.sim_tick).as_u32()));
+            }
             telemetry::debug_log("flow:shot-interrupt");
             self.duel_log_flow(ctx, u32::from(victim == actor));
         }
@@ -1354,6 +1400,37 @@ impl Playtest {
                     crit,
                 )
             };
+            #[cfg(feature = "stance-exchange")]
+            if attacker == CombatantId::PLAYER && victim != RuntimeGameEntities::ACTOR_SLOT {
+                let now = self.gameplay_tick(ctx.sim_tick).as_u32();
+                let mut bolt = strike;
+                let open = self
+                    .game_entities
+                    .shot_opening(GAME_ENTITIES.as_slice(), victim);
+                // Keep the flank and interrupt window open. Use the incoming
+                // bolt, not Aletha's position after she fired.
+                let yaw = Angle::from_q12(self.game_entities.yaw(victim) as u16);
+                let [x, _, z] = impact.velocity;
+                let front = -(yaw.sin().mul_i32(x) + yaw.cos().mul_i32(z));
+                let across = yaw.cos().mul_i32(x) - yaw.sin().mul_i32(z);
+                let glance = !open
+                    && !crit
+                    && front > across.abs()
+                    && lock_ring::guarded(self.bolt_guard, victim, now);
+                if glance {
+                    bolt.damage = (bolt.damage / 4).max(1);
+                    bolt.poise = 0;
+                }
+                let outcome = self.land_on_fighter(ctx, victim, bolt, None, false);
+                if outcome.connected && !outcome.parried && !glance {
+                    self.bolt_guard = if open || outcome.died {
+                        None
+                    } else {
+                        Some((victim, now))
+                    };
+                }
+                continue;
+            }
             self.land_on_fighter(ctx, victim, strike, None, false);
         }
     }

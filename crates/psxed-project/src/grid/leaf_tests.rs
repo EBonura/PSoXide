@@ -208,13 +208,28 @@ fn leaves_must_be_inside_the_room_and_disjoint() {
 
 #[test]
 fn translating_a_room_moves_the_origin_and_every_leaf_together() {
+    use super::overrides::{Axis, EdgeKey};
     let mut room = GridRoom::new("r", 3, 1);
     room.origin = [2, 2];
     room.sector_or_insert(1, 0)
         .unwrap()
         .set_ground_floor(Some(GridSurface::flat(64, None)));
     let before = room.sector(1, 0).cloned();
+    let trim = EdgeKey {
+        x: 12,
+        z: 8,
+        axis: Axis::Z,
+        len: 2,
+    };
+    room.edge_overrides.edit(trim, |v| v.hidden = true);
     assert!(room.translate([5, -3]));
+    assert!(room.edge_overrides.get(&trim).is_none());
+    let shifted = EdgeKey {
+        x: 32,
+        z: -4,
+        ..trim
+    };
+    assert!(room.edge_overrides.get(&shifted).unwrap().hidden);
     assert_eq!(room.origin, [7, -1]);
     assert_eq!(
         room.sector(1, 0).cloned(),

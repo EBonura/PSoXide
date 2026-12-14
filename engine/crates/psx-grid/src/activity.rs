@@ -63,7 +63,14 @@ impl RoomActivity {
                 WalkSet::sharing(level, scratch.clone()),
                 WalkSet::sharing(level, scratch),
             ],
-            draw_radius: radius(level.header.draw_far),
+            // A whole-resident flood falls back to this portal walk. Its
+            // header still carries the cook's near radius, even though the
+            // stream window no longer cuts off the world at that distance.
+            draw_radius: if level.budget_flood().is_some_and(|h| h.pool_cap_pages == 0) {
+                UNBOUNDED
+            } else {
+                radius(level.header.draw_far)
+            },
             active_radius: radius(level.header.active_radius),
             tolerance: s.max(1),
             ring: level.ring_stream(),

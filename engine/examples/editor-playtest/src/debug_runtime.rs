@@ -167,11 +167,85 @@ pub(super) fn debug_log_aim_camera(values: [i32; 14]) {
     line.emit();
 }
 
+#[cfg(all(feature = "camera-pose-log", feature = "aletha-stride"))]
+pub(super) fn debug_log_balance(values: [i32; 6]) {
+    debug_log_motion("balance,", values);
+}
+
+#[cfg(all(feature = "camera-pose-log", feature = "aletha-stride"))]
+fn debug_log_motion(label: &'static str, values: [i32; 6]) {
+    let mut line = DebugLogLine::new(label);
+    for value in values {
+        line.push_i32(value);
+        line.push_byte(b',');
+    }
+    line.emit();
+}
+
+#[cfg(all(feature = "camera-pose-log", feature = "aletha-stride"))]
+pub(super) fn debug_log_transfer(values: [i32; 6]) {
+    debug_log_motion("transfer,", values);
+}
+
+/// Toe positions from the retained gameplay pose, including clip compression.
+#[cfg(all(feature = "camera-pose-log", feature = "aletha-motion"))]
+pub(super) fn debug_log_stride(values: [i32; 12]) {
+    let mut line = DebugLogLine::new("stride,");
+    for value in values {
+        line.push_i32(value);
+        line.push_byte(b',');
+    }
+    line.emit();
+}
+
+#[cfg(all(feature = "camera-pose-log", feature = "aletha-stride"))]
+pub(super) fn debug_log_bends(tick: u32, actor: i32, action: i32, turns: [i16; 6]) {
+    let mut line = DebugLogLine::new("bends,");
+    for n in [tick as i32, actor, action]
+        .into_iter()
+        .chain(turns.map(i32::from))
+    {
+        line.push_i32(n);
+        line.push_byte(b',');
+    }
+    line.emit();
+}
+
 /// Per-update follow-camera pose: the exact eye, focus, orbit, boom and lift
 /// values that explain what the camera did on a tape tick.
 #[cfg(feature = "camera-pose-log")]
-pub(super) fn debug_log_camera_pose(values: [i32; 21]) {
+pub(super) fn debug_log_camera_pose(values: [i32; 22]) {
     let mut line = DebugLogLine::new("camera-pose,");
+    for value in values {
+        line.push_i32(value);
+        line.push_byte(b',');
+    }
+    line.emit();
+}
+
+#[cfg(feature = "camera-pose-log")]
+pub(super) fn debug_log_arch(values: [i32; 6]) {
+    let mut line = DebugLogLine::new("arch-aim,");
+    for value in values {
+        line.push_i32(value);
+        line.push_byte(b',');
+    }
+    line.emit();
+}
+
+/// Texture source resolutions, including queued pixel and palette transfers.
+/// A request can service multiple rows and is not a count of GPU transfers.
+#[cfg(feature = "camera-pose-log")]
+pub(super) fn debug_log_texture_request(asset: u16) {
+    let mut line = DebugLogLine::new("queue-asset,");
+    line.push_i32(i32::from(asset));
+    line.emit();
+}
+
+/// Per-render geometry costs paired with the last camera-pose tick.
+#[cfg(feature = "camera-pose-log")]
+pub(super) fn debug_log_grid_draw(tag: &'static str, values: [i32; 10]) {
+    let mut line = DebugLogLine::new(tag);
     for value in values {
         line.push_i32(value);
         line.push_byte(b',');

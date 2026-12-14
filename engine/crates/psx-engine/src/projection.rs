@@ -73,7 +73,13 @@ pub fn triangle_outside_common_plane(points: [[i32; 2]; 3], bounds: ScreenClipBo
 /// authorizes rejection or a change in tessellation.
 #[inline(always)]
 pub fn gpu_extent_box_code(screen: [i16; 2]) -> u32 {
-    (((screen[0] as i32 + 352) as u32) & !1023) | (((screen[1] as i32 + 136) as u32) & !511)
+    // The GTE already returns both screen coordinates in one word. Flip
+    // X's sign bit so the interval crosses no wrap at zero, then subtract
+    // both lower bounds together. A borrow into Y only happens for X below
+    // the left edge, where the low half alone forces a nonzero result.
+    let xy = u32::from(screen[0] as u16) | (u32::from(screen[1] as u16) << 16);
+    const LOWER: u32 = ((-136i16 as u32) << 16) | (32768 - 352);
+    (xy ^ 0x8000).wrapping_sub(LOWER) & 0xfe00_fc00
 }
 
 /// Pack five signed half-space distances into an outcode.
@@ -92,6 +98,21 @@ pub fn half_space_outcode5(distances: [i32; 5]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_borrow_cannot_hide_a_vertical_overflow() {
+        // X below the rectangle borrows from Y in the packed subtraction.
+        // Check the wrap and both edges of each half against independent tests.
+        for y in [i16::MIN, -137, -136, -135, 374, 375, 376, i16::MAX] {
+            for x in i16::MIN..=i16::MAX {
+                assert_eq!(
+                    gpu_extent_box_code([x, y]) == 0,
+                    (-352..=671).contains(&x) && (-136..=375).contains(&y),
+                    "x={x}, y={y}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn extent_box_proof_covers_exactly_the_safe_rectangle() {

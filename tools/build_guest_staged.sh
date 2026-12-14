@@ -346,6 +346,18 @@ rm -f "$staged_manifest"
 
 mkdir -p "$GUEST_CARGO_HOME"
 cd "$STAGE/$GUEST_DIR"
+# Cargo caches a binary per set of features, but lld writes one shared
+# side map. A -> B -> A can restore A's binary without relinking, leaving
+# B's map for the hazard, stack and placement checks. Invalidate just the
+# staged guest crate when the link request changes. Keep the marker outside
+# the mirrored sources and publish it only after a successful proof.
+request="$STAGE/guest-link.request"
+previous="$STAGE/guest-link.proven"
+printf '%s\0' "$RUSTFLAGS_VALUE" "$@" > "$request"
+if [ ! -s "$GUEST_MAP" ] || ! cmp -s "$previous" "$request"; then
+    touch src/main.rs
+fi
+: > "$previous"
 # One link of the guest; the ordering file in $link_order when it is set.
 link_order=""
 link_guest() {
@@ -417,6 +429,7 @@ if [ -n "$LAYOUT" ]; then
     fi
 fi
 gate_receipt "$staged_exe" "$@"
+mv "$request" "$previous"
 mkdir -p "$ROOT/$(dirname "$EXE_RELATIVE")"
 cp "$staged_exe" "$ROOT/$EXE_RELATIVE"
 echo "[guest-build] canonical stage $STAGE"

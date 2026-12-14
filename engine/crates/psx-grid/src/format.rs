@@ -996,6 +996,23 @@ pub const QUAD_PLANE: u8 = 1 << 6;
 /// Quad flag: a merged LOD quad stands in for this quad at far range.
 pub const QUAD_LOD_COVERED: u8 = 1 << 7;
 
+/// Lower bounds for face hints in flags2 bit order. Each pair of bits
+/// in the high byte of RoomHeader.flags raises one threshold within
+/// its original interval. Older readers use the lower, safe bounds.
+#[inline]
+pub fn face_bands(lo: i32, hi: i32, flags: u16) -> [i32; 5] {
+    let step = (hi - lo) / 8;
+    let bits = i32::from(flags >> 8);
+    let base = lo + 3 * step;
+    [
+        lo + 2 * step + (step * (bits & 3) >> 2),
+        base + (step * ((bits >> 2) & 3) >> 3),
+        lo + 4 * step + (step * ((bits >> 4) & 3) >> 2),
+        lo + 5 * step + (step * (bits >> 6) >> 2),
+        base + (step + 1) / 2,
+    ]
+}
+
 /// [`Quad::flags2`] bit: the primitive repeats its texture through the
 /// material's GP0(E2) window. Its UVs are raw texture coordinates (the
 /// material's page-local origin is not added), up to four tiles per axis.
@@ -1003,8 +1020,13 @@ pub const QUAD2_REPEAT: u8 = 1;
 /// [`Quad::flags2`] bit: listed in several cells (reserved for the cook
 /// merge; no writer sets it yet).
 pub const QUAD2_MULTI: u8 = 1 << 1;
+/// Optional height hint for cell faces. Bit k (2 through 5) guarantees all
+/// corners lie in the cell footprint and at or above min_y + k * step,
+/// where step is the room height divided by eight, rounded down.
+/// Bit 6 places the same bound halfway between bands 3 and 4, rounded up.
+pub const QUAD2_HEIGHT: u8 = 0x7c;
 /// Every [`Quad::flags2`] bit this reader knows.
-pub const QUAD2_KNOWN: u8 = QUAD2_REPEAT | QUAD2_MULTI;
+pub const QUAD2_KNOWN: u8 = QUAD2_REPEAT | QUAD2_MULTI | QUAD2_HEIGHT;
 
 /// One drawn quad or triangle, 40 bytes.
 ///
@@ -1027,7 +1049,7 @@ pub struct Quad {
     /// material.
     pub material: u8,
     pub flags: u8,
-    /// [`QUAD2_REPEAT`] and [`QUAD2_MULTI`]; other bits are zero.
+    /// [`QUAD2_REPEAT`], [`QUAD2_MULTI`] and [`QUAD2_HEIGHT`].
     pub flags2: u8,
 }
 
@@ -1035,6 +1057,9 @@ pub struct Quad {
 pub const CELL_OPEN_SKY: u8 = 1;
 /// Render cell flag: part of a LOD block.
 pub const CELL_HAS_LOD: u8 = 1 << 1;
+/// Legacy midpoint marks for the first six faces. Readers using
+/// [`QUAD2_HEIGHT`] safely ignore these bits on earlier cooks.
+pub const CELL_UPPER_SHIFT: u8 = 2;
 
 /// One render cell, 8 bytes.
 #[repr(C)]

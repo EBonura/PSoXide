@@ -214,5 +214,6 @@ pub use psx_pad::{
 /// drive a memory card or negotiate a pad mode without a direct `psx-io` dep.
 pub use psx_io::periph::ControllerPort;
 
+pub mod articulation;
 mod masked_pose;
 pub use masked_pose::{MaskedPoseBlend, PoseBlends};

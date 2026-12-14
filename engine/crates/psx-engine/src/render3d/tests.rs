@@ -850,13 +850,9 @@ fn gte_joint_translation_matches_cpu_path_with_quantized_large_pose_offset() {
         LocalToWorldScale::IDENTITY,
         origin,
     );
+    load_joint_view(&view_instance);
     let (gte_rotation, gte_translation) =
-        textured_model_part_gte_transform_with_view_gte_translation(
-            view_instance,
-            view_origin,
-            pose,
-            LocalToWorldScale::IDENTITY,
-        );
+        transform_loaded_joint(view_origin, pose, LocalToWorldScale::IDENTITY);
 
     let mut row = 0usize;
     while row < 3 {
@@ -1475,12 +1471,8 @@ fn grounding_probe_player_lowest_vertex_matches_reference() {
     let pose = clip.pose(0, joint).unwrap();
 
     // Guest chain (the shipping non-packed path).
-    let (rotation, translation) = textured_model_part_gte_transform_with_view_gte_translation(
-        view_instance,
-        view_origin_translation,
-        pose,
-        composed,
-    );
+    load_joint_view(&view_instance);
+    let (rotation, translation) = transform_loaded_joint(view_origin_translation, pose, composed);
     scene::load_rotation(&rotation);
     scene::load_translation(translation);
     let gte = scene::project_vertex_scheduled(vertex.position);
@@ -1766,4 +1758,82 @@ fn far_off_axis_joint_projects_exactly_instead_of_saturating_in_the_gte() {
     assert_close_i32(gte.sx as i32, exact.sx as i32, 1);
     assert_close_i32(gte.sy as i32, exact.sy as i32, 1);
     assert_eq!(gte.sz as i32, exact.sz);
+}
+
+#[test]
+fn projected_triples_preserve_corners_and_accumulate_near_and_extent_failures() {
+    let safe = [
+        scene::Projected {
+            sx: -352,
+            sy: 375,
+            sz: 64,
+        },
+        scene::Projected {
+            sx: 671,
+            sy: -136,
+            sz: 65535,
+        },
+        scene::Projected {
+            sx: -1,
+            sy: -1,
+            sz: 321,
+        },
+    ];
+    let mut output = [ProjectedVertex::INVALID; 3];
+    for lane in 0..3 {
+        let mut front = true;
+        let mut code = 0;
+        let mut close = safe;
+        close[lane].sz = 63;
+        let mut wide = safe;
+        wide[lane].sx = -353;
+        for (input, expected_front, expected_safe) in [
+            (safe, true, true),
+            (close, false, true),
+            (wide, false, false),
+            (safe, false, false),
+        ] {
+            commit_projected_triple(input, 64, &mut output, &mut front, &mut code);
+            assert_eq!(output, input.map(projected_from_gte));
+            assert_eq!(front, expected_front);
+            assert_eq!(code == 0, expected_safe);
+        }
+    }
+}
+
+#[test]
+fn compact_joint_matches_wide_transform_at_scale_and_position_limits() {
+    let view = Mat3I16::rotate_y(704).mul(&Mat3I16::rotate_x(192));
+    for scale in [1, 70, 113, 256, 1024, 2047, 2048, 4096] {
+        let local = LocalToWorldScale::from_q12(scale);
+        for t in [
+            -65537, -65536, -65535, -4097, -1, 0, 1, 4095, 65534, 65535, 65536,
+        ] {
+            let pose = JointPose {
+                matrix: [[i16::MIN, 4096, 1], [2048, -4095, -1], [i16::MAX, 0, -2048]],
+                translation: Vec3I32::new(t, !t, t / 3),
+            };
+            for origin in [Vec3I32::ZERO, Vec3I32::new(i32::MAX, i32::MIN, 17)] {
+                load_joint_view(&view);
+                let expected = transform_wide_joint(origin, pose, local);
+                load_joint_view(&view);
+                assert_eq!(transform_loaded_joint(origin, pose, local), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn joint_quantization_handles_full_range_and_rounds_ties_away_from_zero() {
+    for shift in 1..=15 {
+        let half = 1 << (shift - 1);
+        for sign in [-1, 1] {
+            assert_eq!(round_shift_i32(sign * (half - 1), shift), 0);
+            assert_eq!(round_shift_i32(sign * half, shift), sign);
+            assert_eq!(round_shift_i32(sign * (half * 3), shift), 2 * sign);
+        }
+    }
+    let (v, shift) = quantize_pose_translation_for_gte(Vec3I32::new(i32::MIN, i32::MAX, -16384));
+    assert_eq!(shift, 15);
+    assert_eq!(v, Vec3I16::new(i16::MIN, i16::MAX, -1));
 }

@@ -24,6 +24,8 @@ const CLIP_NEAR_PLANE: usize = 0;
 /// vertex inside the frustum, so nothing the GPU receives can be oversize.
 #[derive(Copy, Clone, Debug)]
 pub struct FrustumPlanes {
+    /// Maximum forward dot in room coordinates (Q12), before translation.
+    pub(super) far_dot: Option<i32>,
     /// Plane normal and constant term, `distance(p) = n . p + c`, all `i32`.
     ///
     /// The near plane is exact: a Q12 view row against `i16` positions and
@@ -51,6 +53,23 @@ impl FrustumPlanes {
         rotation: &Mat3I16,
         translation: GteVec3I32,
         projection: ViewProjection,
+    ) -> Self {
+        Self::from_view_with_vertical_margin(
+            rotation,
+            translation,
+            projection,
+            projection.edge_margin,
+        )
+    }
+
+    /// Build a culling volume with separate vertical overscan in pixels.
+    /// The horizontal guard, projection, and near and far distances stay
+    /// unchanged. Use for room-local culling after determining residency.
+    pub fn from_view_with_vertical_margin(
+        rotation: &Mat3I16,
+        translation: GteVec3I32,
+        projection: ViewProjection,
+        vertical_margin: i32,
     ) -> Self {
         let row = |i: usize| -> [i32; 3] {
             [
@@ -86,7 +105,7 @@ impl FrustumPlanes {
         let near = (forward, (translation.z << 12).wrapping_sub(near_view << 12));
         // side planes: |view_x| <= (half_w + margin)/H * view_z, same for y.
         let kx = projection.half_width + projection.edge_margin;
-        let ky = projection.half_height + projection.edge_margin;
+        let ky = projection.half_height + vertical_margin;
         let h = projection.focal_length.max(1);
         // Largest normal L1 that keeps `n . q` inside i32 for |q| < 65536 with
         // room for the constant term.
@@ -152,11 +171,76 @@ impl FrustumPlanes {
             }
         }
         Self {
+            far_dot: if projection.far_world > 0 && projection.far_world != i32::MAX {
+                // Round outwards for the GTE's integer translation and depth.
+                projection
+                    .far_world
+                    .checked_mul(scale_q12)
+                    .and_then(|f| f.checked_add(4096))
+                    .and_then(|f| f.checked_sub(translation.z.checked_mul(4096)?))
+            } else {
+                None
+            },
             planes,
             side_error,
             outer_bits,
         }
     }
+    /// For a sealed interior, replace the upper screen bound with the ray
+    /// through a rising shutter's lower edge. All inputs are room-local.
+    /// Only the facing end wall can supply this limit. An uncovered aisle,
+    /// a side exit or a camera at the threshold keeps the original frustum.
+    pub fn limit_under_shutter(
+        &mut self,
+        eye: [i32; 3],
+        depth: i32,
+        portals: &[crate::Portal],
+        lo: [i32; 3],
+        hi: [i32; 3],
+    ) {
+        let edge = if eye[2] < 0 { 0 } else { depth };
+        if !(1..=32767).contains(&depth)
+            || (0..=depth).contains(&eye[2])
+            || !(lo[2]..=hi[2]).contains(&edge)
+            || (lo[2]..=hi[2]).contains(&eye[2])
+            || eye[1].unsigned_abs() > 32767
+            || eye[2].unsigned_abs() > 32767
+            || lo[1].unsigned_abs() > 32767
+        {
+            return;
+        }
+        let distance = (edge - eye[2]).abs();
+        let drop = eye[1] - lo[1] - 6;
+        // Keep the normal L1 below 30000 and the constant within i32.
+        if distance < 32 || drop <= 0 || distance + drop > 1800 {
+            return;
+        }
+        let mut found = false;
+        for p in portals {
+            let plane = i32::from(p.v[0][2]);
+            if (plane != 0 && plane != depth) || p.v.iter().any(|v| i32::from(v[2]) != plane) {
+                return;
+            }
+            if plane == edge {
+                if p.v
+                    .iter()
+                    .any(|v| !(lo[0]..=hi[0]).contains(&i32::from(v[0])) || i32::from(v[1]) > hi[1])
+                {
+                    return;
+                }
+                found = true;
+            }
+        }
+        if found {
+            // Positive below the ray. Preserve the existing side rounding
+            // allowance and refresh the box support-corner sign mask.
+            let y = -distance * 16;
+            let z = if eye[2] < 0 { -drop } else { drop } * 16;
+            self.planes[4] = ([0, y, z], -(y * eye[1] + z * eye[2]));
+            self.outer_bits = (self.outer_bits & !(7 << 12)) | (2 << 12) | (u16::from(z < 0) << 14);
+        }
+    }
+
     /// Planes for a camera at the origin: build once per frame from the view
     /// rotation and test world boxes with [`Self::cull_world_aabb`]. The
     /// camera position never enters the planes, so nothing about them
@@ -225,6 +309,19 @@ impl FrustumPlanes {
             Self::distance(&self.planes[index], position)
         }
     }
+    /// A primitive wholly beyond any one side plane cannot survive clipping.
+    /// Like the box test this runs while the room's planes are loaded into
+    /// the GTE. Keep indices constant so each dot reads one known MAC.
+    #[inline(always)]
+    pub(super) fn outside_sides(&self, positions: &[[i16; 3]]) -> bool {
+        let outside = |plane| {
+            positions
+                .iter()
+                .all(|&p| self.distance_at(plane, p) < -self.side_error)
+        };
+        outside(1) || outside(2) || outside(3) || outside(4)
+    }
+
     /// Signed distance of `position` from `plane`; negative is outside.
     #[inline(always)]
     pub fn distance(plane: &([i32; 3], i32), position: [i16; 3]) -> i32 {
@@ -383,6 +480,32 @@ mod tests {
     use psx_engine::AffineVertex;
     use psx_math::attributed_clip::AttributedClipPlane;
 
+    #[test]
+    fn room_vertical_guard_preserves_side_coverage_and_depth() {
+        let view = Mat3I16::IDENTITY;
+        let projection = ViewProjection {
+            focal_length: 304,
+            far_world: 2048,
+            ..ViewProjection::DEFAULT
+        };
+        let full = FrustumPlanes::at_eye(&view, projection);
+        let tight =
+            FrustumPlanes::from_view_with_vertical_margin(&view, GteVec3I32::ZERO, projection, 4);
+        assert_eq!(full.planes[..3], tight.planes[..3]);
+        assert_eq!(full.far_dot, tight.far_dot);
+        for sign in [-1, 1] {
+            let visible = [0, sign * 120, 304];
+            // Twice the focal depth keeps the test outside the fixed-point
+            // error allowance at a projected offset of 133 pixels.
+            let fringe = [0, sign * 266, 608];
+            let side = [sign * 171, 0, 304];
+            assert!(!tight.outside_sides(&[visible; 4]));
+            assert!(!tight.outside_sides(&[side; 4]));
+            assert!(!full.outside_sides(&[fringe; 4]));
+            assert!(tight.outside_sides(&[fringe; 4]));
+        }
+    }
+
     fn planes_for(origin: [i32; 3], yaw: u16, pitch: u16) -> FrustumPlanes {
         psx_gte::host::reset();
         let view = Mat3I16::rotate_xyz(pitch >> 4, yaw >> 4, 0);
@@ -397,6 +520,134 @@ mod tests {
             ..ViewProjection::DEFAULT
         };
         FrustumPlanes::from_view(&transform.rotation, transform.translation, projection)
+    }
+
+    #[test]
+    fn rising_shutter_keeps_rays_below_the_lip_on_either_wall() {
+        for (z, wall, sign) in [(-320, 0, 1), (960, 640, -1)] {
+            let eye = [80, 160, z];
+            let mut f = planes_for([0; 3], 0, 0);
+            let p = crate::Portal {
+                v: [
+                    [0, 0, wall],
+                    [160, 0, wall],
+                    [160, 220, wall],
+                    [0, 220, wall],
+                ],
+                ..Default::default()
+            };
+            let edge = i32::from(wall);
+            let lo = [0, 80, edge - 8];
+            let hi = [160, 300, edge + 8];
+            let old = f.planes;
+            f.limit_under_shutter(eye, 640, &[p], lo, hi);
+            assert_eq!(f.planes[..4], old[..4]);
+            for step in [1, 2, 3] {
+                let point =
+                    |rise| [80, 160 - step * (80 - rise), z + sign * step * 320].map(|v| v as i16);
+                assert!(f.distance_at(4, point(0)) >= 0);
+                assert!(f.distance_at(4, point(40)) < -f.side_error);
+            }
+            let mask = 1 << 4;
+            assert!(f
+                .cull_aabb(Vec3I16::new(0, -10, 0), Vec3I16::new(160, 200, 640), mask)
+                .is_some());
+            assert!(f
+                .cull_aabb(Vec3I16::new(0, 160, 0), Vec3I16::new(160, 200, 640), mask)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn rising_shutter_requires_a_single_covered_wall_and_clear_eye() {
+        let panel = crate::Portal {
+            v: [[0, 0, 0], [160, 0, 0], [160, 220, 0], [0, 220, 0]],
+            ..Default::default()
+        };
+        let mut f = planes_for([0; 3], 0, 0);
+        let old = (f.planes, f.outer_bits);
+        let eye = [80, 160, -320];
+        let lo = [0, 80, -8];
+        let hi = [160, 300, 8];
+        for (e, l, h) in [
+            ([80, 160, -10], lo, hi),
+            ([80, 160, 30], lo, hi),
+            (eye, lo, [159, 300, 8]),
+            (eye, lo, [160, 219, 8]),
+            (eye, [0, 160, -8], hi),
+            (eye, [0, 80, 1], hi),
+        ] {
+            f.limit_under_shutter(e, 640, &[panel], l, h);
+            assert_eq!((f.planes, f.outer_bits), old);
+        }
+        for corner in [[161, 0, 0], [160, 0, 1]] {
+            let mut other = panel;
+            other.v[1] = corner;
+            f.limit_under_shutter(eye, 640, &[panel, other], lo, hi);
+            assert_eq!((f.planes, f.outer_bits), old);
+        }
+    }
+
+    #[test]
+    fn ordering_table_keeps_the_last_avsz3_slot_in_both_directions() {
+        assert_eq!((8200 * 3 * 341) >> 12, 2047);
+        assert_eq!((8201 * 3 * 341) >> 12, 2048);
+        let mut f = planes_for([0; 3], 0, 0);
+        for sign in [-1, 1] {
+            for axis in 0..3 {
+                f.planes[0].0 = [0; 3];
+                f.planes[0].0[axis] = sign * 4096;
+                let eye = [71000, -81000, 121000];
+                let hidden = |depth| {
+                    let mut lo = eye;
+                    let mut hi = eye;
+                    lo[axis] += sign * depth - if sign < 0 { 320 } else { 0 };
+                    hi[axis] = lo[axis] + 320;
+                    f.beyond_ordering_table(eye, lo, hi)
+                };
+                assert!(!hidden(8200));
+                assert!(!hidden(8203));
+                assert!(hidden(8204));
+                assert!(!hidden(40000));
+            }
+        }
+    }
+
+    #[test]
+    fn row_depth_bound_follows_view_scale_translation_and_unbounded_views() {
+        psx_gte::host::reset();
+        let rotation = Mat3I16::rotate_xyz(0, 0, 0);
+        let translation = GteVec3I32::new(0, 0, -120);
+        let limit = |far_world| {
+            FrustumPlanes::from_view(
+                &rotation,
+                translation,
+                ViewProjection {
+                    far_world,
+                    ..ViewProjection::DEFAULT
+                },
+            )
+            .far_dot
+        };
+        assert_eq!(limit(960), Some((960 + 120 + 1) << 12));
+        assert_eq!(limit(i32::MAX - 1), None);
+        assert_eq!(limit(i32::MAX), None);
+    }
+
+    #[test]
+    fn polygon_side_reject_matches_scalar_planes_at_the_rounding_band() {
+        let mut f = planes_for([0; 3], 0, 0);
+        f.side_error = 2;
+        for side in 1..=4 {
+            f.planes = [([0; 3], 0); 5];
+            f.planes[side] = ([1, 0, 0], 0);
+            let mut corners = [[-3, 0, 0]; 4];
+            for x in -4..=1 {
+                corners[3][0] = x;
+                assert!(f.outside_sides(&corners[..3]));
+                assert_eq!(f.outside_sides(&corners), x < -2);
+            }
+        }
     }
 
     fn vertex(p: [i16; 3]) -> AffineVertex {
@@ -558,5 +809,25 @@ mod tests {
             }
         }
         assert!(crossings > 500, "only {crossings} crossings exercised");
+    }
+}
+
+impl FrustumPlanes {
+    /// For an at-eye grid frustum, reject a room only if its nearest point
+    /// cannot enter the 2048-slot ordering table. AVSZ3 multiplies by 341
+    /// rather than exactly 4096/12, so its last possible SZ is 8200.
+    /// Allow two units on each face for snapping and an extra SZ unit for
+    /// the rounded room translation. No authored draw distance is needed.
+    pub fn beyond_ordering_table(&self, eye: [i32; 3], min: [i32; 3], max: [i32; 3]) -> bool {
+        let mut dot = 0;
+        for (axis, n) in self.planes[0].0.iter().copied().enumerate() {
+            let v = if n < 0 { max[axis] } else { min[axis] };
+            let delta = v.saturating_sub(eye[axis]);
+            if delta.unsigned_abs() > 32765 || n.unsigned_abs() > 16384 {
+                return false;
+            }
+            dot += n * delta - 2 * n.abs();
+        }
+        dot > (8201 << 12)
     }
 }

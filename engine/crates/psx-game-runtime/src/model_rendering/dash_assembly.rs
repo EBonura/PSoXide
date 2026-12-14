@@ -90,6 +90,7 @@ impl DepartureFragment {
 pub struct PlayerDashAssembly {
     started: u32,
     rebuild_start: u32,
+    quickstep: bool,
     seen_dash: bool,
     explicit_burst: bool,
     active: bool,
@@ -108,6 +109,7 @@ impl PlayerDashAssembly {
         Self {
             started: 0,
             rebuild_start: REBUILD_START,
+            quickstep: false,
             seen_dash: false,
             explicit_burst: false,
             active: false,
@@ -122,6 +124,7 @@ impl PlayerDashAssembly {
     }
 
     fn start(&mut self, started: u32) {
+        self.quickstep = false;
         self.started = started;
         self.rebuild_start = REBUILD_START;
         self.seen_dash = true;
@@ -161,6 +164,24 @@ impl PlayerDashAssembly {
         self.observe_action(pose.action(), now.saturating_sub(pose.action_tick), now);
     }
 
+    /// Compress only the player step. Cinematic bursts and hook flight
+    /// retain their authored timing, even when interrupting a step.
+    pub fn observe_quickstep(&mut self, pose: &PlayerActorPoseSnapshot) {
+        self.observe(pose);
+        if is_dash_action(pose.action()) {
+            self.quickstep = true;
+        }
+    }
+
+    fn effect_age(&self, tick: u32) -> u32 {
+        let age = tick.saturating_sub(self.started);
+        if self.quickstep {
+            age.saturating_mul(4)
+        } else {
+            age
+        }
+    }
+
     fn observe_action(&mut self, action: CharacterAnimationAction, started: u32, now: u32) {
         if is_dash_action(action) {
             if !self.seen_dash || started != self.started {
@@ -191,7 +212,7 @@ impl PlayerDashAssembly {
             self.interrupted = true;
             self.capture_pending = false;
         }
-        if now.saturating_sub(self.started) >= self.rebuild_start + (REBUILD_END - REBUILD_START) {
+        if self.effect_age(now) >= self.rebuild_start + (REBUILD_END - REBUILD_START) {
             self.active = false;
             self.capture_pending = false;
         }
@@ -202,7 +223,7 @@ impl PlayerDashAssembly {
         if !self.active || self.interrupted {
             return DashWireVisual::Solid;
         }
-        let age = now.as_u32().saturating_sub(self.started);
+        let age = self.effect_age(now.as_u32());
         if age < self.rebuild_start {
             DashWireVisual::Wire
         } else if age < self.rebuild_start + (REBUILD_END - REBUILD_START) {
@@ -289,7 +310,7 @@ impl PlayerDashAssembly {
         triangles: &mut PrimitivePacketArena<'_>,
         world: &mut WorldRenderPass<'_, '_, OT_DEPTH>,
     ) -> u16 {
-        let age = now.as_u32().saturating_sub(self.started);
+        let age = self.effect_age(now.as_u32());
         if !self.active || age == 0 || age >= DEPARTURE_TICKS {
             return 0;
         }
@@ -879,6 +900,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quickstep_rebuilds_before_foot_plant_without_speeding_up_traversal() {
+        let mut effect = PlayerDashAssembly::new();
+        effect.start(100);
+        effect.quickstep = true;
+        let at = SimTick::from_u32;
+        assert_eq!(effect.visual(at(102)), DashWireVisual::Wire);
+        assert!(matches!(
+            effect.visual(at(106)),
+            DashWireVisual::Restoring { .. }
+        ));
+        assert_eq!(effect.visual(at(112)), DashWireVisual::Solid);
+        effect.traverse(at(120), 20);
+        assert_eq!(effect.visual(at(139)), DashWireVisual::Wire);
+        assert!(matches!(
+            effect.visual(at(150)),
+            DashWireVisual::Restoring { .. }
+        ));
     }
 
     #[test]

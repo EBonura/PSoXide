@@ -1055,6 +1055,27 @@ impl Scene for Playtest {
         // The far panels of the first eye are in VRAM before the level opens.
         #[cfg(feature = "cd-stream-bench")]
         let ready = ready && crate::vram_runtime::panels_loaded();
+        // A moving slab can expose the next lift in a single frame. Queue
+        // their face textures under the loading screen, before either can
+        // force a transfer during gameplay. Repeated faces share a slot.
+        // Bound the work to one upload step. Ordinarily visible props still
+        // resolve any texture that did not fit on first use.
+        #[cfg(feature = "opaque-shutters")]
+        if ready {
+            for record in LOGIC.iter() {
+                if matches!(
+                    record.kind,
+                    psx_level::logic_kind::LIFT | psx_level::logic_kind::DOOR
+                ) {
+                    if let Some(prop) = BOX_PROPS.as_slice().get(usize::from(record.link)) {
+                        for &asset in prop.texture_assets.iter().flatten() {
+                            let _ = prop_texture_slot(asset);
+                        }
+                    }
+                }
+            }
+            let _ = self.streaming_jobs.step_vram_uploads();
+        }
         // Replay diagnostic: a recorded input tape is indexed by pad poll,
         // and the loading screen polls too, so a load that finishes a few
         // ticks earlier or later (a streamed world against a whole-map one)
@@ -1262,7 +1283,76 @@ impl Scene for Playtest {
         let mut world_object_visibility = WorldObjectVisibility::ALL;
         if let Some(world_rt) = self.world_rt.as_mut() {
             telemetry::stage_begin(telemetry::stage::ROOM);
-            world_object_visibility = world_rt.visible_world_objects(camera, &self.destructibles);
+            #[cfg(feature = "opaque-shutters")]
+            {
+                // Re-evaluate every draw, including checkpoint loads and reversals.
+                // Prefer a slab ahead of the camera. A nearer shutter behind
+                // the player must not steal the only occlusion slot.
+                // Cache up to three independent seals. Overflow just costs a draw.
+                #[cfg(feature = "sealed-interiors")]
+                let mut slots = {
+                    world_rt.room_shutters.fill(None);
+                    world_rt.room_shutters.iter_mut()
+                };
+                let shutters = LOGIC.iter().enumerate().filter_map(|(index, record)| {
+                    if record.kind != psx_level::logic_kind::DOOR {
+                        return None;
+                    }
+                    let slide = self.logic.door_slide(LOGIC.as_slice(), index)?;
+                    #[cfg(not(feature = "rising-shutters"))]
+                    if slide.cleared || slide.offset != [0; 3] {
+                        return None;
+                    }
+                    #[cfg(feature = "rising-shutters")]
+                    if slide.cleared
+                        || slide.offset[0] != 0
+                        || slide.offset[2] != 0
+                        || slide.offset[1] < 0
+                    {
+                        return None;
+                    }
+                    let slab = BOX_PROPS.as_slice().get(usize::from(record.link))?;
+                    if slab.flags != psx_level::box_prop_flags::COLLISION_ENABLED
+                        || [slab.pitch, slab.yaw, slab.roll] != [0; 3]
+                        || slab.texture_assets.iter().any(Option::is_none)
+                    {
+                        return None;
+                    }
+                    #[cfg(not(feature = "rising-shutters"))]
+                    {
+                        Some((slab.collision_min, slab.collision_max))
+                    }
+                    #[cfg(feature = "rising-shutters")]
+                    {
+                        let mut lo = slab.collision_min;
+                        let mut hi = slab.collision_max;
+                        lo[1] += slide.offset[1];
+                        hi[1] += slide.offset[1];
+                        Some((lo, hi))
+                    }
+                });
+                #[cfg(feature = "sealed-interiors")]
+                let shutters = shutters.inspect(|slab| {
+                    if let Some(slot) = slots.next() {
+                        *slot = Some(*slab);
+                    }
+                });
+                world_rt.shutter = shutters.min_by_key(|(lo, hi)| {
+                    let z = camera.position.z;
+                    let behind = if camera.cos_yaw.raw() >= 0 {
+                        lo[2] > z
+                    } else {
+                        hi[2] < z
+                    };
+                    (behind, z.abs_diff(z.clamp(lo[2], hi[2])))
+                });
+            }
+            world_object_visibility = world_rt.visible_world_objects(
+                camera,
+                &self.destructibles,
+                &self.box_props,
+                &self.poi_floor_y,
+            );
             telemetry::stage_end(telemetry::stage::ROOM);
         }
         // The cooked grid world is the frame's largest block of packets and
@@ -1792,6 +1882,7 @@ impl Scene for Playtest {
                     center,
                     overlay_tick,
                     self.game_entities.actor().stance.active(),
+                    self.is_locked(),
                 );
             }
         } else if let Some(target) = self.lock_target_indicator_position() {
@@ -1815,8 +1906,8 @@ impl Scene for Playtest {
             let _drawn = self.damage_numbers.draw(&font, camera, room, overlay_tick);
         }
 
-        // Hard lock wraps the existing reticle with the health and energy
-        // arcs. Soft targets keep their compact stack beside the model.
+        // Hard lock connects the sight to the offset enemy vitality
+        // rails. Soft targets keep their compact stack beside the model.
         if !self.inventory_overlay_active {
             if let (Some(font), Some(target_index)) =
                 (self.ui_fonts[0].as_ref(), self.combat_target_entity_index())
@@ -1850,7 +1941,45 @@ impl Scene for Playtest {
                                 .lock_target_indicator_position()
                                 .and_then(|p| camera.project_world(p))
                             {
-                                draw_lock_target_readout(gpu, center, active, health, energy);
+                                let winding_up = matches!(
+                                    self.game_entities.attack_phase(target_index),
+                                    Some(psx_game_runtime::entities::AttackPhase::Windup)
+                                );
+                                let opening = winding_up
+                                    && self
+                                        .game_entities
+                                        .shot_opening(GAME_ENTITIES.as_slice(), target_index);
+                                let tell = lock_ring::tell(
+                                    crate::stance_hud::hud().last_interrupt,
+                                    target_index,
+                                    overlay_tick.as_u32(),
+                                    winding_up,
+                                    opening,
+                                );
+                                #[cfg(feature = "camera-pose-log")]
+                                if matches!(tell, lock_ring::Tell::Broken(_)) {
+                                    telemetry::debug_log("tell:broken");
+                                }
+                                #[cfg(feature = "camera-pose-log")]
+                                if winding_up {
+                                    telemetry::debug_log(if opening {
+                                        "tell:open"
+                                    } else {
+                                        "tell:windup"
+                                    });
+                                }
+                                #[cfg(feature = "stance-exchange")]
+                                let tell = if tell == lock_ring::Tell::Quiet
+                                    && lock_ring::guarded(
+                                        self.bolt_guard,
+                                        target_index,
+                                        overlay_tick.as_u32(),
+                                    ) {
+                                    lock_ring::Tell::Guard
+                                } else {
+                                    tell
+                                };
+                                draw_lock_target_readout(gpu, center, active, health, energy, tell);
                             }
                         } else {
                             draw_enemy_vitality_hud(
@@ -1868,7 +1997,7 @@ impl Scene for Playtest {
             }
         }
 
-        // The stance HUD (health, stance, ammunition) is linked into the ordering table in
+        // The cockpit HUD (health, stance, ammunition) is linked into the ordering table in
         // `render`; the tether meter, which only shows while attached to an arch, is drawn here.
         if !self.inventory_overlay_active {
             if let Some(font) = self.ui_fonts[0].as_ref() {
@@ -1877,7 +2006,14 @@ impl Scene for Playtest {
                         .hook_attached
                         .map(|_| self.game_entities.actor().flow.air_left)
                     {
-                        draw_tether_meter(gpu, font, air_left);
+                        let blade = cfg!(feature = "stance-exchange")
+                            && self.game_entities.actor().stance.active() == VitalityChannelId::One
+                            && self.character.is_some_and(|c| {
+                                c.action_clip(CharacterAnimationAction::HeavyAttack)
+                                    .to_option()
+                                    .is_some()
+                            });
+                        draw_tether_meter(gpu, font, air_left, blade, self.hook_charge.ready());
                     }
                 }
             }
@@ -1924,6 +2060,12 @@ impl Scene for Playtest {
         }
 
         if let Some(font) = self.ui_fonts[0].as_ref() {
+            #[cfg(feature = "background-card-write")]
+            if self.card_job.is_busy() {
+                font.draw_text(143, 12, "SAVING", (152, 224, 248));
+            } else if self.card_error_ticks != 0 {
+                font.draw_text(127, 12, "SAVE FAILED", (248, 160, 96));
+            }
             if self.poi_closing {
                 let variant = match self.poi_messages.active().map(|message| message.source()) {
                     Some(psx_game_runtime::poi::MessageSource::World) => MessagePanelVariant::World,
@@ -1939,7 +2081,8 @@ impl Scene for Playtest {
                     .and_then(|index| INTERACTABLES.get(index))
                     .map(|interactable| crate::loc::prompt_verb(interactable.prompt))
                     .unwrap_or("READ");
-                psx_engine::ui::draw_dismissing_message_panel(
+                psx_engine::ui::draw_dismissing_message_panel_styled(
+                    psx_engine::ui::PanelStyle::Cockpit,
                     gpu,
                     font,
                     variant,
@@ -2028,6 +2171,14 @@ impl Scene for Playtest {
                         cross_prompt,
                     );
                 }
+            } else if let Some((_, _, prompt)) = self.traversal_target() {
+                draw_interaction_prompt_animated(
+                    gpu,
+                    font,
+                    prompt,
+                    overlay_tick.as_u32() as u16,
+                    cross_prompt,
+                );
             }
         }
     }

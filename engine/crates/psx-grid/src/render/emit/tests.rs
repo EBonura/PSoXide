@@ -159,9 +159,48 @@ fn draw_chunk(
         switches,
     };
     let mut renderer = GridRenderer::for_rooms(core::iter::once(&room));
+    // A failed emit must leave no queued markers behind. Reuse the cache
+    // over a frame-counter wrap for every fixture, including clipped faces.
+    renderer.frame = u16::MAX - 1;
+    let first = renderer.draw_room(&room, &camera, &[material], &mut [], false);
     let mut out = vec![0u32; 4096];
     let frame = renderer.draw_room(&room, &camera, &[material], &mut out, false);
+    assert_eq!(first.vertices_projected, frame.vertices_projected);
     out.truncate(frame.packet_words);
+    // Both arena directions must preserve the same GPU stream, including
+    // transitions through clipping, split quads and skipped materials.
+    let mut tail = vec![0xa5a5_a5a5; 4096];
+    let backward = renderer.draw_room(&room, &camera, &[material], &mut tail, true);
+    assert_eq!(frame, backward);
+    let (_, stream) = tail.split_at(tail.len() - backward.packet_words);
+    assert_eq!(stream, out);
+    // Two straight quads exercise both the exact fit and the final
+    // reservation failing by one word in either direction.
+    if frame.packets == 2 && frame.packet_words == 2 * QUAD_PACKET_WORDS && frame.robust_quads == 0
+    {
+        for reverse in [false, true] {
+            for short in [0, 1] {
+                let mut guarded = [0xfeed_face; 2 * QUAD_PACKET_WORDS + 2];
+                let end = 1 + frame.packet_words - short;
+                let fit =
+                    renderer.draw_room(&room, &camera, &[material], &mut guarded[1..end], reverse);
+                assert_eq!(guarded[0], 0xfeed_face);
+                assert_eq!(guarded[end], 0xfeed_face);
+                assert_eq!(fit.overflowed, short == 1);
+                assert_eq!(fit.packet_words, (2 - short) * QUAD_PACKET_WORDS);
+                let start = if reverse { end - fit.packet_words } else { 1 };
+                let source = if reverse {
+                    short * QUAD_PACKET_WORDS
+                } else {
+                    0
+                };
+                assert_eq!(
+                    guarded[start..start + fit.packet_words],
+                    out[source..source + fit.packet_words]
+                );
+            }
+        }
+    }
     let screens = renderer.screen.iter().map(|s| (s.sxy, s.sz)).collect();
     (frame, out, screens)
 }
@@ -457,3 +496,103 @@ fn a_scrolling_quad_on_the_near_plane_path_still_draws() {
     let packets = packets(&stream);
     assert!(packets.iter().any(|p| p[1] == WINDOW));
 }
+
+#[test]
+fn upper_row_culling_preserves_packets_when_the_lintel_enters_view() {
+    // Two lintels, including one beyond the old six-face mask.
+    let make = |marked| {
+        let mut vertices = Vec::new();
+        let mut quads = Vec::new();
+        for i in 0..7 {
+            let base = vertices.len() as u16;
+            let y = match i {
+                1 => 320,
+                6 => 280,
+                _ => 0,
+            };
+            for (z, dy) in [(0, 0), (80, 0), (80, 80), (0, 80)] {
+                vertices.push(Vtx {
+                    x: 80,
+                    y: y + dy,
+                    z,
+                    pad: 0,
+                });
+            }
+            quads.push(Quad {
+                v: [base, base + 1, base + 2, base + 3],
+                flags: QUAD_DOUBLE,
+                color: [0x808080 + i; 4],
+                flags2: match (marked, y) {
+                    (true, 320) => 1 << 4,
+                    (true, 280) => 1 << 6,
+                    _ => 0,
+                },
+                uv: [0, 63, 0x3f3f, 0x3f00],
+                ..Default::default()
+            });
+        }
+        RoomChunk {
+            width: 1,
+            depth: 1,
+            min_y: 0,
+            max_y: 640,
+            sectors: vec![Sector {
+                flags: SECTOR_HAS_FLOOR,
+                ext: NO_EXT,
+                ..Default::default()
+            }],
+            cells: vec![RCell {
+                count: 7,
+                flags: 0,
+                max_y: 400,
+                ..Default::default()
+            }],
+            vertices,
+            quads,
+            material_use: vec![0],
+            ..Default::default()
+        }
+        .to_bytes()
+    };
+    let mut reduced = false;
+    let mut seen = false;
+    for x in [-400, -240, -160, -80] {
+        for y in [0, 40, 100, 220, 320] {
+            let eye = [x, y, 40];
+            let (reference, packets, _) = draw_screens(make(false), eye);
+            let (actual, filtered, _) = draw_screens(make(true), eye);
+            assert!(!actual.overflowed && !reference.overflowed);
+            assert_eq!(filtered, packets, "eye {eye:?}");
+            reduced |=
+                actual.vertices_projected < reference.vertices_projected && actual.packets > 0;
+            seen |= actual.packets == 7;
+        }
+    }
+    assert!(reduced && seen);
+}
+
+#[test]
+fn screen_span_limits_include_crossings_of_signed_x_and_y() {
+    let screen = |x: i16, y: i16| GridScreen {
+        sxy: u32::from(x as u16) | (u32::from(y as u16) << 16),
+        sz: 128,
+        code: 0,
+    };
+    let a = screen(-352, -136);
+    let b = screen(671, 375);
+    for p in i16::MIN..=i16::MAX {
+        assert_eq!(span_code(p, 0) == 0, (-352..=671).contains(&p));
+        assert_eq!(span_code(0, p) == 0, (-136..=375).contains(&p));
+        assert_eq!(span_code(p, p) & !CHECK_SPAN, 0);
+        let x = screen(p, 0);
+        let y = screen(0, p);
+        assert_eq!(gpu_safe(&[&a, &b, &x, &x]), (-352..=671).contains(&p));
+        assert_eq!(gpu_safe(&[&a, &b, &y, &y]), (-136..=375).contains(&p));
+    }
+    // A small polygon outside this central rectangle is still drawable.
+    let c = screen(-999, -999);
+    let d = screen(-800, -800);
+    assert!(gpu_safe(&[&c, &d, &c, &d]));
+}
+
+mod replay;

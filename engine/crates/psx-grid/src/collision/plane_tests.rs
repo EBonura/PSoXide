@@ -407,6 +407,14 @@ fn the_box_test_never_changes_what_a_ray_finds() {
             with.fraction = 4097;
             without.fraction = 4097;
             w.ray_planes(0, &q, &mut with);
+            let query = point(a, core::array::from_fn(|k| a[k] + d[k]));
+            let mut checked = *w;
+            checked.validate = true;
+            assert_eq!(
+                trace(w, query),
+                trace(&checked, query),
+                "endpoint {a:?} {d:?}"
+            );
             ray_planes_unfiltered(w, 0, &q, &mut without);
             assert_eq!(with.fraction, without.fraction, "{a:?} {d:?}");
             assert_eq!(with.normal, without.normal, "{a:?} {d:?}");

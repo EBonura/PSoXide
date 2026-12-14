@@ -113,6 +113,11 @@ impl WalkScratch {
         let record = &level.rooms[room];
         let first = usize::from(record.portal_first);
         for index in first..first + usize::from(record.portal_count) {
+            // Every edge weight is nonnegative. A settled portal or an
+            // equally cheap queued path needs no centre or square root.
+            if cost >= self.portal_cost[index] {
+                continue;
+            }
             let portal = &level.portals[index];
             let next = cost.saturating_add(distance(at, centre(record, portal)));
             if next > radius || next >= self.portal_cost[index] {
@@ -205,6 +210,13 @@ impl WalkSet {
                 continue;
             }
             self.reach(dest, cost);
+            // Heap pops are in nondecreasing distance order. At the first
+            // visit to the last room every room minimum is final, even
+            // when several openings into that room remain in the queue.
+            // Until then we still expand alternate entries to visited rooms.
+            if self.rooms.len() == level.rooms.len() {
+                break;
+            }
             // Leaving through the portal puts the walker at its centre, which
             // is also where the matching portal of `dest` opens.
             let source = self.source_of(level, usize::from(portal));

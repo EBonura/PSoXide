@@ -8,11 +8,9 @@
 //! the bay repeats down a corridor exactly: leaf by leaf the copy equals the
 //! source.
 //!
-//! **What it cannot capture.** Edge overrides (hidden or repainted derived
-//! walls, the openings of the Opening verb, per-face UV and band
-//! assignments), band sets, free planes and mesh instances (columns, arches),
-//! lights, and columns of several storeys. A template is not rotated: it
-//! repeats in the orientation it was cut in. The rectangle must be whole
+//! Edge overrides and their wall bands travel with the bay. Free planes,
+//! mesh instances, scene lights and multiple storeys are outside this
+//! grid-only representation. The rectangle must be whole
 //! sectors and no leaf may cross its edge. Derived walls are not stored
 //! because they follow from the heights; the wall material each leaf owns is.
 
@@ -23,6 +21,10 @@ use crate::grid::sector::{GridSector, WallEdge};
 use crate::grid::surface::GridSplit;
 use crate::grid::tree::normalize;
 use crate::grid::world::GridWorld;
+use crate::grid::{
+    bands::{Anchor, BandSet, MAX_BAND_SETS, NO_BANDS},
+    Axis, EdgeKey, EdgeOverride, GridRoom,
+};
 use crate::{ProjectDocument, ResourceData, ResourceId};
 
 use super::style::Roles;
@@ -39,6 +41,13 @@ pub struct BayTemplate {
     pub reference: i32,
     /// Leaves with their corner in clicks from the bay's minimum corner.
     pub leaves: Vec<(LeafKey, GridSector)>,
+    /// Segment addresses are in clicks relative to the bay origin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<(EdgeKey, EdgeOverride)>,
+    /// Only referenced sets, indexed locally. Absolute cuts are relative
+    /// to the lowest floor, like the stored surface heights.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bands: Vec<BandSet>,
     /// The name of every material the leaves use, as the source project
     /// called it. Empty for a bay whose materials were never named; such a
     /// bay keeps the ids it was cut with, which only mean something in that
@@ -69,6 +78,12 @@ impl BayTemplate {
                     note(wall.material);
                 }
             }
+        }
+        for (_, edge) in &self.edges {
+            note(edge.material);
+        }
+        for band in self.bands.iter().flat_map(|set| &set.bands) {
+            note(band.material);
         }
         seen
     }
@@ -135,6 +150,12 @@ impl BayTemplate {
                 }
             }
         }
+        for (_, edge) in &mut out.edges {
+            edge.material = bind(edge.material, roles.wall);
+        }
+        for band in out.bands.iter_mut().flat_map(|set| &mut set.bands) {
+            band.material = bind(band.material, roles.wall);
+        }
         out.materials.clear();
         out
     }
@@ -181,10 +202,32 @@ impl BayTemplate {
                 .ok_or(CaptureRefusal::NotTurnable)?;
             leaves.push((turned, s));
         }
+        let mut edges = self.edges.clone();
+        for (key, value) in &mut edges {
+            let len = i32::from(key.len);
+            let (axis, reverse) = match key.axis {
+                Axis::X => (Axis::Z, true),
+                Axis::Z => (Axis::X, false),
+                Axis::NwSe => (Axis::NeSw, true),
+                Axis::NeSw => (Axis::NwSe, false),
+            };
+            if reverse {
+                value.top_delta.swap(0, 1);
+            }
+            let extent = if key.axis == Axis::Z { 0 } else { len };
+            *key = EdgeKey {
+                x: key.z,
+                z: width_clicks - key.x - extent,
+                axis,
+                len: key.len,
+            };
+        }
         Ok(Self {
             size: [self.size[1], self.size[0]],
             reference: self.reference,
             leaves,
+            edges,
+            bands: self.bands.clone(),
             materials: self.materials.clone(),
         })
     }
@@ -193,6 +236,12 @@ impl BayTemplate {
 /// Why a capture or a repeat was refused. The document is untouched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureRefusal {
+    /// The destination cannot represent the source trim.
+    BandLimit,
+    /// A stored band index or height is invalid.
+    InvalidBands,
+    /// Adjacent copies require different finishes on one physical edge.
+    SeamConflict,
     /// No such room.
     NoSuchRoom,
     /// The rectangle holds no leaf.
@@ -213,6 +262,9 @@ impl CaptureRefusal {
     /// One line for the status bar.
     pub fn describe(&self) -> String {
         match self {
+            Self::BandLimit => "No room for more wall band sets".into(),
+            Self::InvalidBands => "Invalid wall bands in the captured bay".into(),
+            Self::SeamConflict => "Two bay ends assign different finishes to one shared edge".into(),
             Self::NoSuchRoom => "No such room".to_string(),
             Self::Empty => "The rectangle holds no cells".to_string(),
             Self::LeafCrossesEdge(_) => {
@@ -285,6 +337,61 @@ pub fn capture_bay(
         })
         .min()
         .unwrap_or(0);
+    let mut trim = Vec::new();
+    let mut indices = std::collections::BTreeMap::new();
+    let mut local = |assigned: Option<u8>| -> Result<Option<u8>, CaptureRefusal> {
+        let Some(index) = assigned.or(r.defaults.bands) else {
+            return Ok(None);
+        };
+        if index == NO_BANDS {
+            return Ok(Some(NO_BANDS));
+        }
+        if let Some(&id) = indices.get(&index) {
+            return Ok(Some(id));
+        }
+        let mut set = r
+            .band_sets
+            .get(usize::from(index))
+            .ok_or(CaptureRefusal::InvalidBands)?
+            .clone();
+        shift_cuts(&mut set, 0, reference)?;
+        let id = trim.len() as u8;
+        indices.insert(index, id);
+        trim.push(set);
+        Ok(Some(id))
+    };
+    for (_, sector) in &mut found {
+        for side in WallEdge::ALL {
+            for wall in sector.walls_mut(side) {
+                wall.band_set = local(wall.band_set)?;
+            }
+        }
+    }
+    let mut segments = std::collections::BTreeMap::new();
+    let inside = |key: &EdgeKey| contains_segment(key, lo, hi);
+    for (key, value) in r.edge_overrides.iter().filter(|(k, _)| inside(k)) {
+        segments.insert(*key, value.clone());
+    }
+    // A room default is not portable. Record it on the wall segments
+    // it actually affects, without changing the next room's defaults.
+    if r.defaults.bands.is_some() && r.wall_mode == crate::grid::WallMode::Derived {
+        for z in rect.min[1]..=rect.max[1] {
+            for x in rect.min[0]..=rect.max[0] {
+                for wall in crate::grid::derive::cell_walls(r, [x, z]) {
+                    if inside(&wall.key) {
+                        segments.entry(wall.key).or_default();
+                    }
+                }
+            }
+        }
+    }
+    let mut edges = Vec::new();
+    for (mut key, mut value) in segments {
+        key.x -= lo[0];
+        key.z -= lo[1];
+        value.band_set = local(value.band_set)?;
+        edges.push((key, value));
+    }
     let leaves = found
         .into_iter()
         .map(|(key, mut sector)| {
@@ -303,8 +410,55 @@ pub fn capture_bay(
         size: [rect.width(), rect.depth()],
         reference,
         leaves,
+        edges,
+        bands: trim,
         materials: Vec::new(),
     })
+}
+
+fn contains_segment(k: &EdgeKey, lo: [i32; 2], hi: [i32; 2]) -> bool {
+    let len = i32::from(k.len);
+    let dx = if k.axis == Axis::Z { 0 } else { len };
+    let dz = if k.axis == Axis::X { 0 } else { len };
+    k.x >= lo[0] && k.z >= lo[1] && k.x <= hi[0] + 1 - dx && k.z <= hi[1] + 1 - dz
+}
+
+fn shift_cuts(set: &mut BandSet, base: i32, reference: i32) -> Result<(), CaptureRefusal> {
+    if !set.is_valid() {
+        return Err(CaptureRefusal::InvalidBands);
+    }
+    for line in &mut set.lines {
+        if let Anchor::Abs(y) = line {
+            *y = y
+                .checked_sub(reference)
+                .and_then(|v| v.checked_add(base))
+                .ok_or(CaptureRefusal::InvalidBands)?;
+        }
+    }
+    Ok(())
+}
+
+fn install_sets(
+    r: &mut GridRoom,
+    template: &BayTemplate,
+    base: i32,
+) -> Result<Vec<u8>, CaptureRefusal> {
+    let mut slots = Vec::new();
+    for set in &template.bands {
+        let mut shifted = set.clone();
+        shift_cuts(&mut shifted, base, 0)?;
+        let slot = if let Some(i) = r.band_sets.iter().position(|s| s == &shifted) {
+            i
+        } else {
+            if r.band_sets.len() >= MAX_BAND_SETS {
+                return Err(CaptureRefusal::BandLimit);
+            }
+            r.band_sets.push(shifted);
+            r.band_sets.len() - 1
+        };
+        slots.push(slot as u8);
+    }
+    Ok(slots)
 }
 
 /// Which way copies go.
@@ -361,6 +515,18 @@ pub fn repeat_bay(
     for k in doomed {
         r.remove_leaf(k);
     }
+    let slots = install_sets(r, template, base)?;
+    let dest = |idx: Option<u8>| match idx {
+        Some(id) if id != NO_BANDS => slots
+            .get(usize::from(id))
+            .copied()
+            .map(Some)
+            .ok_or(CaptureRefusal::InvalidBands),
+        _ => Ok(idx),
+    };
+    r.edge_overrides
+        .retain(|key| !contains_segment(key, lo, hi));
+    let mut placed = std::collections::BTreeMap::new();
     let mut laid = 0;
     for n in 0..count {
         for (key, sector) in &template.leaves {
@@ -371,10 +537,31 @@ pub fn repeat_bay(
             };
             let mut s = sector.clone();
             shift(&mut s, base);
+            for side in WallEdge::ALL {
+                for wall in s.walls_mut(side) {
+                    wall.band_set = dest(wall.band_set)?;
+                }
+            }
             r.insert_leaf(k, s)
                 .map_err(|_| CaptureRefusal::RoomTooLarge)?;
             laid += 1;
         }
+        for (key, value) in &template.edges {
+            if !contains_segment(key, [0, 0], template.size.map(|v| v * 4 - 1)) {
+                return Err(CaptureRefusal::RoomTooLarge);
+            }
+            let mut k = *key;
+            k.x += (origin[0] + step[0] * n) * 4;
+            k.z += (origin[1] + step[1] * n) * 4;
+            let mut v = value.clone();
+            v.band_set = dest(v.band_set)?;
+            if placed.insert(k, v.clone()).is_some_and(|prev| prev != v) {
+                return Err(CaptureRefusal::SeamConflict);
+            }
+        }
+    }
+    for (key, value) in placed {
+        r.edge_overrides.edit(key, |v| *v = value);
     }
     normalize(r);
     *world = work;

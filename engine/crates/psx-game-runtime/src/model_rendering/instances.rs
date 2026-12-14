@@ -380,6 +380,15 @@ impl InstanceActorPoseSnapshot {
     pub const fn pose(&self) -> &ActorPoseSnapshot {
         &self.pose
     }
+
+    /// Compose the final procedural layer without copying the model or pose.
+    pub fn set_articulation(
+        &mut self,
+        rig: &'static [psx_engine::articulation::Bend; 6],
+        turns: [i16; 6],
+    ) {
+        self.pose.set_articulation(rig, turns);
+    }
 }
 
 /// Resolve one cooked/live model instance into its authoritative pose for one

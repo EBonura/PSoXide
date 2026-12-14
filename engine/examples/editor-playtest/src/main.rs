@@ -112,13 +112,17 @@ mod damage_numbers;
 mod debug_runtime;
 #[cfg(feature = "emulator-telemetry")]
 use debug_runtime::*;
+mod cockpit;
 mod game_logic_runtime;
 mod hook_runtime;
 mod hook_signposting;
 mod image_props_runtime;
 mod input;
+#[cfg(feature = "aletha-motion")]
+mod motion;
 mod level_data;
 mod loc;
+mod lock_ring;
 mod marker_runtime;
 mod model_rendering;
 mod overlay;
@@ -127,15 +131,8 @@ mod player_ranged;
 mod playtest_runtime;
 mod playtest_scene;
 mod playtest_update;
-// The stance HUD: the sprite art and its composition are shared with the host viewer and the
-// showcase, which use only part of them, hence the allowance.
-#[allow(dead_code)]
-#[path = "stance_hud_packets.rs"]
-mod hud_packets;
-#[allow(dead_code)]
-#[path = "stance_hud_sprites.rs"]
-mod hud_sprites;
 mod stance_hud;
+mod traversal;
 mod vitality_circle_runtime;
 use playtest_update::{Gait, LocoPhase};
 #[cfg(feature = "card-trace")]
@@ -277,6 +274,8 @@ struct Playtest {
     loco_gait: Gait,
     /// Tick the current locomotion phase began.
     loco_start_tick: SimTick,
+    #[cfg(feature = "aletha-motion")]
+    stride: motion::Stride,
     /// Winddown variant chosen for the current stop (the gait's winddown from
     /// the stride start, its mirror from the half stride).
     loco_stop_anim: PlayerAnim,
@@ -302,14 +301,20 @@ struct Playtest {
     combat_projectiles: RuntimeCombatProjectiles,
     ranged_ready: combat_input::RangedReady,
     hook_selected: Option<usize>,
+    hook_departure_yaw: psx_engine::Angle,
     hook_burst_started: bool,
+    hook_caught_at: u32,
     hook_fov_delta_q8: i32,
     hook_camera_pitch: i16,
-    hook_visible: u32,
+    hook_guide: Option<usize>,
+    hook_learned: bool,
     hook_travel: Option<psx_game_runtime::hook_points::HookTravel>,
     hook_target: Option<usize>,
     hook_attached: Option<usize>,
+    traversal: Option<traversal::Trip>,
+    raised_decks: [u32; 2],
     fall_from_arch: bool,
+    jump_in_flight: bool,
     hook_charge: psx_game_runtime::hook_points::ArchCharge,
     aim_control: aim_control::AimControl,
     /// Fixed-capacity visual aftermath for stopped combat projectiles.
@@ -470,6 +475,8 @@ struct Playtest {
     /// Only live gameplay entities participate; scenery model instances
     /// never enter the combat target set.
     lock_target: Option<usize>,
+    #[cfg(feature = "stance-exchange")]
+    bolt_guard: Option<(usize, u32)>,
     camera_recenter_requested: bool,
     lock_switch_stick_held: bool,
     /// Consecutive ticks where the hard-lock target is outside break range.
@@ -547,9 +554,11 @@ struct Playtest {
     continue_pending: bool,
     /// A persistent door or lever changed: write the save once things are calm.
     flush_wanted: bool,
-    /// The save write in progress, a few card transactions per frame.
+    /// The save write in progress, at most one transaction per step.
     #[cfg(feature = "background-card-write")]
     card_job: psx_mc::CardJob<{ psx_mc::queue_frames(psx_game_runtime::save::SAVE_BLOCK_BYTES) }>,
+    #[cfg(feature = "background-card-write")]
+    card_error_ticks: u8,
     /// Card-read attempts spent on a pending Continue (bounded).
     continue_tries: u16,
     /// This session resumed from a save: no opening sequence.
@@ -651,12 +660,18 @@ impl Playtest {
             .write(psx_game_runtime::model_rendering::PlayerScarf::new());
         addr_of_mut!((*scene).previous_player_actor_pose).write(None);
         addr_of_mut!((*scene).hook_selected).write(None);
+        addr_of_mut!((*scene).hook_guide).write(None);
         addr_of_mut!((*scene).hook_travel).write(None);
         addr_of_mut!((*scene).hook_target).write(None);
         addr_of_mut!((*scene).hook_attached).write(None);
+        addr_of_mut!((*scene).traversal).write(None);
+        addr_of_mut!((*scene).raised_decks).write([0; 2]);
         addr_of_mut!((*scene).fall_from_arch).write(false);
+        addr_of_mut!((*scene).jump_in_flight).write(false);
         addr_of_mut!((*scene).hook_charge).write(psx_game_runtime::hook_points::ArchCharge::EMPTY);
         addr_of_mut!((*scene).lock_target).write(None);
+        #[cfg(feature = "stance-exchange")]
+        addr_of_mut!((*scene).bolt_guard).write(None);
         addr_of_mut!((*scene).camera_recenter_requested).write(false);
         addr_of_mut!((*scene).soft_lock_target).write(None);
         addr_of_mut!((*scene).active_interactable).write(None);

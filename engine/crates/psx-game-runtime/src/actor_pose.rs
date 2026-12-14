@@ -81,6 +81,11 @@ impl ActorPoseSnapshot {
         self
     }
 
+    /// Set the primary phase before freezing procedural pivots.
+    pub(crate) fn set_phase_q12(&mut self, phase: u32) {
+        self.phase_q12 = phase;
+    }
+
     /// The same pose stamped as tick `tick`: a prediction replays a retained
     /// pose on the coming ticks so the swept contact sees consecutive poses.
     pub const fn with_tick(mut self, tick: SimTick) -> Self {
@@ -132,6 +137,28 @@ impl ActorPoseSnapshot {
             });
     }
 
+    /// Resolve the pivots after blending but before root correction.
+    pub fn set_articulation<const N: usize>(
+        &mut self,
+        rig: &'static [psx_engine::articulation::Bend; N],
+        turns: [i16; N],
+    ) {
+        self.blends.articulation = None;
+        let Some(sample) = self.animation.looped_pose_sample_q12(self.phase_q12) else {
+            return;
+        };
+        let direct = self.blends.empty();
+        self.blends.articulation =
+            psx_engine::articulation::Articulation::sample(rig, turns, |joint| {
+                let pose = sample.pose(joint)?;
+                Some(if direct {
+                    pose
+                } else {
+                    self.blends.blend_toward(pose, joint)
+                })
+            });
+    }
+
     /// The crossfade and layer sampled with the body.
     pub const fn blends(&self) -> PoseBlends<'static> {
         self.blends
@@ -168,7 +195,7 @@ impl ActorPoseSnapshot {
     /// snapshot between ticks without copying it.
     pub fn joint_pose_at(&self, phase_q12: u32, joint: u16) -> Option<JointPose> {
         let primary = self.animation.pose_looped_q12(phase_q12, joint)?;
-        let blended = if self.blends.crossfade.is_none() && self.blends.layer.is_none() {
+        let blended = if self.blends.empty() {
             primary
         } else {
             self.blends.blend_toward(primary, joint)
@@ -338,6 +365,23 @@ mod tests {
         // A half-weight layer on the joint blends from the crossfaded body.
         let half = p.with_weighted_joint_layer(layer, 0, 1, 1 << 11);
         assert_eq!(half.joint_pose(0).unwrap().translation.x, 400);
+        // The pivot follows the blended joint before the root offset.
+        // A quarter turn carries the local socket from +X to +Y.
+        use psx_engine::articulation::{Bend, BendAxis};
+        static RIG: [Bend; 6] = [Bend {
+            mask: 1,
+            parent: 0,
+            axis: BendAxis::Z,
+            bind: [0; 3],
+        }; 6];
+        let mut articulated = half;
+        articulated.set_articulation(&RIG, [1024, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            articulated.joint_world_point(0, [10, 0, 0]),
+            Some(WorldVertex::new(1400, 2010, 3000))
+        );
+        articulated.set_articulation(&RIG, [0; 6]);
+        assert_eq!(articulated.joint_pose(0), half.joint_pose(0));
         // A full layer replaces the joint outright.
         let full = p.with_weighted_joint_layer(layer, 0, 1, 0);
         assert_eq!(full.joint_pose(0).unwrap().translation.x, 550);

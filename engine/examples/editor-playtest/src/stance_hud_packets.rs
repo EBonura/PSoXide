@@ -406,11 +406,9 @@ impl Converter {
     }
 }
 
-/// Translucent bands (the well, and the outline and shadow in the new styles) and two ends; the most
-/// any size has.
-const GLASS_MAX: usize = 7;
-/// Opaque bands: the most any size has (the art has nine bands a size, four of them opaque).
-const OPAQUE_MAX: usize = 4;
+/// Three glass bands and the two ends, plus two solid edges per rail.
+const GLASS_MAX: usize = 5;
+const OPAQUE_MAX: usize = 2;
 
 /// One bar, as quads: made again whenever what it shows changes (a frame of a swap, a step of the
 /// fold, a point of health).
@@ -465,8 +463,8 @@ impl MovingBar {
 /// Every packet of the HUD, built once by [`HudPackets::build`] and linked each frame by
 /// [`HudPackets::link`].
 pub struct HudPackets {
-    /// The emblem of each stance, halfway between them, and the flash of each stance.
-    emblem: [Node; 5],
+    /// Each stance has a full, hollow and flashing emblem.
+    emblem: [Node; 6],
     /// The pills, as they are when lit or empty.
     gems: [Node; COUNT as usize],
     /// Sprites for the effects: a pool of five for each pill that is in one, and four for the
@@ -531,7 +529,7 @@ impl HudPackets {
     /// An empty set, usable in a `static`.
     pub const fn new() -> Self {
         Self {
-            emblem: [Node::ZERO; 5],
+            emblem: [Node::ZERO; 6],
             gems: [Node::ZERO; COUNT as usize],
             effects: [[Node::ZERO; 5]; FX_SLOTS],
             partial: [Node::ZERO; 4],
@@ -568,7 +566,8 @@ impl HudPackets {
         for (i, look) in [
             EmblemLook::Of(Stance::Horizon),
             EmblemLook::Of(Stance::Zenith),
-            EmblemLook::Halfway,
+            EmblemLook::Cooling(Stance::Horizon),
+            EmblemLook::Cooling(Stance::Zenith),
             EmblemLook::Pulse(Stance::Horizon),
             EmblemLook::Pulse(Stance::Zenith),
         ]
@@ -616,12 +615,21 @@ impl HudPackets {
     #[inline(never)]
     #[cfg_attr(target_arch = "mips", optimize(size))]
     fn set_up(&mut self, state: &HudState) {
-        let origin = self.origin;
+        let regroup = self.shown.as_ref().is_some_and(|old| old.paired) != state.paired;
         let vram = self.vram;
         let atlas = (vram.atlas_u, vram.atlas_v);
         for k in 0..COUNT as usize {
+            let origin = state.gem_origin(self.origin, k as i32);
             let extras = pill_state(origin, state, k as i32);
-            if extras.lit != self.gem_lit[k] {
+            if regroup {
+                self.gems[k].set_sprite(
+                    gem_op(origin, k as i32, extras.lit),
+                    atlas,
+                    &vram,
+                    self.modes,
+                );
+                self.gem_lit[k] = extras.lit;
+            } else if extras.lit != self.gem_lit[k] {
                 self.gems[k].set_clut(vram.clut_word(gem_clut(extras.lit)));
                 self.gem_lit[k] = extras.lit;
             }
@@ -659,8 +667,8 @@ impl HudPackets {
         self.lay_out(state, &sc);
         let emblem = match sc.emblem {
             EmblemLook::Of(s) => s.index(),
-            EmblemLook::Halfway => 2,
-            EmblemLook::Pulse(s) => 3 + s.index(),
+            EmblemLook::Cooling(s) => 2 + s.index(),
+            EmblemLook::Pulse(s) => 4 + s.index(),
         };
         let pills = if state.ammo_hint {
             COUNT as usize
@@ -862,7 +870,9 @@ mod tests {
         ];
         state.ammo_reveal = next(u32::from(REVEAL_MAX) + 1) as u8;
         state.pulse = next(4) == 0;
+        state.cooling = next(3) == 0;
         state.ammo_hint = next(4) == 0;
+        state.paired = next(2) == 0;
         state.partial = next(4) as u8;
         for slot in state.fx.iter_mut() {
             let (pill, wait) = (next(COUNT as u32) as u8, next(4) as u8);

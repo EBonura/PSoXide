@@ -1,5 +1,5 @@
 //! Small fixed-step cloth ribbon, enabled by a model's `scarf_neck` socket.
-//! Simulation owns sixteen particles; drawing never advances physics.
+//! Simulation drives five pairs of control points. Drawing never advances physics.
 
 use super::*;
 use psx_engine::{LoadedAnchoredCameraGte, Vec3I16, ViewVertex, WorldRenderLayer};
@@ -8,21 +8,43 @@ use psx_math::int32::isqrt_i32;
 
 const ROWS: usize = 8;
 const POINTS: usize = ROWS * 2;
+// Both edges of rows 1, 3, 5 and 7. The neck pins occupy row zero.
+const FREE: [usize; 8] = [2, 3, 6, 7, 10, 11, 14, 15];
 /// Tail row spacing is `height / TAIL_PITCH`. The simulation segment length,
 /// the rest pose and the velocity clamp all derive from it.
-const TAIL_PITCH: i32 = 21;
-/// Tail strip width at the first row is `height / TAIL_WIDTH`; the last row
-/// keeps `(TAIL_TAPER - 7) / TAIL_TAPER` of it, so the strip stays a scarf.
-const TAIL_WIDTH: i32 = 22;
-const TAIL_TAPER: i32 = 40;
-/// The tail hangs from the character's right shoulder (model -x), in 1/1024
-/// of the height, not from the middle of the back.
-const TAIL_SIDE: i32 = -50;
-/// Rest depth behind the neck anchor per row, in 1/1024 of the height. The
-/// first rows leave the wrap and the rest settle on the torso capsule.
-const TAIL_BACK: [i32; ROWS] = [30, 52, 76, 98, 102, 102, 102, 102];
+const TAIL_PITCH: i32 = 15;
+// Cross a low folded edge at the throat and carry the right side back
+// to a raised knot. All pattern dimensions are in 1/1024 of body height.
+const WRAP: [[Point; 2]; 8] = [
+    [[37, 9, -2], [55, -20, 0]],
+    [[28, 5, 25], [40, -29, 34]],
+    [[2, -3, 33], [-12, -46, 42]],
+    [[-28, 8, 24], [-48, -29, 29]],
+    [[-40, 14, -4], [-65, -20, -8]],
+    [[-33, 17, -35], [-72, -25, -48]],
+    [[0, 9, -44], [0, -21, -64]],
+    [[30, 6, -32], [45, -23, -38]],
+];
+// The root seam shares both corners of the wrap, even after quantisation.
+const SEAM: [usize; 2] = [5, 6];
+const TAIL_WIDTH: [i32; ROWS] = [74, 80, 76, 70, 65, 56, 43, 19];
+const TAIL_BACK: [i32; ROWS] = [56, 104, 129, 136, 139, 141, 142, 143];
 const Q: i32 = 16;
 type Point = [i32; 3];
+
+/// Ordinary ribbon offsets fit in 15 signed bits. Three squares then
+/// fit together in i32. Keep the saturating path for oversized actors.
+#[inline(always)]
+fn length_squared([x, y, z]: Point) -> i32 {
+    let biased = |v: i32| v.wrapping_add(16384) as u32;
+    if (biased(x) | biased(y) | biased(z)) < 32768 {
+        x * x + y * y + z * z
+    } else {
+        x.saturating_mul(x)
+            .saturating_add(y.saturating_mul(y))
+            .saturating_add(z.saturating_mul(z))
+    }
+}
 // The fixed-update cloth solve has no live renderer/collision scratch data.
 // The guest build proves its complete call tree fits in the scratchpad.
 type ScarfStack = psx_engine::scratchpad::ScratchpadStack<0, { psx_engine::scratchpad::SIZE }>;
@@ -63,6 +85,16 @@ impl PlayerScarf {
         self.active
     }
 
+    /// Carry the local cloth frame with a moving support. Both particle
+    /// histories stay relative to the anchor, preserving their velocity.
+    pub fn carry(&mut self, delta: [i32; 3]) {
+        if self.active {
+            self.anchor.x += delta[0];
+            self.anchor.y += delta[1];
+            self.anchor.z += delta[2];
+        }
+    }
+
     /// Sample the attachment and advance exactly once for this simulation tick.
     /// Teleports, model replacements and clock discontinuities reset the ribbon.
     pub fn tick(
@@ -100,7 +132,7 @@ impl PlayerScarf {
                 .translation
                 .y
                 .saturating_add(offset[1])
-                .saturating_sub(height / 20),
+                .saturating_sub(height / 32),
             joint.translation.z.saturating_add(offset[2]),
         );
         // SAFETY: this phase only mutates owned particle arrays. Attachment
@@ -136,7 +168,8 @@ impl PlayerScarf {
         floor_y: i32,
         hz: VideoHz,
     ) {
-        let height = height.clamp(128, 4096);
+        // A gallery actor is 90 world units high after visual scaling.
+        let height = height.clamp(64, 4096);
         if self.active && tick == self.tick && model == self.model {
             return;
         }
@@ -171,13 +204,20 @@ impl PlayerScarf {
             self.previous = self.points;
             return;
         }
-        // Rebase both Verlet positions without dragging free particles with
-        // the moving attachment. The displacement becomes physical inertia.
+        // Follow fast translations in a moving frame. A sprint moves the
+        // collar by more than two spans per solve. Limit relative travel
+        // before integrating so a dash cannot pull the first row straight.
+        // Offset both histories equally to preserve the cloth velocity.
         let bound = height * Q * 2;
-        for i in 0..POINTS {
-            for (axis, d) in delta.iter().enumerate() {
-                self.points[i][axis] = (self.points[i][axis] + d * Q).clamp(-bound, bound);
-                self.previous[i][axis] = (self.previous[i][axis] + d * Q).clamp(-bound, bound);
+        let lag = height * Q / 40;
+        let shift = delta.map(|d| (d * (Q * 3 / 4)).clamp(-lag, lag));
+        let solve = tick.wrapping_sub(self.solve_tick) >= 2;
+        // Interpolated rows are rebuilt below on solve ticks. They have
+        // no velocity history and never feed a control point.
+        for i in FREE {
+            for (axis, d) in shift.iter().enumerate() {
+                self.points[i][axis] = (self.points[i][axis] + d).clamp(-bound, bound);
+                self.previous[i][axis] = (self.previous[i][axis] + d).clamp(-bound, bound);
             }
         }
         let pins = [self.rest_point(0, 0), self.rest_point(0, 1)];
@@ -186,7 +226,12 @@ impl PlayerScarf {
         // Cloth solves at a fixed half-video rate (30 Hz NTSC, 25 Hz PAL),
         // independent of rendered frames. The animated neck still updates on
         // every gameplay tick, and both histories rebase together above.
-        if tick.wrapping_sub(self.solve_tick) < 2 {
+        if !solve {
+            for i in [4, 5, 8, 9, 12, 13] {
+                for (axis, d) in shift.iter().enumerate() {
+                    self.points[i][axis] = (self.points[i][axis] + d).clamp(-bound, bound);
+                }
+            }
             for i in 2..POINTS {
                 self.collide_body(i, floor_y);
             }
@@ -196,72 +241,84 @@ impl PlayerScarf {
         let segment = height * Q / TAIL_PITCH;
         let hz = hz.as_nonzero_u32() as i32 / 2;
         let gravity = (height * 3600 / (64 * hz * hz)).max(1);
-        let damping = if hz <= 25 { 236 } else { 240 };
-        for i in 2..POINTS {
+        let damping = if hz <= 25 { 219 } else { 225 };
+        // Pressure peaks near the knot. A travelling fold changes sign
+        // across the ribbon and sheds lift toward the free end.
+        let drag = |d: i32| (d * Q / 8).clamp(-gravity * 2, gravity * 2);
+        let (dx, dz) = (drag(delta[0]), drag(delta[2]));
+        let speed = (dx.abs() + dz.abs()).min(gravity * 2);
+        for i in FREE {
             let old = self.points[i];
             for (axis, o) in old.iter().enumerate() {
                 let velocity =
                     ((o - self.previous[i][axis]) * damping / 256).clamp(-segment, segment);
                 self.points[i][axis] = (o + velocity).clamp(-bound, bound);
             }
-            self.points[i][1] -= gravity;
+            let row = (i / 2) as i32;
+            let phase = (tick as i32 & 31) - row * 2;
+            let wave = 8 - ((phase & 31) - 16).abs();
+            let bias = if i & 1 == 0 { 1 } else { -1 };
+            let lift = speed * (30 - 6 * row + wave * row * 3 / 4 + bias * wave / 2) / 32;
+            // Counter the off-center knot. The fold crosses the spine
+            // instead of tracking the same arm for the entire stride.
+            let sway = (wave - 5) * row;
+            self.points[i][0] += (dx * row * 3 + dz * sway / 4) / 32;
+            self.points[i][1] += lift - gravity;
+            self.points[i][2] += (dz * row * 3 - dx * sway / 4) / 32;
             self.previous[i] = old;
         }
+        // A short span keeps the fold at the neck. Longer spans carry
+        // tension down both edges, with alternating braces to resist twist.
         for _ in 0..2 {
-            self.points[..2].copy_from_slice(&pins);
-            for row in 0..ROWS {
-                self.constrain(row * 2, row * 2 + 1, self.width(row).pow(2), 256);
-                if row > 0 {
-                    for side in 0..2 {
-                        self.constrain(
-                            (row - 1) * 2 + side,
-                            row * 2 + side,
-                            segment * segment,
-                            256,
-                        );
-                    }
-                    let width = (self.width(row - 1) + self.width(row)) / 2;
-                    let diagonal_squared = segment * segment + width * width;
-                    // Alternate diagonals resist shearing without doubling the solve.
-                    self.constrain(
-                        (row - 1) * 2 + (row & 1),
-                        row * 2 + 1 - (row & 1),
-                        diagonal_squared,
-                        192,
-                    );
-                }
-                if row > 1 {
-                    for side in 0..2 {
-                        self.constrain(
-                            (row - 2) * 2 + side,
-                            row * 2 + side,
-                            segment * segment * 4,
-                            48,
-                        );
-                    }
-                }
+            let mut prev = 0;
+            let mut width = self.width(0);
+            let mut brace = 1;
+            for row in (1..ROWS).step_by(2) {
+                let next_width = self.width(row);
+                let span = segment * (row - prev) as i32;
+                let cross = (width + next_width) / 2;
+                let a = prev * 2;
+                let b = row * 2;
+                self.constrain(b, b + 1, next_width * next_width, 256);
+                self.constrain(a, b, span * span, 256);
+                self.constrain(a + 1, b + 1, span * span, 256);
+                self.constrain(a + brace, b + 1 - brace, span * span + cross * cross, 192);
+                brace ^= 1;
+                prev = row;
+                width = next_width;
             }
-            for i in 2..POINTS {
+            for i in FREE {
                 self.collide_body(i, floor_y);
             }
         }
-        self.points[..2].copy_from_slice(&pins);
-        self.previous[..2].copy_from_slice(&pins);
+        // Keep the eight-row mesh. The three intermediate cross sections
+        // follow their neighbours but still clear the torso and floor.
+        for i in [4, 5, 8, 9, 12, 13] {
+            self.points[i] =
+                core::array::from_fn(|k| (self.points[i - 2][k] + self.points[i + 2][k]) / 2);
+            self.collide_body(i, floor_y);
+        }
     }
 
     fn width(&self, row: usize) -> i32 {
-        self.height * Q * (TAIL_TAPER - row as i32) / (TAIL_WIDTH * TAIL_TAPER)
+        self.height * Q * TAIL_WIDTH[row] / 1024
     }
 
     fn rest_point(&self, row: usize, side: usize) -> Point {
+        if row == 0 {
+            return rotate(
+                self.basis,
+                WRAP[SEAM[side]][1].map(|v| v * self.height * Q / 1024),
+            );
+        }
         let local = [
-            self.height * Q * TAIL_SIDE / 1024
+            -self.height * Q * (38 + 5 * row as i32) / 1024
                 + if side == 0 {
                     -self.width(row) / 2
                 } else {
                     self.width(row) / 2
                 },
-            -self.height * Q / 80 - row as i32 * self.height * Q / TAIL_PITCH,
+            -self.height * Q / 64 - row as i32 * self.height * Q / TAIL_PITCH,
             -self.height * Q * TAIL_BACK[row] / 1024,
         ];
         rotate(self.basis, local)
@@ -271,33 +328,26 @@ impl PlayerScarf {
         let mut pa = self.points[a];
         let mut pb = self.points[b];
         let delta = core::array::from_fn::<_, 3, _>(|k| pb[k] - pa[k]);
-        let squared = delta
-            .iter()
-            .map(|v| v.saturating_mul(*v))
-            .fold(0i32, i32::saturating_add);
+        let squared = length_squared(delta);
         // Position-based length correction using squared distances. This
         // converges around the rest length without a square root per link.
         // Divide before multiplying to keep all arithmetic in signed 32 bits.
         let ratio = (squared - rest_squared) / (squared.saturating_add(rest_squared) / 256).max(1);
         let factor = ratio.clamp(-256, 256) * stiffness / 256;
+        if factor == 0 {
+            return;
+        }
+        debug_assert!(b >= 2);
         let free_a = a >= 2;
-        let free_b = b >= 2;
-        let both_free = free_a && free_b;
         for k in 0..3 {
             // Keep these constant divisions: a runtime 256/512 selection
             // otherwise emits three expensive MIPS DIVs for every constraint.
             let correction = delta[k] * factor / 256;
-            let correction = if both_free {
-                correction / 2
-            } else {
-                correction
-            };
+            let correction = if free_a { correction / 2 } else { correction };
             if free_a {
                 pa[k] += correction;
             }
-            if free_b {
-                pb[k] -= correction;
-            }
+            pb[k] -= correction;
         }
         self.points[a] = pa;
         self.points[b] = pb;
@@ -309,21 +359,20 @@ impl PlayerScarf {
         let center_y = p[1].clamp(-self.height * Q / 3, -self.height * Q / 8);
         let d = [p[0], p[1] - center_y, p[2]];
         let radius = self.height * Q / 9;
-        let d2 = d
-            .iter()
-            .map(|x| x.saturating_mul(*x))
-            .fold(0i32, i32::saturating_add);
-        if d2 < radius * radius {
-            let len = isqrt_i32(d2).max(1);
-            if d2 == 0 {
-                self.points[i][2] = -radius;
-            } else {
-                let factor = (radius * 256 + len - 1) / len;
-                self.points[i] = [
-                    d[0] * factor / 256,
-                    center_y + d[1] * factor / 256,
-                    d[2] * factor / 256,
-                ];
+        if d[2].unsigned_abs() < radius as u32 {
+            let d2 = length_squared(d);
+            if d2 < radius * radius {
+                let len = isqrt_i32(d2).max(1);
+                if d2 == 0 {
+                    self.points[i][2] = -radius;
+                } else {
+                    let factor = (radius * 256 + len - 1) / len;
+                    self.points[i] = [
+                        d[0] * factor / 256,
+                        center_y + d[1] * factor / 256,
+                        d[2] * factor / 256,
+                    ];
+                }
             }
         }
         self.points[i][1] = self.points[i][1].max((floor_y - self.anchor.y + 8) * Q);
@@ -386,16 +435,6 @@ impl PlayerScarf {
         // The upper edge hugs the neck; the wider lower edge folds onto the
         // collarbones with an off-centre front point. Unequal heights and
         // depths avoid the rigid, circular tube silhouette of the first wrap.
-        const WRAP: [[Point; 2]; 8] = [
-            [[30, 4, -2], [40, -20, 0]],
-            [[23, 0, 20], [32, -28, 28]],
-            [[2, -5, 27], [-4, -40, 38]],
-            [[-23, 4, 20], [-32, -26, 28]],
-            [[-31, 6, -4], [-40, -18, -5]],
-            [[-24, 4, -31], [-32, -20, -38]],
-            [[0, 2, -39], [0, -22, -46]],
-            [[25, 4, -29], [33, -18, -35]],
-        ];
         for (i, edge) in WRAP.into_iter().enumerate() {
             for (side, point) in edge.into_iter().enumerate() {
                 let v = rotate(self.basis, point.map(|axis| axis * self.height / 1024));
@@ -406,7 +445,10 @@ impl PlayerScarf {
                 );
             }
         }
-        for i in 0..POINTS {
+        for (side, edge) in SEAM.into_iter().enumerate() {
+            vertices[16 + side] = vertices[edge * 2 + 1];
+        }
+        for i in 2..POINTS {
             vertices[16 + i] = WorldVertex::new(
                 self.anchor.x + self.points[i][0] / Q,
                 self.anchor.y + self.points[i][1] / Q,
@@ -453,6 +495,7 @@ impl PlayerScarf {
                 views[i] = camera.view_vertex(vertices[i]);
                 cpu_projected[i] = camera.projection.project_view(views[i]);
             }
+            keep_tail_visible(&mut cpu_projected[16..]);
         }
         // While the dash rebuilds the cloth, its textured triangles are the
         // intact mesh, so a corner shared by up to six of them is transformed
@@ -474,7 +517,12 @@ impl PlayerScarf {
                     [210, 190, 230, 205, 174, 190, 200, 224][strip],
                 )
             } else {
-                (16 + (strip - 8) * 2, 18 + (strip - 8) * 2, 220)
+                let row = strip - 8;
+                (
+                    16 + row * 2,
+                    18 + row * 2,
+                    [178, 210, 227, 212, 194, 215, 236][row],
+                )
             };
             for (facet, (indices, brightness)) in [
                 ([a, b, a + 1], shade),
@@ -643,6 +691,53 @@ impl PlayerScarf {
         submitted +=
             world.submit_solid_gouraud_faces(triangles, &projected, &batch[..batch_len], options);
         submitted
+    }
+}
+
+/// At side angles the two cloth edges can land on the same pixel row.
+/// Keep two pixels of thickness along the visible fold without adding
+/// geometry, moving the knot or altering the simulation and depth values.
+#[inline(never)]
+fn keep_tail_visible(tail: &mut [Option<ProjectedVertex>]) {
+    let (Some(root), Some(tip)) = (tail[0], tail[POINTS - 2]) else {
+        return;
+    };
+    let dx = i32::from(tip.sx) - i32::from(root.sx);
+    let dy = i32::from(tip.sy) - i32::from(root.sy);
+    if dx.abs() < 12
+        || dx.abs() * 2 < dy.abs()
+        || dx.abs() > 4096
+        || tail.iter().any(Option::is_none)
+    {
+        return;
+    }
+    let Some(other) = tail[1] else { return };
+    let seam = (i32::from(other.sy) - i32::from(root.sy)) * dx
+        - (i32::from(other.sx) - i32::from(root.sx)) * dy;
+    let direction = if seam == 0 || (seam < 0) == (dx < 0) {
+        1
+    } else {
+        -1
+    };
+    for edge in tail[2..].chunks_exact_mut(2) {
+        let [Some(a), Some(b)] = edge else { continue };
+        let across = i32::from(b.sy) - i32::from(a.sy);
+        let skew = i32::from(b.sx) - i32::from(a.sx);
+        // Edge vectors nearly parallel to the projected length also
+        // collapse. Keep the existing centre, winding and texture seam.
+        // |dx| <= 4096, |dy| <= 8192, so signed 16-bit screen
+        // coordinate differences cannot overflow either product or sum.
+        let area = across * dx - skew * dy;
+        if area.abs() < 2 * dx.abs() {
+            let x = ((i32::from(a.sx) + i32::from(b.sx)) >> 1) as i16;
+            let y = ((i32::from(a.sy) + i32::from(b.sy)) >> 1) as i16;
+            a.sx = x;
+            b.sx = x;
+            a.sy = y.saturating_sub(direction);
+            b.sy = y.saturating_add(direction);
+        } else if (area < 0) != ((dx < 0) != (direction < 0)) {
+            core::mem::swap(a, b);
+        }
     }
 }
 
@@ -822,6 +917,182 @@ mod tests {
     use super::*;
     use psx_engine::{DepthBand, DepthRange, OtFrame, WorldProjection, WorldTriCommand};
     use psx_gpu::{ot::OrderingTable, prim::TriGouraud};
+
+    #[test]
+    fn intermediate_sections_span_both_edges_and_clear_a_rising_floor() {
+        for hz in [VideoHz::NTSC, VideoHz::PAL] {
+            let mut s = PlayerScarf::new();
+            let mut clear_rows = [0; 3];
+            for t in 0..360 {
+                let floor = if (180..240).contains(&t) { 48 } else { 0 };
+                let z = (t as i32 - 30).clamp(0, 90) * 3;
+                s.advance(
+                    t,
+                    1,
+                    WorldVertex::new(0, 78, z),
+                    Mat3I16::IDENTITY,
+                    90,
+                    floor,
+                    hz,
+                );
+                for (r, row) in [2, 4, 6].into_iter().enumerate() {
+                    for i in [row * 2, row * 2 + 1] {
+                        let p = s.points[i];
+                        assert!(p[1] >= (floor - 78 + 8) * Q);
+                        if t != 0 && s.solve_tick == t {
+                            let mid: Point = core::array::from_fn(|k| {
+                                (s.points[i - 2][k] + s.points[i + 2][k]) / 2
+                            });
+                            if mid[2].abs() >= 90 * Q / 9 && mid[1] >= (floor - 78 + 8) * Q {
+                                assert_eq!(p, mid);
+                                clear_rows[r] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(clear_rows.into_iter().all(|n| n > 0));
+        }
+    }
+
+    #[test]
+    fn squared_offsets_match_saturating_math_at_both_limits() {
+        let samples = [
+            i32::MIN,
+            -46341,
+            -16385,
+            -16384,
+            -1,
+            0,
+            1,
+            16383,
+            16384,
+            46340,
+            i32::MAX,
+        ];
+        for x in samples {
+            for y in samples {
+                for z in samples {
+                    let expected = [x, y, z]
+                        .into_iter()
+                        .map(|v| v.saturating_mul(v))
+                        .fold(0, i32::saturating_add);
+                    assert_eq!(length_squared([x, y, z]), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_on_tail_preserves_pins_and_avoids_collapsed_rows() {
+        for sign in [-1i16, 1] {
+            let mut tail: [Option<ProjectedVertex>; POINTS] = core::array::from_fn(|i| {
+                Some(ProjectedVertex {
+                    sx: 160 + sign * 6 * (i / 2) as i16,
+                    sy: 120,
+                    sz: 220 + i as i32,
+                })
+            });
+            let original = tail;
+            keep_tail_visible(&mut tail);
+            for (i, p) in tail.iter().enumerate() {
+                let p = p.unwrap();
+                let old = original[i].unwrap();
+                assert_eq!((p.sx, p.sz), (old.sx, old.sz));
+                assert_eq!((p.sy - old.sy).abs(), i16::from(i >= 2));
+            }
+            let mut clipped = original;
+            clipped[8] = None;
+            keep_tail_visible(&mut clipped);
+            assert_eq!(clipped[3].unwrap().sy, 120);
+        }
+    }
+
+    #[test]
+    fn gallery_sprint_has_a_free_tip_and_dash_cannot_pull_the_seam_apart() {
+        for hz in [VideoHz::NTSC, VideoHz::PAL] {
+            let mut s = PlayerScarf::new();
+            let mut highest = i32::MIN;
+            let mut lowest = i32::MAX;
+            let mut left = i32::MAX;
+            let mut right = i32::MIN;
+            for t in 0..420u32 {
+                let run = (t as i32 - 60).clamp(0, 120);
+                let dash = (t as i32 - 180).clamp(0, 12);
+                let z = run * 13 / 2 + dash * 13;
+                s.advance(
+                    t,
+                    1,
+                    WorldVertex::new(0, 78, z),
+                    Mat3I16::IDENTITY,
+                    90,
+                    0,
+                    hz,
+                );
+                for side in 0..2 {
+                    let seam = s.points[side];
+                    let gap = core::array::from_fn(|k| s.points[2 + side][k] - seam[k]);
+                    assert!(length_squared(gap) < (13 * Q).pow(2), "t={t} gap={gap:?}");
+                    let reach = core::array::from_fn(|k| s.points[14 + side][k] - seam[k]);
+                    assert!(
+                        length_squared(reach) < (54 * Q).pow(2),
+                        "t={t} reach={reach:?}"
+                    );
+                }
+                let y = (s.points[14][1] + s.points[15][1]) / 2;
+                if (120..180).contains(&t) {
+                    let x = (s.points[14][0] + s.points[15][0]) / 2;
+                    left = left.min(x);
+                    right = right.max(x);
+                    highest = highest.max(y);
+                    lowest = lowest.min(y);
+                    assert!(s.points[14][2] < -30 * Q);
+                }
+            }
+            assert!(left < 0 && right > 0, "tip range {left}..{right}");
+            assert!(highest < -8 * Q && highest - lowest > 5 * Q);
+            assert!(s.points[14][1] < -36 * Q);
+        }
+    }
+
+    #[test]
+    fn gallery_scarf_trails_during_motion_and_settles_on_stop() {
+        for hz in [VideoHz::NTSC, VideoHz::PAL] {
+            let mut s = PlayerScarf::new();
+            let mut run = [0; 3];
+            let mut rest = [0; 3];
+            for tick in 0..480 {
+                let z = (tick as i32 - 120).clamp(0, 120) * 3;
+                s.advance(
+                    tick,
+                    1,
+                    WorldVertex::new(0, 78, z),
+                    Mat3I16::IDENTITY,
+                    90,
+                    0,
+                    hz,
+                );
+                assert_eq!(s.height, 90);
+                assert!(s.width(7) < s.width(0) / 3);
+                assert!(s.width(7) > Q);
+                for side in 0..2 {
+                    assert_eq!(s.points[side], s.rest_point(0, side));
+                }
+                let tip = core::array::from_fn(|k| (s.points[14][k] + s.points[15][k]) / (2 * Q));
+                if tick == 119 {
+                    rest = tip;
+                }
+                if tick == 239 {
+                    run = tip;
+                }
+                if tick == 479 {
+                    assert!(run[2] < rest[2] - 8, "rest {rest:?}, run {run:?}");
+                    assert!(run[1] > tip[1] + 5, "run {run:?}, settled {tip:?}");
+                    assert!(tip[1] < -34, "settled {tip:?}");
+                }
+            }
+        }
+    }
     fn step(s: &mut PlayerScarf, t: u32, x: i32, z: i32) {
         s.advance(
             t,
@@ -833,6 +1104,25 @@ mod tests {
             VideoHz::NTSC,
         );
     }
+    #[test]
+    fn moving_support_preserves_the_relative_cloth_motion() {
+        let mut carried = PlayerScarf::new();
+        let mut stationary = PlayerScarf::new();
+        for tick in 1..47 {
+            let x = tick as i32 * 11;
+            step(&mut stationary, tick, x, 0);
+            carried.carry([160, 0, -60]);
+            step(
+                &mut carried,
+                tick,
+                x + tick as i32 * 160,
+                -(tick as i32) * 60,
+            );
+            assert_eq!(carried.points, stationary.points);
+            assert_eq!(carried.previous, stationary.previous);
+        }
+    }
+
     #[test]
     fn pins_follow_pose_and_tail_has_inertia_without_unbounded_stretch() {
         let mut s = PlayerScarf::new();

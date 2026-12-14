@@ -145,6 +145,60 @@ fn read_back(dev: Logged, name: &str, buf: &mut [u8]) -> Result<usize> {
 }
 
 #[test]
+fn verified_overwrite_checks_each_commit_before_publishing() {
+    for corrupt in [false, true] {
+        let mut dev = Logged::on(&formatted_with(&[(NAME, b"old")]));
+        let mut job = CardJob::<{ queue_frames(3) }>::new();
+        job.begin();
+        let mut pending = None;
+        let mut progress = 0;
+        for now in 0..1000 {
+            dev.now = now;
+            let count = dev.count;
+            let step = job.step_verified(&mut dev, now);
+            assert!(dev.count <= count + 1);
+            if dev.count > count {
+                match dev.ops[count].1 {
+                    Op::Write(frame) => {
+                        assert!(pending.replace((now, frame)).is_none());
+                        if corrupt {
+                            dev.inner.write_frame(frame, &[0; FRAME_SIZE]).unwrap();
+                        }
+                    }
+                    Op::Read(frame) if pending.is_some() => {
+                        let (sent, expected) = pending.take().unwrap();
+                        assert_eq!(frame, expected);
+                        assert!(now - sent >= SETTLE_VBLANKS);
+                    }
+                    _ => {}
+                }
+            }
+            match step {
+                Ok(Step::NeedsPlan) => job.plan(|c| c.write(NAME, "T", b"new")).unwrap(),
+                Ok(Step::Done) => {
+                    assert!(!corrupt);
+                    break;
+                }
+                Err(Error::BadChecksum) if corrupt => {
+                    assert_eq!(dev.writes(), 1);
+                    break;
+                }
+                other => {
+                    other.unwrap();
+                }
+            }
+            assert!(job.progress_q8() >= progress);
+            progress = job.progress_q8();
+        }
+        assert!(!job.is_busy());
+        assert!(pending.is_none());
+        let mut data = [0; 3];
+        assert_eq!(read_back(dev, NAME, &mut data), Ok(3));
+        assert_eq!(&data, if corrupt { b"old" } else { b"new" });
+    }
+}
+
+#[test]
 fn a_job_leaves_the_card_byte_identical_to_the_blocking_call() {
     let old = [0x11u8; 9_000];
     let new = [0x22u8; 9_500];

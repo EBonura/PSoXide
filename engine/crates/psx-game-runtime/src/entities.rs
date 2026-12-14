@@ -2282,6 +2282,11 @@ impl<const MAX_ENTITIES: usize> GameEntities<MAX_ENTITIES> {
             flinches: self.flinch_ticks[index] != 0,
         };
         let (out, reaction) = self.land(index, strike, stats, posture);
+        let reaction = if records[index].flags & game_entity_flags::SIGNAL_SCOUT != 0 {
+            Some(Reaction::Stagger)
+        } else {
+            reaction
+        };
         if out.parried {
             // Nothing landed: not a connection. The attacker's side of it
             // (the riposte) is [`Self::answer_strike`].
@@ -2496,6 +2501,10 @@ impl<const MAX_ENTITIES: usize> GameEntities<MAX_ENTITIES> {
                 // the death one-shot plays out and then holds its
                 // final frame (see clip_for_state).
                 self.state_ticks[index] = self.state_ticks[index].saturating_add(delta_ticks);
+                if record.flags & game_entity_flags::SIGNAL_SCOUT != 0 && self.py(index) > record.y
+                {
+                    self.scout_height(record, index, 0, delta_ticks);
+                }
                 index += 1;
                 continue;
             }
@@ -2525,6 +2534,11 @@ impl<const MAX_ENTITIES: usize> GameEntities<MAX_ENTITIES> {
             }
             stats.thought += 1;
             self.state_ticks[index] = self.state_ticks[index].saturating_add(delta_ticks);
+            if record.flags & game_entity_flags::SIGNAL_SCOUT != 0 {
+                self.tick_scout(records, index, input, mover, delta_ticks, &mut stats);
+                index += 1;
+                continue;
+            }
             match state {
                 GameEntityState::Idle => self.tick_idle(record, index, input, mover, &mut stats),
                 GameEntityState::Patrol => {
@@ -2875,6 +2889,7 @@ impl<const MAX_ENTITIES: usize> GameEntities<MAX_ENTITIES> {
             let record = &records[index];
             let state = self.state(index);
             let ready = state == GameEntityState::Aggro
+                && record.flags & game_entity_flags::SIGNAL_SCOUT == 0
                 && self.rivals[index] == NO_RIVAL
                 // A dry cannon must not monopolize the shared attack slot
                 // while another enemy has a legal attack available.
@@ -3200,6 +3215,85 @@ impl<const MAX_ENTITIES: usize> GameEntities<MAX_ENTITIES> {
             input.target.position[2],
         ];
         mover.line_of_sight(record.room, from, to)
+    }
+
+    // The authored spawn is the landing pad. Keep the motor and hurt volume
+    // together, including on ticks that cross the end of the descent.
+    fn scout_height(
+        &mut self,
+        record: &LevelGameEntityRecord,
+        index: usize,
+        lift: i32,
+        delta: u16,
+    ) {
+        let y = self.py(index);
+        let step = (i32::from(self.body(record).height) / 10).max(1) * i32::from(delta);
+        let goal = record.y.saturating_add(lift);
+        let next = goal.clamp(y.saturating_sub(step), y.saturating_add(step));
+        self.motors[index].relocate(RoomPoint::new(record.x, next, record.z));
+    }
+
+    fn tick_scout(
+        &mut self,
+        records: &[LevelGameEntityRecord],
+        index: usize,
+        input: GameEntityTickInput<'_>,
+        mover: &mut impl FighterWorld,
+        delta: u16,
+        stats: &mut GameEntityTickStats,
+    ) {
+        let record = &records[index];
+        let ticks = self.state_ticks[index];
+        let signal = u16::from(record.reaction_ticks).max(1);
+        let height = i32::from(self.body(record).height);
+        let mut lift = height * 2;
+        match self.state(index) {
+            GameEntityState::Idle => {
+                if self.target_noticed(record, index, input, mover) {
+                    self.enter_state(index, GameEntityState::Aggro, stats);
+                }
+            }
+            GameEntityState::Aggro if ticks >= signal => {
+                // Send once, even when several simulation ticks were batched.
+                if ticks - delta < signal {
+                    if !self.target_in_notice_range(record, index, input)
+                        || !self.target_in_line_of_sight(record, index, input, mover)
+                    {
+                        self.enter_state(index, GameEntityState::Idle, stats);
+                        return;
+                    }
+                    for (ally, other) in records.iter().enumerate().take(self.count()) {
+                        if other.room == record.room
+                            && self.team(ally) == self.team(index)
+                            && other.flags & game_entity_flags::SIGNAL_SCOUT == 0
+                            && !self.away(ally)
+                            && matches!(
+                                self.state(ally),
+                                GameEntityState::Idle | GameEntityState::Patrol
+                            )
+                        {
+                            self.remember_target(ally, input.target.position);
+                            self.enter_state(ally, GameEntityState::Aggro, stats);
+                        }
+                    }
+                }
+                // Inspect the belt at blade height before rising to search again.
+                let elapsed = ticks - signal;
+                if elapsed < 78 {
+                    lift = height / 3;
+                } else if elapsed >= 120 {
+                    self.enter_state(index, GameEntityState::Idle, stats);
+                }
+            }
+            GameEntityState::Aggro => {}
+            _ => {
+                lift = 0;
+                if ticks >= 120 {
+                    self.enter_state(index, GameEntityState::Idle, stats);
+                }
+            }
+        }
+        self.scout_height(record, index, lift, delta);
     }
 
     fn tick_idle(
@@ -4587,6 +4681,58 @@ mod tests {
         entities.tick(&REACTIVE, near_input(), &mut OpenWorld);
         entities.tick(&REACTIVE, near_input(), &mut OpenWorld);
         assert_ne!(entities.clip_for_state(&REACTIVE, 0).clip, 9);
+    }
+
+    static LOOKOUT: [LevelGameEntityRecord; 2] = [
+        test_record(1000, 3000, 0, 100, game_entity_flags::ENABLED),
+        LevelGameEntityRecord {
+            reaction_ticks: 60,
+            ..test_record(
+                1000,
+                1000,
+                0,
+                600,
+                game_entity_flags::ENABLED | game_entity_flags::SIGNAL_SCOUT,
+            )
+        },
+    ];
+
+    #[test]
+    fn scout_signals_once_across_a_batched_update_and_never_claims_a_strike() {
+        let mut entities = GameEntities::<3>::EMPTY;
+        entities.spawn_from_records(&LOOKOUT);
+        entities.tick(&LOOKOUT, near_input(), &mut OpenWorld);
+        entities.tick_delta(&LOOKOUT, near_input(), &mut OpenWorld, 59);
+        assert_eq!(entities.state(0), GameEntityState::Idle);
+        assert_eq!(entities.state(1), GameEntityState::Aggro);
+        entities.tick_delta(&LOOKOUT, near_input(), &mut OpenWorld, 3);
+        assert_eq!(entities.state(0), GameEntityState::Aggro);
+        entities.tick(&LOOKOUT, near_input(), &mut OpenWorld);
+        assert_ne!(entities.attack_owner(), Some(1));
+        assert_ne!(
+            (entities.state(0), entities.state_age(0)),
+            (GameEntityState::Aggro, 0)
+        );
+    }
+
+    #[test]
+    fn shooting_a_scout_before_the_signal_grounds_it_and_keeps_guards_idle() {
+        let mut entities = GameEntities::<3>::EMPTY;
+        entities.spawn_from_records(&LOOKOUT);
+        entities.tick(&LOOKOUT, near_input(), &mut OpenWorld);
+        entities.tick_delta(&LOOKOUT, near_input(), &mut OpenWorld, 59);
+        assert!(entities.py(1) > 0);
+        assert!(
+            entities
+                .apply_projectile_hit(&LOOKOUT, 1, VitalityChannelId::One, 1, 0, false)
+                .connected
+        );
+        entities.tick_delta(&LOOKOUT, near_input(), &mut OpenWorld, 30);
+        assert_eq!(entities.py(1), 0);
+        assert_eq!(entities.state(1), GameEntityState::Staggered);
+        assert_eq!(entities.state(0), GameEntityState::Idle);
+        entities.tick_delta(&LOOKOUT, near_input(), &mut OpenWorld, 90);
+        assert_eq!(entities.state(1), GameEntityState::Idle);
     }
 
     #[test]

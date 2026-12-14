@@ -56,7 +56,7 @@ pub const SIN_TABLE: [i16; 256] = [
 
 /// `sin(angle_q12)` as a Q1.12 value. Input wraps modulo 4096.
 #[inline]
-pub fn sin_q12(angle_q12: u16) -> i32 {
+pub const fn sin_q12(angle_q12: u16) -> i32 {
     let angle = angle_q12 & 0x0fff;
     let idx = (angle >> 4) as usize;
     let frac = (angle & 0x000f) as i32;
@@ -68,7 +68,7 @@ pub fn sin_q12(angle_q12: u16) -> i32 {
 /// `cos(angle_q12)` as a Q1.12 value, implemented as
 /// `sin(angle + 90°)`. Input wraps modulo 4096.
 #[inline]
-pub fn cos_q12(angle_q12: u16) -> i32 {
+pub const fn cos_q12(angle_q12: u16) -> i32 {
     // 90° = 1024 in Q0.12 (4096 / 4). Wrap-add is automatic in u16.
     sin_q12(angle_q12.wrapping_add(1024))
 }

@@ -290,7 +290,7 @@ pub(super) fn cook(
         warnings: Vec::new(),
         motions: Vec::new(),
     };
-    let cooked = cook::cook_level_within(
+    let cooked = cook::cook_with_tile_policy(
         CookInput {
             world,
             binder: &mut binder,
@@ -301,6 +301,7 @@ pub(super) fn cook(
         },
         None,
         pool_ceiling_kib,
+        std::env::var_os("PSXED_GRID_LOD_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")),
     );
     let used = std::mem::take(&mut binder.used);
     let uv_motions = std::mem::take(&mut binder.motions);
@@ -781,11 +782,19 @@ fn bake_panels(
             "panels: a bake eye lies past 32767 runtime units from the world origin".into(),
         );
     }
-    let tris = cook::panels::World::new(
+    let mut tris = cook::panels::World::new(
         cooked,
         &albedo,
         Some(panel_textures(project, project_root, cooked)),
     );
+    // In range studies a single room can span both the real geometry and
+    // the panel. Keep one spacing plus one seam sector of overlap.
+    let range = std::env::var_os("PSXED_GRID_PANEL_RANGE").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+        && world.stream.draw_far != 0;
+    if range {
+        tris.near_sectors = (i32::from(world.stream.draw_far) - spacing - 1).max(1) as f32;
+    }
     let blobs = crate::grid::census::LevelBlobs::new(&cooked.core, &cooked.chunks);
     let view = blobs.view();
     // The rooms the flood draws whole from anywhere within a lattice cell of an eye: the eye's
@@ -795,6 +804,9 @@ fn bake_panels(
     let radius = (i32::from(flood.near_radius) * sector - reach * 107 / 100).max(0);
     let rooms = cooked.level.rooms.len();
     let exclude = |spec: &cook::panels::EyeSpec| -> Vec<bool> {
+        if range {
+            return vec![false; rooms];
+        }
         let mut flood = Flood::new(&view);
         flood.solve(
             &view,
@@ -823,6 +835,7 @@ fn bake_panels(
             .collect::<Vec<_>>()
     );
     let key = cook::panels::bake_cache::key(&[
+        &tris.near_sectors.to_bits().to_le_bytes(),
         &cooked.core,
         &cooked.chunks.concat(),
         eyes_text.as_bytes(),
@@ -949,14 +962,23 @@ fn bake_panels(
             tiles * psx_grid::tile_lz::TILE_BYTES
         ));
     }
+    let coverage = if range {
+        format!(
+            "range study, panels start at {} sectors including the camera room, geometry limit {} sectors",
+            tris.near_sectors, world.stream.draw_far
+        )
+    } else {
+        format!(
+            "drawn whole radius {} sectors (cut to {:.1} for the eyes' reach)",
+            flood.near_radius, radius as f32 / sector as f32
+        )
+    };
     report.warn(format!(
-        "panels: {} eyes {} sectors apart, {} panels, {} KiB of pictures, drawn whole radius {} sectors (cut to {:.1} for the eyes' reach), baked in {:.1} s",
+        "panels: {} eyes {} sectors apart, {} panels, {} KiB of pictures, {coverage}, baked in {:.1} s",
         eyes.len(),
         spacing,
         count,
         kib,
-        flood.near_radius,
-        radius as f32 / sector as f32,
         started.elapsed().as_secs_f64()
     ));
     let scene = project.active_scene();

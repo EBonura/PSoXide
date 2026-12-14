@@ -306,6 +306,8 @@ pub struct ThirdPersonCameraState {
     /// The orbit was swung off a wall by [`clear_orbit_yaw`]; lock-on and
     /// recentering hold that yaw until the direction they steer to is clear.
     clear_orbit_hold: bool,
+    wide_escape: bool,
+    passage_follow: bool,
     /// Pitch added to the orbit while collision squeezes the boom, so the
     /// camera rises over the player instead of moving into her.
     lift_pitch_q12: i16,
@@ -354,6 +356,8 @@ impl ThirdPersonCameraState {
             solve_phase: 0,
             cached_solve: CollisionSolve::plain(0, false),
             clear_orbit_hold: false,
+            wide_escape: false,
+            passage_follow: false,
             lift_pitch_q12: 0,
             lift_wall_q12: 0,
             lift_sight_q12: 0,
@@ -944,6 +948,12 @@ impl ThirdPersonCameraState {
             );
         }
 
+        // Leave room for the near plane alongside the jamb. A clear ray
+        // alone can put the side of the view inside the adjacent rib.
+        if self.wide_escape && self.slide_yaw_q12.abs() > SLIDE_MAX_Q12 as i16 {
+            self.distance = self.distance.min(escape_distance(&config, true));
+        }
+
         // Spring arm: a shortened boom slides the camera along the arm's own
         // direction toward the focus, so the height comes down with the
         // distance and the pitch holds. Holding the full height while the arm
@@ -1055,7 +1065,7 @@ impl ThirdPersonCameraState {
     /// Wall escape, then lift. When collision squeezes the boom under a
     /// comfortable length the camera first steers sideways along the wall
     /// (Bloodborne's escape steering), turning the eye away from the stick yaw
-    /// by the least offset that leaves a comfortable arm, up to `SLIDE_MAX_Q12`,
+    /// by the least offset that leaves a comfortable arm, normally up to `SLIDE_MAX_Q12`,
     /// on whichever side opens. The offset eases in at the escape coefficient
     /// and back out at the ordinary one; the stick yaw itself is untouched, so
     /// the stick always turns the camera. Only what the escape cannot clear is
@@ -1077,7 +1087,7 @@ impl ThirdPersonCameraState {
         // The arm the previous solve settled on, at the previous yaw and lift.
         let prior = self.cached_solve;
         let room = i32::from(ceiling.saturating_sub(pitch_base)).max(0);
-        let comfort = lift_comfort_distance(config);
+        let comfort = escape_distance(config, self.wide_escape);
         if target.lock_target.is_some() {
             self.lift_wall_q12 = 0;
             self.lift_sight_q12 = 0;
@@ -1091,9 +1101,89 @@ impl ThirdPersonCameraState {
             let at_stick = collision.solve(self.focus, self.yaw, pitch_base, y_base, config)?;
             let mut slid = at_stick;
             let mut offset = 0i32;
-            if at_stick.pull_in && at_stick.distance < comfort {
-                let wanted =
-                    slide_offset_q12(self.yaw, at_stick, pitch_base, config, self.slide_yaw_q12);
+            // When crossing a tight passage sideways, look along it. Hold
+            // the chosen shoulder on a stop or reversal so an about-face
+            // never sweeps the eye through the opposite wall.
+            if self.passage_follow && !self.wide_escape {
+                let back = self
+                    .yaw
+                    .shortest_delta_q12(target.player_yaw.add(Angle::HALF));
+                let crossing = target.moving && (768..=1280).contains(&back.abs());
+                let side = if self.slide_goal_q12.abs() == 880 {
+                    self.slide_goal_q12.signum()
+                } else if crossing {
+                    back.signum()
+                } else {
+                    0
+                };
+                let blocked = |hit: CollisionSolve| {
+                    hit.pull_in && hit.distance < clear_orbit_distance(config)
+                };
+                // A lateral crossing can put the entire boom behind a jamb in
+                // one tick. Sample its leading edge from the real pivot before
+                // the centre ray hits. Only steer on this prediction, never
+                // shorten the boom or change the player's input bearing.
+                if side != 0
+                    && (blocked(at_stick)
+                        || (crossing
+                            && back.signum() == side
+                            && blocked(collision.solve(
+                                self.focus,
+                                self.yaw.add_signed_q12(-side * 192),
+                                pitch_base,
+                                y_base,
+                                config,
+                            )?)))
+                {
+                    let turn = side * 880;
+                    let probe = collision.solve(
+                        self.focus,
+                        self.yaw.add_signed_q12(turn),
+                        pitch_base,
+                        y_base,
+                        config,
+                    )?;
+                    if probe.distance >= config.distance * 2 / 3 {
+                        slid = probe;
+                        offset = i32::from(turn);
+                    }
+                }
+                // Backing up to a dead end needs a few degrees past the
+                // wall tangent. Start while the boom still has room to turn.
+                // Keep the chosen side when the player releases the stick.
+                if offset == 0
+                    && at_stick.pull_in
+                    && at_stick.distance < config.distance * 2 / 3
+                    && (self.slide_goal_q12.abs() == 1152
+                        || (target.moving && back.abs() > 1536)
+                        || at_stick.distance < comfort)
+                {
+                    let turn = if self.slide_goal_q12 < 0 { -1152 } else { 1152 };
+                    for angle in [turn, -turn] {
+                        let probe = collision.solve(
+                            self.focus,
+                            self.yaw.add_signed_q12(angle),
+                            pitch_base,
+                            y_base,
+                            config,
+                        )?;
+                        if probe.distance >= config.distance * 2 / 3 {
+                            slid = probe;
+                            offset = i32::from(angle);
+                            break;
+                        }
+                    }
+                }
+            }
+            if offset == 0 && at_stick.pull_in && at_stick.distance < comfort {
+                let wanted = slide_offset_q12(
+                    self.yaw,
+                    at_stick,
+                    pitch_base,
+                    config,
+                    self.slide_yaw_q12,
+                    self.wide_escape,
+                );
                 if wanted != 0 {
                     // Wing query: try the steered side, and if it opens nothing
                     // the opposite one.
@@ -1112,6 +1202,22 @@ impl ThirdPersonCameraState {
             self.slide_goal_q12 = offset as i16;
             // Lift what the escape could not clear.
             let slid_yaw = self.yaw.add_signed_q12(self.slide_goal_q12);
+            // The torso sight ray can graze a low rib while the boom is
+            // completely clear. Before committing to the first upward step,
+            // check that a ceiling won't trade this view for a close-up.
+            // Restart the patience interval on rejection so we can retry
+            // after leaving the overhang without another probe every tick.
+            if self.lift_sight_q12 == LIFT_SIGHT_RAISE_Q12
+                && self.lift_pitch_q12 == 0
+                && !slid.pull_in
+            {
+                let y = camera_height_goal(target.player, ceiling, config, authored_pitch);
+                let raised = collision.solve(self.focus, slid_yaw, ceiling, y, config)?;
+                if raised.distance < slid.distance - slid.distance / 4 {
+                    self.lift_sight_q12 = 0;
+                    self.lift_sight_blocked = 0;
+                }
+            }
             self.lift_wall_q12 = if slid.distance >= comfort {
                 0
             } else {
@@ -1150,7 +1256,11 @@ impl ThirdPersonCameraState {
             let error = i32::from(self.slide_goal_q12) - i32::from(self.slide_yaw_q12);
             let alpha =
                 if i32::from(self.slide_goal_q12).abs() > i32::from(self.slide_yaw_q12).abs() {
-                    SLIDE_ESCAPE_ALPHA_Q12
+                    if self.wide_escape {
+                        2048
+                    } else {
+                        SLIDE_ESCAPE_ALPHA_Q12
+                    }
                 } else {
                     SLIDE_RETURN_ALPHA_Q12
                 };
@@ -1282,6 +1392,18 @@ impl ThirdPersonCameraState {
         self.slide_yaw_q12
     }
 
+    /// Allow a collision-tested side view when a broad moving obstacle
+    /// is close behind the player. Stick yaw and lock-on stay unchanged.
+    pub fn set_wide_escape(&mut self, enabled: bool) {
+        self.wide_escape = enabled;
+    }
+
+    /// Let an obstructed free camera follow a sideways traverse down a
+    /// narrow passage without changing the player's input reference yaw.
+    pub fn set_passage_follow(&mut self, enabled: bool) {
+        self.passage_follow = enabled;
+    }
+
     /// Yaw offset the escape steering currently asks for, before easing.
     pub const fn escape_goal_q12(&self) -> i16 {
         self.slide_goal_q12
@@ -1329,6 +1451,15 @@ fn lift_probe<C: CameraCollisionBackend>(
     Ok((probe, run))
 }
 
+fn escape_distance(config: &ThirdPersonCameraConfig, wide: bool) -> i32 {
+    let base = lift_comfort_distance(config);
+    if wide {
+        base.saturating_mul(2).min(config.distance)
+    } else {
+        base
+    }
+}
+
 /// Boom length the lift-over aims for when collision squeezes the arm: the
 /// same body-clearing length the wall escape settles on, twice `min_distance`.
 fn lift_comfort_distance(config: &ThirdPersonCameraConfig) -> i32 {
@@ -1342,7 +1473,7 @@ fn lift_pitch_ceiling(_config: &ThirdPersonCameraConfig) -> i16 {
 }
 
 /// Signed yaw offset, in Q0.12 turn units, that turns the eye away from a wall
-/// it is squeezed against until a comfortable boom fits, bounded by
+/// it is squeezed against until a comfortable boom fits, normally bounded by
 /// `SLIDE_MAX_Q12`; zero when the eye heads away from the plane or the plane is
 /// not a wall. `hit` is the solve at the stick yaw, whose trace normal and
 /// focus-to-plane gap give the geometry. The eye of boom length `comfort`
@@ -1356,6 +1487,7 @@ fn slide_offset_q12(
     pitch_q12: i16,
     config: &ThirdPersonCameraConfig,
     held_slide_q12: i16,
+    wide_escape: bool,
 ) -> i32 {
     let nx = i32::from(hit.normal_q12[0]);
     let nz = i32::from(hit.normal_q12[2]);
@@ -1371,7 +1503,7 @@ fn slide_offset_q12(
     if toward <= 0 {
         return 0;
     }
-    let comfort = lift_comfort_distance(config);
+    let comfort = escape_distance(config, wide_escape);
     let margin = ((comfort * MARGIN_RATIO_Q12) >> 12).min(config.collision_margin);
     let cos_pitch = signed_q12_angle(pitch_q12).cos().raw().max(1);
     let reach = (hit.gap - margin).max(0);
@@ -1383,7 +1515,14 @@ fn slide_offset_q12(
             isqrt_i32(4096 * 4096 - sine * sine),
         ))
     };
-    let magnitude = (to_angle(toward.min(4095)) - to_angle(allowed)).clamp(0, SLIDE_MAX_Q12);
+    let turn = to_angle(toward.min(4095)) - to_angle(allowed);
+    let magnitude = if wide_escape {
+        // At point-blank range look back toward the shutter. Cap at 150
+        // degrees to leave a visible shoulder and avoid a full reversal.
+        (turn * 2).clamp(0, 1707)
+    } else {
+        turn.clamp(0, SLIDE_MAX_Q12)
+    };
     if magnitude == 0 {
         return 0;
     }
@@ -4489,6 +4628,67 @@ mod tests {
         ([-100_000, -1_000, -100_000], [100_000, 2_000, -PINNED_GAP]),
     ];
     static OPEN_WORLD: [([i32; 3], [i32; 3]); 1] = [PINNED_WORLD[0]];
+
+    #[test]
+    fn passage_follow_keeps_room_when_backing_to_a_stop() {
+        static END: [([i32; 3], [i32; 3]); 2] = [OPEN_WORLD[0], ([-500, 0, 240], [500, 500, 300])];
+        let (config, mut target) = free_camera_world();
+        let mut world = BoxWorld { boxes: &END };
+        let mut camera = ThirdPersonCameraState::new(Angle::ZERO);
+        camera.snap_to_player_with_yaw(target, config, Angle::ZERO);
+        camera.set_passage_follow(true);
+        for tick in 0..120 {
+            target.moving = tick < 76;
+            target.player.z = (tick * 3).min(228);
+            let frame = camera
+                .update_vblanks_with_trace_provider(
+                    WorldProjection::new(160, 120, 320, 64),
+                    &mut world,
+                    target,
+                    ThirdPersonCameraInput::default(),
+                    config,
+                    1,
+                )
+                .unwrap();
+            assert_eq!(camera.yaw(), Angle::ZERO);
+            assert!(frame.distance >= 112, "tick {tick} arm {}", frame.distance);
+        }
+    }
+
+    #[test]
+    fn passage_follow_rounds_both_jambs_without_redirecting_input() {
+        static LEFT: [([i32; 3], [i32; 3]); 2] = [OPEN_WORLD[0], ([-500, 0, 96], [0, 500, 300])];
+        static RIGHT: [([i32; 3], [i32; 3]); 2] = [OPEN_WORLD[0], ([0, 0, 96], [500, 500, 300])];
+        for (boxes, direction, yaw) in [
+            (&LEFT, -1, Angle::from_q12(3072)),
+            (&RIGHT, 1, Angle::QUARTER),
+        ] {
+            let (config, mut target) = free_camera_world();
+            let mut world = BoxWorld { boxes };
+            let mut camera = ThirdPersonCameraState::new(Angle::ZERO);
+            target.player.x = -direction * 90;
+            target.player_yaw = yaw;
+            target.moving = true;
+            camera.snap_to_player_with_yaw(target, config, Angle::ZERO);
+            camera.set_passage_follow(true);
+            for _ in 0..45 {
+                target.player.x += direction * 3;
+                let frame = camera
+                    .update_vblanks_with_trace_provider(
+                        WorldProjection::new(160, 120, 320, 64),
+                        &mut world,
+                        target,
+                        ThirdPersonCameraInput::default(),
+                        config,
+                        1,
+                    )
+                    .unwrap();
+                assert_eq!(camera.yaw(), Angle::ZERO);
+                assert_eq!(frame.distance, config.distance, "at {:?}", target.player);
+            }
+            assert!(i32::from(camera.slide_yaw_q12) * direction < 0);
+        }
+    }
     /// The enclosure wall the replay tape walks Aletha into: 13 units from
     /// her centre.
     const PINNED_GAP: i32 = 13;
@@ -4566,6 +4766,36 @@ mod tests {
                 1,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn shutter_side_view_keeps_stick_yaw_and_releases_after_opening() {
+        static SHUTTER: [([i32; 3], [i32; 3]); 2] =
+            [OPEN_WORLD[0], ([-120, 0, 13], [120, 200, 33])];
+        let (config, target) = free_camera_world();
+        let mut camera = ThirdPersonCameraState::new(Angle::ZERO);
+        camera.snap_to_player_with_yaw(target, config, Angle::ZERO);
+        camera.set_wide_escape(true);
+        for tick in 0..60 {
+            let frame = step_camera(&mut camera, &SHUTTER, target, 0);
+            assert_eq!(camera.yaw(), Angle::ZERO);
+            assert!(!inside_any(&SHUTTER, camera.position()));
+            if tick >= 24 {
+                assert!(
+                    frame.distance >= 2 * config.min_distance,
+                    "arm {}",
+                    frame.distance
+                );
+            }
+        }
+        assert!(i32::from(camera.slide_yaw_q12().abs()) > SLIDE_MAX_Q12);
+        camera.set_wide_escape(false);
+        for _ in 0..120 {
+            step_camera(&mut camera, &OPEN_WORLD, target, 0);
+        }
+        assert_eq!(camera.yaw(), Angle::ZERO);
+        assert!(camera.slide_yaw_q12().abs() < 16);
+        assert!(camera.distance() > config.distance / 2);
     }
 
     #[test]
@@ -4800,6 +5030,26 @@ mod tests {
         assert!(peak_lift > 100, "peak lift {peak_lift}");
         assert!(peak_lift <= LIFT_PITCH_CAP_Q12 - 205);
         assert!(min_flush_arm >= 15, "flush arm {min_flush_arm}");
+    }
+
+    #[test]
+    fn sight_lift_waits_under_a_low_ceiling_then_retries_in_the_open() {
+        static RIB: [([i32; 3], [i32; 3]); 2] = [OPEN_WORLD[0], ([-40, 0, 60], [40, 90, 70])];
+        static COVERED: [([i32; 3], [i32; 3]); 3] =
+            [RIB[0], RIB[1], ([-200, 175, 0], [200, 240, 300])];
+        let (config, target) = free_camera_world();
+        let mut camera = ThirdPersonCameraState::new(Angle::ZERO);
+        camera.snap_to_player_with_yaw(target, config, Angle::ZERO);
+        for _ in 0..140 {
+            let frame = step_camera(&mut camera, &COVERED, target, 0);
+            assert_eq!(frame.distance, config.distance);
+            assert_eq!(camera.lift_pitch_q12(), 0);
+            assert_eq!(camera.yaw(), Angle::ZERO);
+        }
+        for _ in 0..60 {
+            step_camera(&mut camera, &RIB, target, 0);
+        }
+        assert!(camera.lift_pitch_q12() > 0);
     }
 
     #[test]

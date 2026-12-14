@@ -2456,6 +2456,9 @@ pub struct EnemyBehaviorSettings {
     /// Show encounter diagnostics and enable Select + L1 to restart the encounter.
     #[serde(default)]
     pub training: bool,
+    /// Hover over the spawn and signal nearby allies when the reaction time elapses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signal_scout: bool,
     /// XZ radius (engine units) inside which the player is noticed.
     #[serde(default = "default_enemy_aggro_radius")]
     pub aggro_radius: u16,
@@ -2558,6 +2561,7 @@ impl EnemyBehaviorSettings {
     pub const fn defaults() -> Self {
         Self {
             training: false,
+            signal_scout: false,
             aggro_radius: default_enemy_aggro_radius(),
             patrol_offset: [0; 3],
             patrol_wait_ticks: default_enemy_patrol_wait_ticks(),

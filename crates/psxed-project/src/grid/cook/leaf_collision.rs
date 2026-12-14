@@ -221,6 +221,9 @@ pub fn build(
         }
         tables.sectors.push(sector);
     }
+    // Tree rooms bypass the dense sector cook. Derive the same flat-surface
+    // flags here, without assuming adjacent records are spatial neighbours.
+    psx_grid::collision::summarize_leaves(&mut tables.sectors);
     // The per-sector index and the sub-blocks.
     let mut index: Vec<u16> = Vec::with_capacity(room.width * room.depth);
     let mut blocks: Vec<u16> = Vec::new();

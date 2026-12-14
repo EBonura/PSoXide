@@ -50,7 +50,8 @@ fn corridor(count: usize, len: u8, pages: u16, flood: Option<FloodBlock>) -> Vec
     }
     let core = LevelCore {
         sector_units: S as u16,
-        draw_far: 0,
+        // Match the cooker, which copies the flood radius to the level header.
+        draw_far: flood.as_ref().map_or(0, |f| f.header.near_radius),
         active_radius: 1,
         rooms,
         portals,
@@ -290,6 +291,9 @@ fn a_flooded_level_that_fits_its_pool_is_held_whole() {
     let level = view(&words);
     let mut window = StreamWindow::new(&level);
     assert!(window.unbounded() && !window.floods());
+    let activity = crate::RoomActivity::new(&level);
+    assert_eq!(activity.draw_radius(), window.draw_radius());
+    assert_eq!(activity.active_radius(), S);
     let mut wanted = Vec::new();
     window.wanted(
         &level,

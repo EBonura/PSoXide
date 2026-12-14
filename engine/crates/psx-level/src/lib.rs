@@ -1024,6 +1024,13 @@ pub mod logic_kind {
     /// On/Off (from a timer, switch or relay) switch it; Toggle flips it.
     /// [`logic_flags::START_ON`] starts it on.
     pub const HAZARD: u8 = 9;
+    /// The lower landing is xyz (also min), the upper landing is max.
+    /// arg0 is climb height, arg1 duration in 60 Hz ticks, arg2 horizontal
+    /// dismount distance. spawnflags carries a cardinal door_flags::DIR_*.
+    pub const LADDER: u8 = 10;
+    /// link selects a Box Prop. xyz is its bottom centre and min/max its
+    /// bounds at rest. arg0 is upward travel, arg1 duration in 60 Hz ticks.
+    pub const LIFT: u8 = 11;
 }
 
 /// Runtime flags for [`LevelLogicRecord`].
@@ -1119,6 +1126,8 @@ pub mod game_entity_flags {
     /// The Character binds a heavy strike clip of its own. Without it a
     /// heavy request is the light strike ([`combat_verbs::attack_for`]).
     pub const HEAVY_ATTACK: u16 = 1 << 8;
+    /// Stationary flying lookout with an interruptible alarm.
+    pub const SIGNAL_SCOUT: u16 = 1 << 9;
 }
 
 /// The strike and shot bindings a cooked game entity record carries in its
@@ -1209,7 +1218,7 @@ pub struct LevelLogicRecord {
     pub y: i32,
     /// Room-local origin Z.
     pub z: i32,
-    /// Trigger AABB minimum corner, room-local engine units. Equal to
+    /// For ladders, the lower landing. Otherwise the trigger AABB minimum corner. Equal to
     /// `max` for point records (no volume).
     pub min: [i32; 3],
     /// Trigger AABB maximum corner.

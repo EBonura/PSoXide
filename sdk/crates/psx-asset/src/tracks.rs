@@ -397,16 +397,24 @@ unsafe fn read_u16(p: *const u8) -> u32 {
     }))
 }
 
-/// Decode one rotation key. Needs six readable bytes at `p`.
-///
-/// # Safety
-/// `p..p + 6` must be readable.
+// A size-zero quaternion fits in one word. Map its three unsigned
+// fields to signed Q12 directly, including the most negative code.
+// Keeping the table in clip-independent storage costs 2 KiB per game.
+static COMPONENTS_10: [i16; 1024] = {
+    let mut table = [0i16; 1024];
+    let mut i = 0;
+    while i < table.len() {
+        let signed = ((i as i32) << 22) >> 22;
+        table[i] = ((signed * MUL[0] + (1 << 13)) >> 14) as i16;
+        i += 1;
+    }
+    table
+};
+
+// An outlined call here forces both quaternion samples to spill
+// registers even when the whole rotation fits in a word.
 #[inline(always)]
-unsafe fn decode_rot(p: *const u8, size: u32) -> RotKey {
-    // SAFETY: forwarded from the caller.
-    let lo = unsafe { read_u32(p) };
-    // SAFETY: forwarded from the caller.
-    let hi = unsafe { read_u16(p.add(4)) };
+fn unpack_components(lo: u32, hi: u32, size: u32) -> (i32, i32, i32) {
     let bits = 10 + 2 * size;
     let mask = (1u32 << bits) - 1;
     let sh1 = 2 + bits;
@@ -420,7 +428,25 @@ unsafe fn decode_rot(p: *const u8, size: u32) -> RotKey {
         let signed = ((c << sign) as i32) >> sign;
         (signed * mul + (1 << 13)) >> 14
     };
-    let (a, b, c) = (dq(c0), dq(c1), dq(c2));
+    (dq(c0), dq(c1), dq(c2))
+}
+
+/// Decode one rotation key. Needs six readable bytes at `p`.
+///
+/// # Safety
+/// `p..p + 6` must be readable.
+#[inline(always)]
+unsafe fn decode_rot(p: *const u8, size: u32) -> RotKey {
+    // SAFETY: forwarded from the caller. Key streams may be unaligned.
+    let lo = unsafe { read_u32(p) };
+    let (a, b, c) = if size == 0 {
+        let dq = |code: u32| i32::from(COMPONENTS_10[(code & 1023) as usize]);
+        (dq(lo >> 2), dq(lo >> 12), dq(lo >> 22))
+    } else {
+        // SAFETY: the validated key window includes the two trailing bytes.
+        let hi = unsafe { read_u16(p.add(4)) };
+        unpack_components(lo, hi, size)
+    };
     let r = (1i32 << 24) - (a * a + b * b + c * c);
     let r = if r < 0 { 0 } else { r };
     let i = (r >> 15) as usize;
@@ -487,7 +513,7 @@ unsafe fn decode_trans_codes(p: *const u8, axis: u32) -> [i32; 3] {
 ///
 /// # Safety
 /// `tracks` must come from [`validate`] and `joint < joint_count`.
-#[inline]
+#[inline(never)] // One guest decoder saves 4,960 bytes in Gallery.
 pub(crate) unsafe fn joint_pose(tracks: &Tracks, joint: usize, pos: &TrackPos) -> JointPose {
     debug_assert!(joint < tracks.joint_count as usize);
     // SAFETY: `joint < joint_count`, so the 16 byte descriptor is inside the
@@ -507,12 +533,7 @@ pub(crate) unsafe fn joint_pose(tracks: &Tracks, joint: usize, pos: &TrackPos) -
     let w3 = unsafe { read_u32(d.add(12)) };
     let rot_rate = (w0 & 7) as usize;
     let size = (w0 >> 3) & 3;
-    let trans_rate = ((w0 >> 8) & 7) as usize;
-    let step = (w0 >> 11) & 15;
-    let axis = w0 >> 16;
     let rot_off = (w1 & 0xffff) as usize;
-    let trans_off = (w1 >> 16) as usize;
-    let key_bytes = (w3 >> 16) & 0xff;
     // SAFETY: `validate` proved offsets, key counts and strides stay inside the
     // key area plus its slack, for every index `track_pos` can produce.
     let area = unsafe { tracks.blob.add(tracks.key_area) };
@@ -533,16 +554,50 @@ pub(crate) unsafe fn joint_pose(tracks: &Tracks, joint: usize, pos: &TrackPos) -
         rotation_matrix(ka, Some(kb), rf)
     };
 
-    let (ti, tf) = (
-        pos.idx[trans_rate] as usize,
-        i32::from(pos.frac[trans_rate]),
-    );
+    // SAFETY: same validated joint and positions as the rotation sample.
+    let translation = unsafe { sample_translation(tracks, pos, w0, w1, w2, w3) };
+    JointPose {
+        matrix,
+        translation,
+    }
+}
+
+/// Translation shared by full poses and translation-only queries.
+///
+/// # Safety
+/// The four words must describe a validated joint in `tracks` and `pos`
+/// must have been computed for this clip.
+#[inline(always)]
+unsafe fn sample_translation(
+    tracks: &Tracks,
+    pos: &TrackPos,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+) -> Vec3I32 {
     let min = [
         (w2 as i16) as i32,
         ((w2 >> 16) as i16) as i32,
         (w3 as i16) as i32,
     ];
     let shift = u32::from(tracks.translation_shift);
+    let axis = w0 >> 16;
+    // With zero bits on all three axes the codes are always zero, even
+    // on a multi-key track. The minima are the complete translation.
+    if axis == 0 {
+        return Vec3I32::new(min[0] << shift, min[1] << shift, min[2] << shift);
+    }
+    let trans_rate = ((w0 >> 8) & 7) as usize;
+    let step = (w0 >> 11) & 15;
+    let trans_off = (w1 >> 16) as usize;
+    let key_bytes = (w3 >> 16) & 0xff;
+    // SAFETY: validate checked the key area and all descriptor offsets.
+    let area = unsafe { tracks.blob.add(tracks.key_area) };
+    let (ti, tf) = (
+        pos.idx[trans_rate] as usize,
+        i32::from(pos.frac[trans_rate]),
+    );
     let kb = key_bytes as usize;
     debug_assert!(tracks.key_area + trans_off + (ti + usize::from(tf != 0)) * kb + 6 <= tracks.len);
     // SAFETY: as for the rotation track.
@@ -560,10 +615,7 @@ pub(crate) unsafe fn joint_pose(tracks: &Tracks, joint: usize, pos: &TrackPos) -
             t[a] += ((b - t[a]) * tf) >> 8;
         }
     }
-    JointPose {
-        matrix,
-        translation: Vec3I32::new(t[0] << shift, t[1] << shift, t[2] << shift),
-    }
+    Vec3I32::new(t[0] << shift, t[1] << shift, t[2] << shift)
 }
 
 /// The translation track of joint `joint` at `pos`, model units: what
@@ -590,41 +642,8 @@ pub(crate) unsafe fn joint_translation(tracks: &Tracks, joint: usize, pos: &Trac
     let w2 = unsafe { read_u32(d.add(8)) };
     // SAFETY: as above.
     let w3 = unsafe { read_u32(d.add(12)) };
-    let trans_rate = ((w0 >> 8) & 7) as usize;
-    let step = (w0 >> 11) & 15;
-    let axis = w0 >> 16;
-    let trans_off = (w1 >> 16) as usize;
-    let kb = ((w3 >> 16) & 0xff) as usize;
-    // SAFETY: `validate` proved offsets, key counts and strides stay inside the
-    // key area plus its slack, for every index `track_pos` can produce.
-    let area = unsafe { tracks.blob.add(tracks.key_area) };
-    let (ti, tf) = (
-        pos.idx[trans_rate] as usize,
-        i32::from(pos.frac[trans_rate]),
-    );
-    let min = [
-        (w2 as i16) as i32,
-        ((w2 >> 16) as i16) as i32,
-        (w3 as i16) as i32,
-    ];
-    let shift = u32::from(tracks.translation_shift);
-    // SAFETY: key `ti` of the translation track starts inside the validated
-    // range.
-    let ca = unsafe { decode_trans_codes(area.add(trans_off + ti * kb), axis) };
-    let mut t = [
-        min[0] + (ca[0] << step),
-        min[1] + (ca[1] << step),
-        min[2] + (ca[2] << step),
-    ];
-    if tf != 0 {
-        // SAFETY: a non zero fraction implies `ti + 1` is a key of the track.
-        let cb = unsafe { decode_trans_codes(area.add(trans_off + (ti + 1) * kb), axis) };
-        for a in 0..3 {
-            let b = min[a] + (cb[a] << step);
-            t[a] += ((b - t[a]) * tf) >> 8;
-        }
-    }
-    Vec3I32::new(t[0] << shift, t[1] << shift, t[2] << shift)
+    // SAFETY: the descriptor and position satisfy the caller's contract.
+    unsafe { sample_translation(tracks, pos, w0, w1, w2, w3) }
 }
 
 /// Safe single-key helpers the cooker uses to search and verify tracks with the
@@ -667,5 +686,66 @@ pub mod host {
     pub fn rate_factor(segments: u16, frame_count: u16) -> u16 {
         (((u32::from(segments) << 15) + (u32::from(frame_count) - 1) / 2)
             / (u32::from(frame_count) - 1)) as u16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_rotations_match_variable_width_decoder() {
+        // Sweep each ten-bit field through all codes, with different
+        // neighbours, all omitted slots and all word alignments.
+        for code in 0..1024u32 {
+            let fields =
+                (code << 2) | (((code * 13 + 511) & 1023) << 12) | (((code * 37 + 1) & 1023) << 22);
+            for omitted in 0..4 {
+                let word = fields | omitted;
+                let (x, y, z) = unpack_components(word, 0, 0);
+                for pad in 0..4 {
+                    let mut bytes = [0xa5; 9];
+                    bytes[pad..pad + 4].copy_from_slice(&word.to_le_bytes());
+                    let key = host::decode_rotation_key(bytes[pad..pad + 6].try_into().unwrap(), 0);
+                    assert_eq!(key.omitted, omitted as u8);
+                    let mut stored = [x, y, z].into_iter();
+                    for (index, value) in key.q.into_iter().enumerate() {
+                        if index != omitted as usize {
+                            assert_eq!(Some(value), stored.next());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translation_uses_axis_widths_independently_of_rate() {
+        let keys = DESCRIPTORS_OFFSET + fmt::DESCRIPTOR_SIZE;
+        let mut blob = [0u8; DESCRIPTORS_OFFSET + fmt::DESCRIPTOR_SIZE + 16 + fmt::SLACK_BYTES];
+        blob[RATE_TABLE_OFFSET] = 1;
+        blob[RATE_TABLE_OFFSET + 2] = 1;
+        let d = DESCRIPTORS_OFFSET;
+        blob[d + 6] = 12;
+        blob[d + 8..d + 14].copy_from_slice(&[0xfe, 0xff, 3, 0, 0xfc, 0xff]);
+        // A zero-width track may point at nonzero data from another track.
+        blob[keys + 12] = 3;
+        blob[keys + 13] = 7;
+        let mut pos = TrackPos::ZERO;
+        pos.frac[0] = 128;
+        for (width, expected) in [(0, -8), (3, 12)] {
+            blob[d + 2] = width;
+            blob[d + 14] = u8::from(width != 0);
+            let tracks = validate(&blob, 1, 2, 2, false).unwrap();
+            // SAFETY: joint zero exists and rate zero has two keys.
+            let (full, translation) = unsafe {
+                (
+                    joint_pose(&tracks, 0, &pos),
+                    joint_translation(&tracks, 0, &pos),
+                )
+            };
+            assert_eq!(translation, Vec3I32::new(expected, 12, -16));
+            assert_eq!(full.translation, translation);
+        }
     }
 }

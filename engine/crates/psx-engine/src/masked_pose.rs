@@ -35,6 +35,8 @@ pub struct PoseBlends<'a> {
     pub crossfade: Option<MaskedPoseBlend<'a>>,
     /// Masked layer blended toward the crossfaded body.
     pub layer: Option<MaskedPoseBlend<'a>>,
+    /// Pivot rotations applied after both clip blends.
+    pub articulation: Option<crate::articulation::Articulation>,
 }
 
 impl<'a> PoseBlends<'a> {
@@ -43,7 +45,16 @@ impl<'a> PoseBlends<'a> {
         Self {
             crossfade,
             layer: None,
+            articulation: None,
         }
+    }
+
+    /// Includes post-blend channels in the no-blend fast path decision.
+    pub fn empty(&self) -> bool {
+        if self.articulation.is_some() {
+            return false;
+        }
+        self.crossfade.is_none() && self.layer.is_none()
     }
 
     /// The blends that still move a joint (a saturated weight shows the
@@ -52,10 +63,15 @@ impl<'a> PoseBlends<'a> {
         let live = |blend: Option<MaskedPoseBlend<'a>>| blend.filter(|b| b.alpha_q12 < 1 << 12);
         let crossfade = live(self.crossfade);
         let layer = live(self.layer);
-        if crossfade.is_none() && layer.is_none() {
+        let result = Self {
+            crossfade,
+            layer,
+            articulation: self.articulation,
+        };
+        if result.empty() {
             None
         } else {
-            Some(Self { crossfade, layer })
+            Some(result)
         }
     }
 
@@ -75,9 +91,15 @@ impl<'a> PoseBlends<'a> {
             (Some(crossfade), _) => crossfade.blend_toward(primary, joint),
             (None, _) => primary,
         };
-        match layer {
+        let result = match layer {
             Some(layer) => layer.blend_toward(body, joint),
             None => body,
+        };
+        if let Some(channel) = &self.articulation {
+            let mut posed = result;
+            channel.apply(&mut posed, joint);
+            return posed;
         }
+        result
     }
 }

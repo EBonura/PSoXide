@@ -728,14 +728,19 @@ mod tests {
         assert_eq!(streamer.failed_asset(), 0);
         assert_eq!(streamer.failed_reason(), ASSET_FAIL_NO_SPACE);
 
-        // A record the cooker should never emit is a different diagnosis.
+        // Asset IDs are not slot indices. Exhaust the group's two slots
+        // with three small records, all of which fit the page in bytes.
         let mut bad = PersistentAssetStreamer::<1, 2>::new();
-        bad.begin(0, &[], &[persistent_asset(7, 64)]);
-        assert_eq!(
-            bad.failed_asset(),
-            7,
-            "slot id out of range names the asset"
+        bad.begin(
+            0,
+            &[],
+            &[
+                persistent_asset(4, 64),
+                persistent_asset(5, 64),
+                persistent_asset(7, 64),
+            ],
         );
+        assert_eq!(bad.failed_asset(), 7, "first asset beyond group capacity");
         assert_eq!(bad.failed_reason(), ASSET_FAIL_BAD_RECORD);
     }
 
@@ -805,8 +810,12 @@ mod tests {
         streamer.reset_for_scene_load();
         streamer.begin(0, &toc, &assets);
         assert!(!streamer.failed(), "the persistent group reuses the page");
-        assert_eq!(streamer.storage.offsets[1], 0);
-        assert_eq!(streamer.storage.lengths[0], 0);
+        // The second group starts again at local slot zero even though
+        // its first record has asset ID one.
+        assert_eq!(streamer.ids[0], kept.id.0);
+        assert_eq!(streamer.storage.offsets[0], 0);
+        assert_eq!(streamer.storage.lengths[0] as usize, SECTOR_BYTES);
+        assert_eq!(streamer.storage.lengths[1], 0);
         streamer.ready = true;
         assert!(streamer.bytes_for(&kept).is_some());
         assert!(

@@ -80,7 +80,7 @@ pub enum Step {
     Idle,
     /// The card is committing its last write; the port was not touched.
     Waiting,
-    /// One directory frame was read.
+    /// One directory frame was read, or a committed frame was verified.
     Probing,
     /// The directory is cached. Call [`CardJob::plan`]; nothing else moves
     /// until it has been.
@@ -154,6 +154,8 @@ enum Phase {
     NeedsPlan,
     /// Sending the queued frame at `cursor`.
     Write,
+    /// Read the current frame back before advancing to the next write.
+    Verify,
     /// Everything sent; waiting out the last commit.
     Drain,
 }
@@ -232,7 +234,7 @@ impl<const N: usize> CardJob<N> {
             Phase::Idle => 0,
             Phase::Probe => self.cursor * 16 / DIR_FRAMES as u32,
             Phase::NeedsPlan => 16,
-            Phase::Write => 16 + self.cursor * 240 / self.stage.len.max(1),
+            Phase::Write | Phase::Verify => 16 + self.cursor * 240 / self.stage.len.max(1),
             Phase::Drain => 256,
         }
     }
@@ -248,6 +250,17 @@ impl<const N: usize> CardJob<N> {
     /// A card error ends the operation (the job is idle again) and is
     /// returned.
     pub fn step<B: Block>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
+        self.advance::<B, false>(dev, now)
+    }
+
+    /// Like [`Self::step`], with one read-back after each commit wait.
+    /// Use this for every step of the operation. A mismatch aborts the job
+    /// before later frames (including directory updates) can be sent.
+    pub fn step_verified<B: Block>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
+        self.advance::<B, true>(dev, now)
+    }
+
+    fn advance<B: Block, const VERIFY: bool>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
         match self.phase {
             Phase::Idle => return Ok(Step::Idle),
             Phase::NeedsPlan => return Ok(Step::NeedsPlan),
@@ -277,12 +290,33 @@ impl<const N: usize> CardJob<N> {
                     return Err(e);
                 }
                 self.ready_at = now.wrapping_add(self.settle_vblanks());
-                if i + 1 < self.stage.len as usize {
+                if VERIFY {
+                    self.phase = Phase::Verify;
+                } else if i + 1 < self.stage.len as usize {
                     self.cursor += 1;
                 } else {
                     self.phase = Phase::Drain;
                 }
                 Ok(Step::Writing)
+            }
+            Phase::Verify => {
+                let i = self.cursor as usize;
+                let mut bytes = [0; FRAME_SIZE];
+                if let Err(e) = dev.read_frame(self.stage.frame[i] as u16, &mut bytes) {
+                    self.abort();
+                    return Err(e);
+                }
+                if bytes != self.stage.data[i] {
+                    self.abort();
+                    return Err(Error::BadChecksum);
+                }
+                self.cursor += 1;
+                self.phase = if self.cursor < self.stage.len {
+                    Phase::Write
+                } else {
+                    Phase::Drain
+                };
+                Ok(Step::Probing)
             }
             // `Idle` and `NeedsPlan` returned above, and `Drain` is the only
             // phase left once the card is ready.

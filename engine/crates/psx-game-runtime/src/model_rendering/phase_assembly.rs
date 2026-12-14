@@ -211,7 +211,16 @@ impl ModelPhaseAssembly {
     }
 
     pub(super) fn wire_color(self) -> (u8, u8, u8) {
-        self.flash_tint((self.color.0 / 3, self.color.1 / 3, self.color.2 / 3))
+        // Keep the crystal silhouette visible over the dark actor behind it.
+        // Leave a quarter of the stance colour for the parry flash.
+        let edge = |v: u8| {
+            if self.crystal_material.is_some() {
+                v - (v >> 2)
+            } else {
+                v / 3
+            }
+        };
+        self.flash_tint((edge(self.color.0), edge(self.color.1), edge(self.color.2)))
     }
 }
 
@@ -328,25 +337,40 @@ impl FlightClock {
         }
     }
 
-    /// Age in flight ticks and the remaining distance, in Q8 squared easing,
-    /// of the piece whose projected corners are `p`.
+    /// First integer height at which the arrival delay is at least `delay`.
+    /// Invert both truncations separately so a boundary facet changes on
+    /// precisely the same tick as the scarf. Called twice per draw.
+    fn threshold(&self, delay: u32) -> i32 {
+        if delay == 0 {
+            return 0;
+        }
+        if delay > self.arrival_span {
+            return i32::MAX;
+        }
+        let q12 = (delay << 12).div_ceil(self.arrival_span);
+        // Split the product to keep the intermediate in a single word.
+        let height = self.height as u32;
+        ((height >> 12) * q12 + ((height & 4095) * q12).div_ceil(4096)) as i32
+    }
+
     #[inline(always)]
-    fn state(&self, p: &[ProjectedVertex; 3]) -> (u16, i32) {
+    fn face_height(&self, p: &[ProjectedVertex; 3]) -> i32 {
         let z = (p[0].sz + p[1].sz + p[2].sz) / 3;
         let sy = (i32::from(p[0].sy) + i32::from(p[1].sy) + i32::from(p[2].sy)) / 3;
         let view_y = (self.screen_y - sy) * z / self.focal;
         let y = self.camera_y + ((view_y * self.cos_pitch + z * self.sin_pitch) >> 12);
-        let height_q12 = ((y - self.floor_y).clamp(0, self.height) * 4096 / self.height) as u16;
+        (y - self.floor_y).clamp(0, self.height)
+    }
+
+    #[inline(always)]
+    fn flight_age(&self, height: i32) -> u16 {
+        let height_q12 = (height * 4096 / self.height) as u16;
         let arrival = BURST_TICKS
             + FLIGHT_TICKS
             + ((u32::from(height_q12.min(4096)) * self.arrival_span) >> 12) as u16;
-        let age = self
-            .elapsed
+        self.elapsed
             .saturating_sub(arrival - FLIGHT_TICKS)
-            .min(FLIGHT_TICKS);
-        let t = i32::from(age) * 256 / i32::from(FLIGHT_TICKS);
-        let remaining = 256 - t;
-        (age, (remaining * remaining) >> 8)
+            .min(FLIGHT_TICKS)
     }
 }
 
@@ -426,10 +450,17 @@ pub(super) fn draw<const OT_DEPTH: usize>(
     let fragment_options = crystal.map(|m| options.with_material_layer(m));
     let assembled = assembly.elapsed >= assembly.duration;
     let clock = FlightClock::new(assembly, &camera);
+    let flown = u32::from(assembly.elapsed.saturating_sub(BURST_TICKS));
+    let landed = clock.threshold((flown + 1).saturating_sub(u32::from(FLIGHT_TICKS)));
+    let waiting = clock.threshold(flown);
     let projected_len = projected.len();
     let mut attached = [TexturedModelRenderFace::ZERO; 32];
     let mut attached_count = 0;
     for (index, original_face) in faces.iter().enumerate() {
+        // Before the first landing only even faces can emit a line or shard.
+        if !bursting && landed == 0 && index & 1 != 0 {
+            continue;
+        }
         let [ia, ib, ic] = original_face.vertex_indices().map(usize::from);
         if ia >= projected_len || ib >= projected_len || ic >= projected_len {
             continue;
@@ -447,12 +478,20 @@ pub(super) fn draw<const OT_DEPTH: usize>(
         {
             continue;
         }
-        let (age, remaining) = if bursting {
-            (0, 256)
+        let age = if bursting {
+            0
         } else if assembled {
-            (FLIGHT_TICKS, 0)
+            FLIGHT_TICKS
         } else {
-            clock.state(&target)
+            let height = clock.face_height(&target);
+            if height < landed {
+                FLIGHT_TICKS
+            } else if index & 3 == 0 && height < waiting {
+                clock.flight_age(height)
+            } else {
+                // Unlanded faces outside the travelling subset only draw wire.
+                0
+            }
         };
         if age < FLIGHT_TICKS && index & 1 == 0 {
             // Alternate long edges keep the cage legible. Filled
@@ -540,6 +579,8 @@ pub(super) fn draw<const OT_DEPTH: usize>(
             continue;
         }
         let next = {
+            let strength = i32::from(age) * 256 / i32::from(FLIGHT_TICKS);
+            let remaining = ((256 - strength) * (256 - strength)) >> 8;
             let angle = Angle::from_q12((index as u16).wrapping_mul(1567));
             let radius = assembly.height * (65 + (index % 4) as i32 * 12) / 100;
             let offset = camera.view_vertex(WorldVertex::new(
@@ -553,7 +594,6 @@ pub(super) fn draw<const OT_DEPTH: usize>(
             else {
                 continue;
             };
-            let strength = i32::from(age) * 256 / i32::from(FLIGHT_TICKS);
             let tint = (
                 ((i32::from(tint.0) * strength) >> 8) as u8,
                 ((i32::from(tint.1) * strength) >> 8) as u8,
@@ -933,6 +973,54 @@ mod reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crystal_edges_leave_headroom_for_parry_feedback() {
+        let crystal = TextureMaterial::opaque(42, 5, (128, 128, 128));
+        for color in [(108, 224, 198), (255, 113, 58)] {
+            let plain = ModelPhaseAssembly::new(15, 72, color, 0, 160).unwrap();
+            let lit = plain.with_crystal_material(Some(crystal));
+            let (r, g, b) = color;
+            assert_eq!(plain.wire_color(), (r / 3, g / 3, b / 3));
+            let edge = lit.wire_color();
+            assert!(edge.0 > r / 2 && edge.1 > g / 2 && edge.2 > b / 2);
+            assert!(edge.0 < r && edge.1 < g && edge.2 < b);
+            assert_eq!(lit.with_flash(256).wire_color(), color);
+        }
+    }
+
+    #[test]
+    fn integer_height_cuts_match_the_scarf_clock() {
+        let camera = WorldCamera::orbit(
+            WorldProjection::new(160, 120, 304, 32),
+            WorldVertex::ZERO,
+            200,
+            Angle::from_q12(0),
+            Angle::from_q12(0),
+        );
+        for duration in [30, 31, 57, 72, 113, 4097, u16::MAX] {
+            for height in [1, 3, 97, 160, 301, 4097, 524287] {
+                let base = ModelPhaseAssembly::new(0, duration, (0, 0, 0), 0, height).unwrap();
+                for elapsed in (12..=duration.min(120)).chain(duration - 20..=duration) {
+                    let effect = ModelPhaseAssembly { elapsed, ..base };
+                    let clock = FlightClock::new(effect, &camera);
+                    let flown = u32::from(elapsed.saturating_sub(BURST_TICKS));
+                    let landed =
+                        clock.threshold((flown + 1).saturating_sub(u32::from(FLIGHT_TICKS)));
+                    let waiting = clock.threshold(flown);
+                    for cut in [0, landed, waiting, height] {
+                        for y in [cut.saturating_sub(1), cut, cut.saturating_add(1)] {
+                            let y = y.clamp(0, height);
+                            let (age, _) = effect.flight((y * 4096 / height) as u16);
+                            assert_eq!(y < landed, age == FLIGHT_TICKS);
+                            assert_eq!(y >= waiting, age == 0);
+                            assert_eq!(clock.flight_age(y), age);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn cloth_bursts_and_reassembles_on_the_body_clock_without_finish_fade() {

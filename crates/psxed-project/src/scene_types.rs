@@ -897,6 +897,27 @@ pub enum LogicNodeKind {
         #[serde(default)]
         refusal: String,
     },
+    /// Climb between a node anchored at the lower landing and an upper
+    /// landing offset from the top of the climb. Dimensions in editor units.
+    Ladder {
+        /// Vertical travel from the bottom to the upper floor.
+        height: u16,
+        /// Cardinal direction from the climb axis onto the upper landing.
+        direction: DoorSide,
+        /// Horizontal reach onto the upper landing.
+        dismount: u16,
+        /// Duration of traversal in 60 Hz ticks.
+        ticks: u16,
+    },
+    /// A vertical lift controlled by name through the logic system.
+    Lift {
+        /// Unique, collidable, unbreakable Box Prop at the lower stop.
+        box_prop: String,
+        /// Upward travel in editor units.
+        distance: u16,
+        /// Duration of one trip in 60 Hz ticks.
+        ticks: u16,
+    },
     /// Free-running timer: on for `on_ticks`, off for `off_ticks`, repeat.
     /// Every change sends `target` an explicit On or Off, so a door, gate or
     /// hazard it drives never drifts. Planes, meshes and emitters can be

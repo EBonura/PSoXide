@@ -2131,6 +2131,63 @@ pub(crate) fn push_logic_node(
                 node_name: node_name.to_string(),
             });
         }
+        crate::LogicNodeKind::Ladder {
+            height,
+            direction,
+            dismount,
+            ticks,
+        } => {
+            if *ticks == 0 || !traversal_length(*height) || !traversal_length(*dismount) {
+                report.error(format!(
+                    "Ladder '{node_name}' needs positive ticks, height and dismount distance (maximum 32767 engine units)"
+                ));
+                return false;
+            }
+            let d = i32::from(*dismount);
+            let (dir, dx, dz) = match direction {
+                crate::DoorSide::East => (psx_level::door_flags::DIR_POS_X, d, 0),
+                crate::DoorSide::West => (psx_level::door_flags::DIR_NEG_X, -d, 0),
+                crate::DoorSide::South => (psx_level::door_flags::DIR_POS_Z, 0, d),
+                crate::DoorSide::North => (psx_level::door_flags::DIR_NEG_Z, 0, -d),
+            };
+            record.kind = psx_level::logic_kind::LADDER;
+            record.arg0 = *height;
+            record.arg1 = *ticks;
+            record.arg2 = *dismount;
+            record.spawnflags = dir;
+            record.max = [
+                pos[0].saturating_add(dx),
+                pos[1].saturating_add(i32::from(*height)),
+                pos[2].saturating_add(dz),
+            ];
+            if !in_trace_range(pos) || !in_trace_range(record.max) {
+                report.error(format!(
+                    "Ladder '{node_name}' has a landing outside the collision coordinate range"
+                ));
+                return false;
+            }
+        }
+        crate::LogicNodeKind::Lift {
+            box_prop,
+            distance,
+            ticks,
+        } => {
+            if box_prop.trim().is_empty() || *ticks == 0 || !traversal_length(*distance) {
+                report.error(format!(
+                    "Lift '{node_name}' needs a Box Prop name, positive ticks and travel of 1..=32767 engine units"
+                ));
+                return false;
+            }
+            record.kind = psx_level::logic_kind::LIFT;
+            record.arg0 = *distance;
+            record.arg1 = *ticks;
+            record.spawnflags = psx_level::door_flags::DIR_UP;
+            pending_door_links.push(PendingDoorLink {
+                logic_index: logic.len(),
+                box_prop: box_prop.clone(),
+                node_name: node_name.to_string(),
+            });
+        }
         crate::LogicNodeKind::Timer {
             on_ticks,
             off_ticks,
@@ -2203,6 +2260,15 @@ pub(crate) fn push_logic_node(
     true
 }
 
+fn traversal_length(n: u16) -> bool {
+    n != 0 && n <= i16::MAX as u16
+}
+
+fn in_trace_range(p: [i32; 3]) -> bool {
+    let limit = psx_grid::collision::COORD_LIMIT;
+    p.into_iter().all(|c| (-limit..=limit).contains(&c))
+}
+
 /// Resolve every pending door link against the cooked box-prop name
 /// table. Loud failures: an unresolved or ambiguous name is a cook
 /// error, never a silently unlinked door.
@@ -2222,6 +2288,40 @@ pub(crate) fn resolve_door_links(
             Some([index]) => {
                 if let Some(record) = logic.get_mut(link.logic_index) {
                     record.link = *index;
+                    if record.kind == psx_level::logic_kind::LIFT {
+                        let Some(prop) = box_props.get(usize::from(*index)) else {
+                            report.error(format!("Lift '{}' has no cooked deck", link.node_name));
+                            ok = false;
+                            continue;
+                        };
+                        if pending.iter().any(|p| {
+                            p.logic_index != link.logic_index && p.box_prop == link.box_prop
+                        }) {
+                            report.error(format!(
+                                "Lift '{}' shares its deck '{}' with another moving object",
+                                link.node_name, link.box_prop
+                            ));
+                            ok = false;
+                            continue;
+                        }
+                        let mut upper = prop.collision_max;
+                        upper[1] = upper[1].saturating_add(i32::from(record.arg0));
+                        if prop.room != record.room
+                            || prop.flags & psx_level::box_prop_flags::COLLISION_ENABLED == 0
+                            || prop.flags & psx_level::box_prop_flags::BREAK_ON_MASK != 0
+                            || (0..3).any(|i| prop.collision_min[i] >= prop.collision_max[i])
+                            || !in_trace_range(prop.collision_min)
+                            || !in_trace_range(upper)
+                        {
+                            report.error(format!("Lift '{}' needs a same-room, collidable, unbreakable Box Prop with valid bounds at both stops", link.node_name));
+                            ok = false;
+                            continue;
+                        }
+                        [record.x, record.y, record.z] = [prop.x, prop.y, prop.z];
+                        record.min = prop.collision_min;
+                        record.max = prop.collision_max;
+                        continue;
+                    }
                     // The door's plane is its box's bottom-centre: the point
                     // the one-way side test compares the player against.
                     if let Some(prop) = box_props
@@ -2511,6 +2611,9 @@ pub(crate) fn push_game_entity(
         return false;
     }
     let mut flags = psx_level::game_entity_flags::ENABLED;
+    if enemy.signal_scout {
+        flags |= psx_level::game_entity_flags::SIGNAL_SCOUT;
+    }
     if enemy.training {
         flags |= psx_level::game_entity_flags::TRAINING;
     }

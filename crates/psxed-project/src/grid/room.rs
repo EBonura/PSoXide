@@ -369,6 +369,15 @@ impl GridRoom {
                 .insert(key, sector)
                 .expect("a rigid move keeps the leaves disjoint and aligned");
         }
+        // Derived wall trim and UVs use the same world clicks as the leaves.
+        let old = core::mem::take(&mut self.edge_overrides);
+        let clicks = delta.map(|d| d.saturating_mul(super::leaf::CLICKS_PER_SECTOR));
+        for (original, value) in old.iter() {
+            let mut key = *original;
+            key.x = key.x.saturating_add(clicks[0]);
+            key.z = key.z.saturating_add(clicks[1]);
+            self.edge_overrides.edit(key, |v| *v = value.clone());
+        }
         self.origin = [self.origin[0] + delta[0], self.origin[1] + delta[1]];
         true
     }
