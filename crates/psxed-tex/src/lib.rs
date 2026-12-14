@@ -39,6 +39,7 @@ use image::{imageops, DynamicImage, GenericImageView};
 use psxed_format::texture::{Depth, TextureHeader, MAGIC, VERSION};
 use psxed_format::AssetHeader;
 
+pub mod bands;
 mod perceptual;
 mod quantise;
 
