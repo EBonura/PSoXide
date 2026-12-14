@@ -172,7 +172,15 @@ measured model and phase offset. Set `max_late = 0` for a strict deadline. The
 budget is checked independently of the mean work tolerance. It uses the raw
 histogram even on a receipt hit, so changing the limit requires no new replay.
 Missing or inconsistent intervals fail the check. A window with N flips must
-report N − 1 complete intervals. Leave the field out to report the histogram only.
+report N − 1 complete intervals. Leave the field out to report timing without enforcing a budget.
+
+Every complete histogram also reports presentation FPS normalized to 60 Hz,
+the 99th-percentile interval and the longest interval in VBlanks, separately
+for each offset. The rate is 60 times the number of intervals divided by
+the total VBlanks they span. For 50 Hz multiply the reported rate by 5/6.
+Display changes measure presentation cadence. Simulation, controller polls
+and emulator wall time can all run at different rates. Keep loads in their
+own windows to distinguish a slow transition from a slow gameplay frame.
 
 `--profile landing` is refused outside `run --tier full`, and with `--all-models`. A disc image run
 on the install profile refuses a `[[requires]]` member whose result is landing-profile.

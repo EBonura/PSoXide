@@ -35,6 +35,37 @@ pub fn parse_measure(output: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Compare the same presentation intervals at a nominal 60 Hz. Keep each
+/// phase separate so a rare long frame cannot disappear into an average.
+fn display_rate(metrics: &BTreeMap<String, String>) -> Option<String> {
+    let mut bins = psx_gate::pacing::parse_vblanks(metrics.get("vblanks")?)?;
+    let intervals = metrics.get("flips")?.parse::<u64>().ok()?.checked_sub(1)?;
+    if bins.iter().map(|&(_, n)| n).sum::<u64>() != intervals {
+        return None;
+    }
+    bins.sort_unstable();
+    let mut fields = 0u128;
+    let mut cumulative = 0;
+    let mut p99 = 0;
+    let rank = intervals - intervals / 100;
+    for &(duration, count) in &bins {
+        fields += u128::from(duration) * u128::from(count);
+        cumulative += count;
+        if p99 == 0 && cumulative >= rank {
+            p99 = duration;
+        }
+    }
+    // Round once after weighting by elapsed fields, not per-frame FPS.
+    let scaled = u128::from(intervals) * 6000;
+    let fps = (scaled + fields / 2) / fields;
+    let worst = bins.last()?.0;
+    Some(format!(
+        "{}.{:02} FPS at 60 Hz, p99 {p99} and max {worst} VBlanks over {intervals} intervals",
+        fps / 100,
+        fps % 100
+    ))
+}
+
 /// Rejudge raw measurements, including receipt hits, at each model and phase.
 fn judge_pacing(
     row: &str,
@@ -449,6 +480,14 @@ pub fn run(ctx: &Ctx<'_>, all_offsets: bool) -> StageResult {
         .flat_map(|w| w.rows().into_iter().map(move |(row, _)| (row, w)))
         .collect();
     for (name, rows) in &by_window {
+        for (offset, metrics) in rows {
+            if let Some(summary) = display_rate(metrics) {
+                checks.push(Check::pass(
+                    format!("{name} display rate at offset {offset}"),
+                    summary,
+                ));
+            }
+        }
         if let Some(budget) = windows_by_row[*name].frame_budget {
             for (offset, metrics) in rows {
                 checks.push(judge_pacing(name, *offset, budget, metrics));
@@ -1216,6 +1255,23 @@ fn find_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_display_rate_by_elapsed_time_and_keep_rare_stalls() {
+        let report = |s| display_rate(&parse_measure(s));
+        assert_eq!(
+            report("m.flips=101\nm.vblanks=26:1,1:50,2:49").unwrap(),
+            "34.48 FPS at 60 Hz, p99 2 and max 26 VBlanks over 100 intervals"
+        );
+        assert_eq!(
+            report("m.flips=352\nm.vblanks=6:126,7:161,8:64").unwrap(),
+            "8.79 FPS at 60 Hz, p99 8 and max 8 VBlanks over 351 intervals"
+        );
+        assert!(report("m.flips=2\nm.vblanks=1:2").is_none());
+        assert!(report("m.flips=1\nm.vblanks=").is_none());
+        assert!(report("m.flips=2").is_none());
+        assert!(report("m.flips=0\nm.vblanks=2:1").is_none());
+    }
 
     #[test]
     fn pacing_rejudges_the_same_measurement_and_rejects_incomplete_evidence() {
