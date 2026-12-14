@@ -1826,12 +1826,6 @@ mod host_smoke {
             seed
         };
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut eat = |value: i32| {
-            for byte in value.to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
         for i in 0..40_000u32 {
             // Shift each component right by 0..=31 bits so small, medium,
             // large and wrapping magnitudes all show up.
@@ -1844,11 +1838,25 @@ mod host_smoke {
             };
             host::reset();
             let out = normalize_classic_q12_scheduled(input);
+            let mut eat = |value: i32| {
+                for byte in value.to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            };
             eat(i32::from(out.vector.x));
             eat(i32::from(out.vector.y));
             eat(i32::from(out.vector.z));
             eat(out.xy_squared);
             eat(out.squared);
+            // Check the same prefix in both modes. The native run also
+            // binds it to the original full replay digest below.
+            if i == 255 {
+                assert_eq!(hash, 0xb126_e272_773e_cb72);
+                if cfg!(miri) {
+                    return;
+                }
+            }
         }
         assert_eq!(hash, 0x803b_4a0d_7ea1_0cb5);
     }

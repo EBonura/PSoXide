@@ -654,11 +654,19 @@ fn the_borrowed_directory_forms_equal_the_card_forms() {
         b"01234567890123456789",
     ];
     let mut seed = 0x1234_5678u32;
-    for _ in 0..2000 {
+    // The first sixteen cases include an unformatted card and damaged directories.
+    // Jump to case 147 (the first clean checksum set) for the final Miri sample.
+    let cases = if cfg!(miri) { 17 } else { 2_000 };
+    let (mut unformatted, mut damaged, mut clean) = (false, false, false);
+    for case in 0..cases {
+        if cfg!(miri) && case == 16 {
+            seed = 0x0a35_0228;
+        }
         let mut c = Card::new(random_directory_card(&mut seed));
         let mut dir: Directory = [[0; FRAME_SIZE]; DATA_BLOCKS];
         let read = read_into(c.device(), DirOptions::BIOS, &mut dir);
         if !c.is_formatted().unwrap() {
+            unformatted = true;
             assert_eq!(read, Err(Error::NotFormatted));
             continue;
         }
@@ -684,5 +692,8 @@ fn the_borrowed_directory_forms_equal_the_card_forms() {
         let strict = read_into(c.device(), DirOptions::STRICT, &mut dir);
         let any_bad = (0..DATA_BLOCKS).any(|i| c.read_dir(i).is_err());
         assert_eq!(strict.is_err(), any_bad);
+        damaged |= any_bad;
+        clean |= !any_bad;
     }
+    assert!(unformatted && damaged && clean);
 }

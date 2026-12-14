@@ -38,6 +38,13 @@ tests use smaller deterministic inputs without changing the guest code.
   and centre. Distance attenuation keeps both input distributions for each
   mode and checks the five distances around each cutoff in five directions.
 
+The GTE normalization replay checks a shared 256-vector prefix digest.
+The native run continues to the original 40,000-vector digest. The memory
+card directory comparison runs all 2,000 seeded images natively. Miri uses
+the first 16 and the first image with all checksums intact. Both paths
+require clean, damaged and unformatted images and compare every lookup
+pattern, entry and chain on each formatted card.
+
 Two flags apply to both models:
 
 - `-Zmiri-permissive-provenance`: a DMA link is a 24-bit integer on the
