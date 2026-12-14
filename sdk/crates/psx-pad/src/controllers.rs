@@ -419,6 +419,9 @@ mod tests {
     }
 
     impl Transport for TwoPorts {
+        fn delay(&mut self, spins: u32) {
+            MockBus.delay(spins);
+        }
         fn status(&mut self) -> u32 {
             MockBus.status()
         }
@@ -741,6 +744,9 @@ mod tests {
     }
 
     impl Transport for Watched {
+        fn delay(&mut self, spins: u32) {
+            self.bus.delay(spins);
+        }
         fn status(&mut self) -> u32 {
             self.bus.status()
         }
@@ -1047,6 +1053,9 @@ mod tests {
     struct NoGaps(TwoPorts);
 
     impl Transport for NoGaps {
+        fn delay(&mut self, spins: u32) {
+            self.0.delay(spins);
+        }
         fn status(&mut self) -> u32 {
             self.0.status()
         }

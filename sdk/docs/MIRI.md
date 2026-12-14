@@ -14,6 +14,11 @@ using isolated peaks to reach the rare shifts. GPU coordinates include both
 endpoints and the sign transition. RAM address tests sample all three segments.
 `make test` retains the full native sweeps, including one million audio blocks.
 
+The `psx-pad` mock advances discarded status reads in a single step. Only
+time and the ACK latch change during a delay. Its final status read catches
+the latch even if the pulse has already ended. A regression test compares
+each edge with individual reads. The hardware transport is unchanged.
+
 In `psx-pack`, the CD seek tests keep all 200 entries and the three payloads
 they load. Miri uses one byte for each unread payload. FNV tests keep every
 alignment, length and two-way split. Miri exhausts three-way splits for

@@ -487,6 +487,16 @@ fn apply_command(m: &mut Model, index: usize, value: u8) {
 pub struct MockBus;
 
 impl psx_io::controller_port::Transport for MockBus {
+    fn delay(&mut self, spins: u32) {
+        // A discarded STAT read only advances time and can set the ACK
+        // latch. Its condition stays true once reached until a write, even
+        // after the live pulse ends. The last read sees every such crossing.
+        if spins != 0 {
+            with(|m| m.now += u64::from(spins - 1));
+            let _ = self.status();
+        }
+    }
+
     fn status(&mut self) -> u32 {
         // SAFETY: the mock reads its own model; no hardware is involved.
         unsafe { read_u32(STAT) }
@@ -521,5 +531,34 @@ impl psx_io::controller_port::Transport for MockBus {
             m.now += 64;
             m.now as u16
         })
+    }
+}
+
+#[test]
+fn delay_matches_individual_status_reads_across_ack_edges() {
+    use psx_io::controller_port::Transport;
+    for spins in [0, 1, 2, 3, 4, 5, 6, 17] {
+        for (armed, cleared) in [(true, false), (false, false), (true, true)] {
+            let observe = |fast: bool| {
+                reset(Model {
+                    ack_at: 3,
+                    ack_end: 5,
+                    latch_too: true,
+                    armed,
+                    latch_done_for: if cleared { 3 } else { 0 },
+                    ..Model::default()
+                });
+                if fast {
+                    MockBus.delay(spins);
+                } else {
+                    for _ in 0..spins {
+                        let _ = MockBus.status();
+                    }
+                }
+                let state = with(|m| (m.now, m.latched));
+                (state, MockBus.status())
+            };
+            assert_eq!(observe(true), observe(false));
+        }
     }
 }
