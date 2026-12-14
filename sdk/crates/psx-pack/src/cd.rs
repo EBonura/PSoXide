@@ -653,7 +653,7 @@ mod tests {
 
     /// `count` chunks with ids 0.., chunk `i` holding `size(i)` bytes of
     /// a pattern unique to it, packed by the real writer.
-    fn pack(count: u32, size: fn(u32) -> usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+    fn pack(count: u32, size: impl Fn(u32) -> usize) -> (Vec<u8>, Vec<Vec<u8>>) {
         let bodies: Vec<Vec<u8>> = (0..count)
             .map(|i| {
                 (0..size(i))
@@ -673,14 +673,28 @@ mod tests {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
+    // 28 + 200 * 24 bytes of entries span three table sectors.
+    const SEEK_CASES: [(u32, u32); 3] = [(0, 1), (100, 2), (199, 3)];
+
+    fn seek_pack(size: fn(u32) -> usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        pack(200, |i| {
+            // Keep the real table and every payload the reader touches. Miri
+            // needn't generate and hash full bodies for the other 197 entries.
+            if cfg!(miri) && !SEEK_CASES.iter().any(|&(id, _)| id == i) {
+                1
+            } else {
+                size(i)
+            }
+        })
+    }
+
     #[test]
     fn a_load_pays_one_seek_per_table_sector_it_scans_plus_the_payload() {
-        // 200 entries: 28 + 200 * 24 = 4828 bytes, three table sectors.
-        let (image, bodies) = pack(200, |i| 1000 + i as usize * 37);
+        let (image, bodies) = seek_pack(|i| 1000 + i as usize * 37);
         let mut drive = ImageDrive::new(image, LBA);
         let mut scratch = [0u32; SECTOR_WORDS];
         let mut dst = vec![0u32; 4096];
-        for (id, table_seeks) in [(0u32, 1u32), (100, 2), (199, 3)] {
+        for (id, table_seeks) in SEEK_CASES {
             drive.reset_counts();
             let got = scan_entry(&mut drive, LBA, id, &mut scratch).and_then(|e| {
                 stream_payload(
@@ -750,8 +764,8 @@ mod tests {
     #[test]
     fn a_lookup_then_a_load_of_the_same_chunk_reads_the_table_once() {
         // Quake's and hello-pack's pattern: find_entry, then load_chunk.
-        let (image, _) = pack(200, |_| 4096);
-        for id in [0u32, 100, 199] {
+        let (image, bodies) = seek_pack(|_| 4096);
+        for (id, table_seeks) in SEEK_CASES {
             let mut plain = ImageDrive::new(image.clone(), LBA);
             let mut scratch = [0u32; SECTOR_WORDS];
             let mut dst = vec![0u32; 1024];
@@ -778,7 +792,11 @@ mod tests {
             )
             .expect("entry");
             let first = drive.seeks();
-            load_bounced(&mut drive, LBA, id, &mut bounce, &mut dst).expect("load");
+            assert_eq!(first, table_seeks);
+            dst.fill(0);
+            let len = load_bounced(&mut drive, LBA, id, &mut bounce, &mut dst).expect("load");
+            assert_eq!(len, bodies[id as usize].len());
+            assert_eq!(words_as_bytes(&dst), bodies[id as usize]);
             std::println!(
                 "A5 find+load id {id}: plain seeks {} bounced seeks {}",
                 plain.seeks(),

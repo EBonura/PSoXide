@@ -1016,6 +1016,12 @@ mod tests {
                         want,
                         "update then bulk {offset}+{len} at {a}"
                     );
+                    // Miri still sees every two-way split. Exhaust three-way
+                    // cuts through the alignment head, two words and a tail,
+                    // then again on the longest input for long word runs.
+                    if cfg!(miri) && len > 14 && len != 67 {
+                        continue;
+                    }
                     for b in a..=len {
                         let mut three = Fnv32::new();
                         three.update_bulk(&bytes[..a]);

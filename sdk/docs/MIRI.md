@@ -14,6 +14,11 @@ using isolated peaks to reach the rare shifts. GPU coordinates include both
 endpoints and the sign transition. RAM address tests sample all three segments.
 `make test` retains the full native sweeps, including one million audio blocks.
 
+In `psx-pack`, the CD seek tests keep all 200 entries and the three payloads
+they load. Miri uses one byte for each unread payload. FNV tests keep every
+alignment, length and two-way split. Miri exhausts three-way splits for
+lengths 0 through 14 and 67. Native tests exhaust them through 67.
+
 In `psx-math`, Miri takes the first 256 cases of the large seeded wide
 arithmetic, division and angle sweeps. It keeps the edge tables, all 4096
 octant slopes and adjacent samples across every octant boundary. The
