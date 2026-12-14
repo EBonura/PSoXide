@@ -209,6 +209,35 @@ struct SpeechVoices {
 }
 
 impl SpeechVoices {
+    // Preview the actual mixer decision before touching either slot. A
+    // rejected upload must leave the previous speakers alone.
+    fn stage(
+        &mut self,
+        owner: u16,
+        ended: u32,
+        lent: u8,
+        slots: [u8; 2],
+        addresses: &[u32],
+        bytes: usize,
+    ) -> Option<(u8, u32)> {
+        if owner == SPEECH_FREE || bytes == 0 || bytes % 16 != 0 {
+            return None;
+        }
+        let mut next = *self;
+        let voice = next.claim(owner, ended, lent);
+        let index = usize::from(slots[usize::from(voice != DIALOGUE_VOICE)]);
+        // Bound each reservation by the next resident sample, including
+        // the parking block. The last entry has no such bound.
+        let base = *addresses.get(index)?;
+        let end = *addresses.get(index + 1)?;
+        let available = end.checked_sub(base)? as usize;
+        if bytes.checked_add(SAMPLE_TAIL.len())? > available {
+            return None;
+        }
+        *self = next;
+        Some((voice, base))
+    }
+
     const fn new() -> Self {
         Self {
             owner: [SPEECH_FREE; 2],
@@ -807,6 +836,57 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         self.speak(i, gain, owner)
     }
 
+    /// Upload a room-backed line into the slot belonging to its claimed
+    /// speech channel. Returns the duration in 20 Hz ticks, or zero on failure.
+    /// The two slot IDs name reserved entries in the loaded dialogue pack.
+    ///
+    /// # Safety
+    /// Serialize with all bank, voice and SPU DMA users. Never play a reserved
+    /// entry directly. Keep the same slots until the next bank load. Only a
+    /// single staged owner may use a pair with identical IDs.
+    #[inline(never)]
+    pub unsafe fn play_staged_owned(
+        &mut self,
+        spu: &mut Spu,
+        slots: [u8; 2],
+        audio: &Audio<'_>,
+        pos: [i32; 3],
+        level: [u8; 2],
+        owner: u16,
+    ) -> u16 {
+        let gain = self.authored_volume(level[0], level[1], pos);
+        let rate = audio.sample_rate_hz();
+        if gain == Volume::SILENCE || rate == 0 || rate > u16::MAX as u32 {
+            return 0;
+        }
+        let bytes = audio.adpcm_bytes();
+        let Some((voice, base)) = self.speech.stage(
+            owner,
+            Voice::ended_voices(),
+            self.pool - 1,
+            slots,
+            &self.voice_addrs[..self.voice_count],
+            bytes.len(),
+        ) else {
+            return 0;
+        };
+        self.silence(1 << voice);
+        let addr = SpuAddr::new(base);
+        let tail = SpuAddr::new(base + bytes.len() as u32);
+        if spu.upload_adpcm(addr, bytes).is_err() || spu.upload_adpcm(tail, parking_tail()).is_err()
+        {
+            self.speech.release(owner, self.pool - 1);
+            return 0;
+        }
+        self.speech_last = voice;
+        OneShot::new(Sample::resident(addr, rate, 0), gain).play(Voice::new(voice));
+        audio
+            .sample_count()
+            .saturating_mul(20)
+            .div_ceil(rate)
+            .clamp(1, u16::MAX as u32) as u16
+    }
+
     /// Cooked 20 Hz sample duration for facial animation. The duration shares the
     /// high half of self.voice_rates, so querying it adds no dialogue state or RAM.
     #[inline(always)]
@@ -1225,6 +1305,30 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Default for Hsfx<N, HEALT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_lines_follow_the_mixer_and_reserve_a_parking_block() {
+        let mut s = SpeechVoices::new();
+        let addresses = [0x1010, 0x1050, 0x1100, 0x1140];
+        let mut stage = |owner, ended, bytes| s.stage(owner, ended, 13, [0, 2], &addresses, bytes);
+        assert_eq!(stage(7, 0, 48), Some((15, 0x1010)));
+        assert_eq!(stage(9, 0, 32), Some((13, 0x1100)));
+        assert_eq!(stage(9, 0, 16), Some((13, 0x1100)));
+        assert_eq!(stage(11, 0, 64), None);
+        assert_eq!(stage(11, 0, 17), None);
+        assert_eq!(s.owner, [7, 9]);
+        assert_eq!(s.stage(11, 0, 13, [3, 2], &addresses, 16), None);
+        assert_eq!(s.owner, [7, 9]);
+        assert_eq!(
+            s.stage(11, 0, 13, [0, 2], &addresses, 48),
+            Some((15, 0x1010))
+        );
+        assert_eq!(s.owner, [11, 9]);
+        assert_eq!(
+            s.stage(9, 1 << 13, 13, [0, 2], &addresses, 16),
+            Some((13, 0x1100))
+        );
+    }
 
     #[test]
     fn a_second_speaker_borrows_the_idle_pool_voice_and_cuts_only_its_own_line() {
