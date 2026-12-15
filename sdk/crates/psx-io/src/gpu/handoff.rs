@@ -579,7 +579,7 @@ extern "Rust" {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     extern crate std;
 
     use super::super::{wait_command_ready, write_command};
@@ -587,7 +587,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
 
     /// The recording state is one global, so tests that touch it take turns.
-    fn serial() -> MutexGuard<'static, ()> {
+    pub(in crate::gpu) fn serial() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }

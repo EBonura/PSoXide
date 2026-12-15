@@ -497,14 +497,20 @@ pub fn set_draw_done_scratch(x: u16, y: u16) {
 /// back, because the fix depends on the later requests already being queued
 /// behind the fills; a write-by-write port path waiting on GPUSTAT bit 26
 /// would hand each request to an idle GPU. With a command recording open
-/// the words are recorded instead. Otherwise an armed
+/// the same words, including a relocated scratch block, are recorded instead. Otherwise an armed
 /// direct-access guard runs first, a walk still running on the channel is
 /// waited out (aborted if it is wedged: [`psx_hw::dma`] spin budget), the
 /// list is kicked and waited out again. Every wait is bounded.
 #[inline(never)]
 pub fn signal_draw_done() {
     if handoff::is_recording() {
-        write_commands(&psx_hw::gpu::gp0::DRAW_DONE_SEQUENCE);
+        // SAFETY: scratch relocation happens before submission. This synchronous
+        // recording copies the static node's payload without running a guard or
+        // changing the node. The recorder supplies its own DMA header.
+        let payload = unsafe {
+            core::slice::from_raw_parts(draw_done_list().add(1), psx_hw::gpu::gp0::DRAW_DONE_WORDS)
+        };
+        write_commands(payload);
         return;
     }
     run_direct_access_guard();
@@ -644,6 +650,7 @@ mod tests {
 
     #[test]
     fn the_scratch_block_can_be_moved_and_the_list_stays_well_formed() {
+        let _serial = handoff::tests::serial();
         let words = psx_hw::gpu::gp0::DRAW_DONE_WORDS;
         // SAFETY: `draw_done_list()` points at the static list of `1 + DRAW_DONE_WORDS` words, and no
         // channel 2 walk runs on the host.
@@ -659,6 +666,17 @@ mod tests {
         }
         assert_eq!(list()[words], psx_hw::gpu::gp0::REQUEST_IRQ);
         assert_eq!(list()[0] >> 24, words as u32);
+        let mut buffer = [0u32; 1 + psx_hw::gpu::gp0::DRAW_DONE_WORDS];
+        // SAFETY: the buffer lives until the recording ends and no DMA walk uses it.
+        let active = unsafe { start_recording_raw(buffer.as_mut_ptr(), buffer.len()) };
+        signal_draw_done();
+        let recorded = active.end().expect("fits").expect("nonempty");
+        assert_eq!(recorded.len_words(), buffer.len());
+        assert_eq!(
+            buffer,
+            list(),
+            "recording must use the relocated scratch block"
+        );
         set_draw_done_scratch(1008, 504);
         assert_eq!(&list()[1..], &psx_hw::gpu::gp0::DRAW_DONE_SEQUENCE);
     }
