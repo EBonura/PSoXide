@@ -798,6 +798,7 @@ mod tests {
     /// keeps its own flush). A new use anywhere else in the SDK fails here, and
     /// in the image at link time (`cache-gate`).
     #[test]
+    #[cfg_attr(miri, ignore = "source tree audit requires native filesystem access")]
     fn nothing_else_in_the_sdk_names_the_cache_control_register_or_isc() {
         fn visit(dir: &std::path::Path, hits: &mut Vec<std::string::String>) {
             for entry in std::fs::read_dir(dir).unwrap() {

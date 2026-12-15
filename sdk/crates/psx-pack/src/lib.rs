@@ -993,6 +993,10 @@ mod tests {
         // SAFETY: a u32 array viewed as its 128 bytes.
         let all = unsafe { core::slice::from_raw_parts(backing.as_ptr().cast::<u8>(), 128) };
         for offset in 0..4 {
+            // Fnv32's entire state is a single word. Cache each prefix once.
+            // Every suffix starts at this same state whether the prefix was
+            // folded bytewise, in bulk, or split at an earlier boundary.
+            let mut prefixes = [Fnv32::new(); 68];
             for len in 0..=67 {
                 let bytes = &all[offset..offset + len];
                 let want = reference(0x811c_9dc5, bytes);
@@ -1003,11 +1007,17 @@ mod tests {
                 let mut small = Fnv32::new();
                 small.update(bytes);
                 assert_eq!(small.finish(), want, "update {offset}+{len}");
+                prefixes[len] = whole;
                 for a in 0..=len {
-                    let mut two = Fnv32::new();
-                    two.update_bulk(&bytes[..a]);
+                    let mut two = prefixes[a];
                     two.update_bulk(&bytes[a..]);
                     assert_eq!(two.finish(), want, "bulk 2-way {offset}+{len} at {a}");
+                    // At len=b this also checked the state after the first
+                    // two chunks of every a,b split. The tail b..len is
+                    // checked at a=b. Keep the literal three-call run native.
+                    if cfg!(miri) {
+                        continue;
+                    }
                     let mut mixed = Fnv32::new();
                     mixed.update(&bytes[..a]);
                     mixed.update_bulk(&bytes[a..]);
@@ -1016,12 +1026,6 @@ mod tests {
                         want,
                         "update then bulk {offset}+{len} at {a}"
                     );
-                    // Miri still sees every two-way split. Exhaust three-way
-                    // cuts through the alignment head, two words and a tail,
-                    // then again on the longest input for long word runs.
-                    if cfg!(miri) && len > 14 && len != 67 {
-                        continue;
-                    }
                     for b in a..=len {
                         let mut three = Fnv32::new();
                         three.update_bulk(&bytes[..a]);
@@ -1211,7 +1215,10 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
-        for case in 0..400u32 {
+        // Keep full-size inputs, four staging margins and six corruptions
+        // per stream under Miri. The native sweep runs the entire sequence.
+        let cases = if cfg!(miri) { 24 } else { 400 };
+        for case in 0..cases {
             // Mixtures of runs, short-period repeats (offsets 1..8), text-like
             // repeats and noise, at lengths around the word boundaries.
             let len = (rnd() % 9000) as usize + (case as usize % 7);

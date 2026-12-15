@@ -21,8 +21,15 @@ each edge with individual reads. The hardware transport is unchanged.
 
 In `psx-pack`, the CD seek tests keep all 200 entries and the three payloads
 they load. Miri uses one byte for each unread payload. FNV tests keep every
-alignment, length and two-way split. Miri exhausts three-way splits for
-lengths 0 through 14 and 67. Native tests exhaust them through 67.
+alignment, length and two-way split. For any three-way split at a and b,
+the test at length b checks the hash state after the first two pieces.
+The split at b on the full length checks the final piece from that same
+state. Native tests also run the literal three calls through length 67.
+The word decoder compares the first 24 seeded streams under Miri and all
+400 natively, with four margins and six corruption trials per stream.
+
+The psx-rt source-tree audit runs in native tests because Miri isolation
+blocks directory reads. Runtime cache tests run under both models.
 
 In `psx-math`, Miri takes the first 256 cases of the large seeded wide
 arithmetic, division and angle sweeps. It keeps the edge tables, all 4096

@@ -204,11 +204,15 @@ mod tests {
 
     #[test]
     fn vibrato_sine_is_one_period_in_64_steps() {
-        assert_eq!(VIBRATO_SINE[0], 0);
-        assert_eq!(VIBRATO_SINE[16], 32767);
-        assert_eq!(VIBRATO_SINE[48], -32767);
         for (i, &v) in VIBRATO_SINE.iter().enumerate() {
-            let want = (32767.0 * (core::f64::consts::TAU * i as f64 / 64.0).sin()).trunc() as i16;
+            // At the extrema even a one-ulp error in sin changes truncation.
+            // Use the exact values on the axes and test every other sample.
+            let want = match i {
+                0 | 32 => 0,
+                16 => 32767,
+                48 => -32767,
+                _ => (32767.0 * (core::f64::consts::TAU * i as f64 / 64.0).sin()).trunc() as i16,
+            };
             assert_eq!(v, want, "step {i}");
         }
     }

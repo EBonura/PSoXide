@@ -733,8 +733,9 @@ pub(super) mod tests {
                 let mut kept = [[0u32; 200]; 2];
                 let mut tail = [None; 2];
                 let mut errors = [false; 2];
+                let mut buffer = [0u32; 200];
                 for k in 0..2 {
-                    let mut buffer = [0u32; 200];
+                    buffer.fill(0);
                     let base = buffer.as_mut_ptr();
                     // SAFETY: the recording ends below, before `buffer` goes.
                     let active = unsafe { start_recording_raw(base, capacity) };
