@@ -1069,7 +1069,10 @@ impl Playtest {
         } else {
             let mut input = stick_input;
             input.evade = evade;
-            if evade && !stick_deflected && !(cfg!(feature = "aletha-motion") && ctx.just_pressed(button::L1)) {
+            if evade
+                && !stick_deflected
+                && !(cfg!(feature = "aletha-motion") && ctx.just_pressed(button::L1))
+            {
                 // A tap let go of the stick before the release: dodge the
                 // way the press pointed, not straight ahead.
                 input.move_x = self.evade_latched_move.0;
@@ -1374,7 +1377,10 @@ impl Playtest {
                 #[cfg(feature = "aletha-motion")]
                 {
                     if motor_anim.is_motor_fixed_action()
-                        && !self.character.as_ref().is_some_and(|c| c.supports_action(motor_anim.action()))
+                        && !self
+                            .character
+                            .as_ref()
+                            .is_some_and(|c| c.supports_action(motor_anim.action()))
                     {
                         PlayerAnim::Roll
                     } else {

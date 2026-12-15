@@ -970,7 +970,8 @@ fn bake_panels(
     } else {
         format!(
             "drawn whole radius {} sectors (cut to {:.1} for the eyes' reach)",
-            flood.near_radius, radius as f32 / sector as f32
+            flood.near_radius,
+            radius as f32 / sector as f32
         )
     };
     report.warn(format!(

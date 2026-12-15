@@ -118,13 +118,13 @@ mod hook_runtime;
 mod hook_signposting;
 mod image_props_runtime;
 mod input;
-#[cfg(feature = "aletha-motion")]
-mod motion;
 mod level_data;
 mod loc;
 mod lock_ring;
 mod marker_runtime;
 mod model_rendering;
+#[cfg(feature = "aletha-motion")]
+mod motion;
 mod overlay;
 mod particle_runtime;
 mod player_ranged;

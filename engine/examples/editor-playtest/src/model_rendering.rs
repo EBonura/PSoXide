@@ -984,11 +984,14 @@ impl Playtest {
                 };
                 let clip_local = character.clip_for(self.body.state);
                 #[cfg(feature = "aletha-stride")]
-                let clip_local = if self.body.state == PlayerAnim::Walk && self.stride.walk_weight == 4096 {
-                    character.action_clip(CharacterAnimationAction::WalkWindup).unwrap_or(clip_local)
-                } else {
-                    clip_local
-                };
+                let clip_local =
+                    if self.body.state == PlayerAnim::Walk && self.stride.walk_weight == 4096 {
+                        character
+                            .action_clip(CharacterAnimationAction::WalkWindup)
+                            .unwrap_or(clip_local)
+                    } else {
+                        clip_local
+                    };
                 // The clip's first-frame root is constant for the clip, and
                 // sampling it was a whole pose decode per tick. Last tick's
                 // snapshot already carries it; reuse it while the same clip of
@@ -1006,8 +1009,11 @@ impl Playtest {
                 // it holds the final contact, including its fractional key.
                 #[cfg(feature = "aletha-stride")]
                 let outgoing = blend.and_then(|fade| {
-                    matches!(fade.from, PlayerAnim::Walk | PlayerAnim::WalkWindup | PlayerAnim::Run)
-                        .then_some(self.stride.phase as u16)
+                    matches!(
+                        fade.from,
+                        PlayerAnim::Walk | PlayerAnim::WalkWindup | PlayerAnim::Run
+                    )
+                    .then_some(self.stride.phase as u16)
                 });
                 #[cfg(not(feature = "aletha-stride"))]
                 let outgoing = None;
@@ -1041,13 +1047,23 @@ impl Playtest {
         if matches!(self.body.state, PlayerAnim::Walk | PlayerAnim::Run) {
             if let Some(player) = self.player_actor_pose.as_mut() {
                 player.set_cycle_q12(self.stride.phase as u16);
-                if self.body.state == PlayerAnim::Walk && (1..4096).contains(&self.stride.walk_weight) {
-                    if let Some(walk) = self.character.as_ref()
-                        .and_then(|c| c.action_clip(CharacterAnimationAction::WalkWindup).to_option())
+                if self.body.state == PlayerAnim::Walk
+                    && (1..4096).contains(&self.stride.walk_weight)
+                {
+                    if let Some(walk) = self
+                        .character
+                        .as_ref()
+                        .and_then(|c| {
+                            c.action_clip(CharacterAnimationAction::WalkWindup)
+                                .to_option()
+                        })
                         .and_then(|clip| player.model().clip(&self.clips, clip))
                     {
                         player.set_joint_layer(
-                            walk, player.pose().phase_q12(), u32::MAX, 4096 - self.stride.walk_weight,
+                            walk,
+                            player.pose().phase_q12(),
+                            u32::MAX,
+                            4096 - self.stride.walk_weight,
                         );
                     }
                 }
@@ -1120,7 +1136,8 @@ impl Playtest {
                         self.body.state.action().to_index() as i32,
                         i32::from(fade.alpha_q12),
                         self.stride.phase as i32,
-                        left.z - player.z, right.z - player.z,
+                        left.z - player.z,
+                        right.z - player.z,
                     ]);
                 }
             }

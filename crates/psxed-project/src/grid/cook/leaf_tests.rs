@@ -102,7 +102,10 @@ fn a_hall_of_big_leaves_is_four_records_and_stands_like_the_sector_hall() {
     assert!(a.tables[0].tree.is_some() && b.tables[0].tree.is_none());
     let flat_bits = psx_grid::SECTOR_FLAT_FLOOR | psx_grid::SECTOR_FLAT_CEIL;
     for sector in &a.tables[0].sectors {
-        assert_eq!(sector.flags & (flat_bits | psx_grid::SECTOR_CLEAR), flat_bits);
+        assert_eq!(
+            sector.flags & (flat_bits | psx_grid::SECTOR_CLEAR),
+            flat_bits
+        );
     }
     assert_eq!(a.tables[0].quads.len(), b.tables[0].quads.len());
     assert_eq!(a.tables[0].vertices, b.tables[0].vertices);

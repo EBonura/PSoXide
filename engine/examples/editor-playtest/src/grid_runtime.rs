@@ -154,11 +154,7 @@ fn shutter_covers(
 }
 
 #[cfg(feature = "opaque-shutters")]
-fn sealed_panel(
-    p: &psx_grid::Portal,
-    origin: [i32; 3],
-    (lo, hi): ([i32; 3], [i32; 3]),
-) -> bool {
+fn sealed_panel(p: &psx_grid::Portal, origin: [i32; 3], (lo, hi): ([i32; 3], [i32; 3])) -> bool {
     p.v.iter().all(|v| {
         v[2] == p.v[0][2]
             && (0..3).all(|k| {
