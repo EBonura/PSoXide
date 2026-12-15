@@ -472,6 +472,26 @@ unsafe fn gte_dot_one<const OP: u32, const READ: u32>(xy: u32, z: u32) -> i32 {
     a as i32
 }
 
+impl FrustumPlanes {
+    /// For an at-eye grid frustum, reject a room only if its nearest point
+    /// cannot enter the 2048-slot ordering table. AVSZ3 multiplies by 341
+    /// rather than exactly 4096/12, so its last possible SZ is 8200.
+    /// Allow two units on each face for snapping and an extra SZ unit for
+    /// the rounded room translation. No authored draw distance is needed.
+    pub fn beyond_ordering_table(&self, eye: [i32; 3], min: [i32; 3], max: [i32; 3]) -> bool {
+        let mut dot = 0;
+        for (axis, n) in self.planes[0].0.iter().copied().enumerate() {
+            let v = if n < 0 { max[axis] } else { min[axis] };
+            let delta = v.saturating_sub(eye[axis]);
+            if delta.unsigned_abs() > 32765 || n.unsigned_abs() > 16384 {
+                return false;
+            }
+            dot += n * delta - 2 * n.abs();
+        }
+        dot > (8201 << 12)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,25 +829,5 @@ mod tests {
             }
         }
         assert!(crossings > 500, "only {crossings} crossings exercised");
-    }
-}
-
-impl FrustumPlanes {
-    /// For an at-eye grid frustum, reject a room only if its nearest point
-    /// cannot enter the 2048-slot ordering table. AVSZ3 multiplies by 341
-    /// rather than exactly 4096/12, so its last possible SZ is 8200.
-    /// Allow two units on each face for snapping and an extra SZ unit for
-    /// the rounded room translation. No authored draw distance is needed.
-    pub fn beyond_ordering_table(&self, eye: [i32; 3], min: [i32; 3], max: [i32; 3]) -> bool {
-        let mut dot = 0;
-        for (axis, n) in self.planes[0].0.iter().copied().enumerate() {
-            let v = if n < 0 { max[axis] } else { min[axis] };
-            let delta = v.saturating_sub(eye[axis]);
-            if delta.unsigned_abs() > 32765 || n.unsigned_abs() > 16384 {
-                return false;
-            }
-            dot += n * delta - 2 * n.abs();
-        }
-        dot > (8201 << 12)
     }
 }

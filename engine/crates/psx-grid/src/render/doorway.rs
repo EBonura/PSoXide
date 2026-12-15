@@ -359,7 +359,10 @@ pub fn exits_hidden(
     // A different line through each row is insufficient at a dogleg.
     // Use exact ratios to avoid divides, and grow the opening on both
     // sides for snapped corners. Treat all subcell blocks as occupied.
-    if index.len() % width != 0 || width as i32 * sector > 32767 || depth as i32 * sector > 32767 {
+    if !index.len().is_multiple_of(width)
+        || width as i32 * sector > 32767
+        || depth as i32 * sector > 32767
+    {
         return false;
     }
     let d = (wall - z).abs();
@@ -809,8 +812,8 @@ fn partition_shadow(
             last -= 1;
             high -= stride;
         }
-        for r in first..last {
-            masks[r] |= 1 << c;
+        for mask in masks.iter_mut().take(last).skip(first) {
+            *mask |= 1 << c;
         }
         c += dir;
         near += s;

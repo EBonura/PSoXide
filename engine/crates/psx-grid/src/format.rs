@@ -1005,10 +1005,10 @@ pub fn face_bands(lo: i32, hi: i32, flags: u16) -> [i32; 5] {
     let bits = i32::from(flags >> 8);
     let base = lo + 3 * step;
     [
-        lo + 2 * step + (step * (bits & 3) >> 2),
-        base + (step * ((bits >> 2) & 3) >> 3),
-        lo + 4 * step + (step * ((bits >> 4) & 3) >> 2),
-        lo + 5 * step + (step * (bits >> 6) >> 2),
+        lo + 2 * step + ((step * (bits & 3)) >> 2),
+        base + ((step * ((bits >> 2) & 3)) >> 3),
+        lo + 4 * step + ((step * ((bits >> 4) & 3)) >> 2),
+        lo + 5 * step + ((step * (bits >> 6)) >> 2),
         base + (step + 1) / 2,
     ]
 }

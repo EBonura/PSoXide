@@ -177,7 +177,7 @@ mod tests {
     use super::*;
     #[test]
     fn swing_reforms_at_maximum_extension_and_never_replays_the_departure() {
-        assert!(LAUNCH_TICKS < REFORM_TICK);
+        const { assert!(LAUNCH_TICKS < REFORM_TICK) };
         assert_eq!(swing_phase(0), Some(7 << 12));
         assert_eq!(swing_phase(REFORM_TICK + 36 - TRAVEL_TICKS), Some(9 << 12));
         assert!(swing_phase(47).unwrap() < 13 << 12);
