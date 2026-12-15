@@ -368,12 +368,7 @@ mod tests {
         // The pivot follows the blended joint before the root offset.
         // A quarter turn carries the local socket from +X to +Y.
         use psx_engine::articulation::{Bend, BendAxis};
-        static RIG: [Bend; 6] = [Bend {
-            mask: 1,
-            parent: 0,
-            axis: BendAxis::Z,
-            bind: [0; 3],
-        }; 6];
+        static RIG: [Bend; 6] = [Bend::new(1, BendAxis::Z, 0, [0; 3]); 6];
         let mut articulated = half;
         articulated.set_articulation(&RIG, [1024, 0, 0, 0, 0, 0]);
         assert_eq!(

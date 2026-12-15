@@ -446,6 +446,7 @@ pub fn compose_rotation_scheduled(left: &Mat3I16, right: &Mat3I16) -> Mat3I16 {
 /// Load zero translation and the left rotation before the first product.
 /// Reload them after any intervening operation that writes RT or TR.
 #[inline]
+#[must_use]
 pub fn compose_loaded_rotation_scheduled(right: &Mat3I16) -> Mat3I16 {
     let c0 = rotation_column(Vec3I16::new(right.m[0][0], right.m[1][0], right.m[2][0]));
     let c1 = rotation_column(Vec3I16::new(right.m[0][1], right.m[1][1], right.m[2][1]));

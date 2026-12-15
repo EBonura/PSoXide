@@ -5,6 +5,7 @@ use crate::Portal;
 /// Can a sealed room's end wall hide a whole object outside the room?
 /// All coordinates are local to the camera room. Side exits, incomplete
 /// portal data and objects crossing the wall must keep drawing.
+#[must_use]
 pub fn end_wall_hides_box(
     eye: [i32; 3],
     depth: i32,
@@ -18,6 +19,7 @@ pub fn end_wall_hides_box(
 /// As [`end_wall_hides_box`], allowing fully opaque shutters to close individual
 /// openings. Pass the current opaque slab bounds in camera-room coordinates.
 #[inline(never)]
+#[must_use]
 pub fn end_wall_hides_box_with(
     eye: [i32; 3],
     depth: i32,
@@ -99,6 +101,7 @@ pub fn end_wall_hides_box_with(
 /// For disjoint sealed rooms, a ray to the distant room must pass both
 /// the camera room's exit and the distant room's facing entrance.
 /// `offset` is the distant origin relative to the camera room origin.
+#[must_use]
 pub fn entrances_hidden(
     eye: [i32; 3],
     depth: i32,
@@ -314,6 +317,7 @@ mod tests {
 /// If all exits share one end wall and an entire slice of the sight cone
 /// crosses absent sectors, that bend conceals everything beyond the room.
 /// Unknown occupancy, side exits and cameras outside the room fail open.
+#[must_use]
 pub fn exits_hidden(
     eye: [i32; 3],
     sector: i32,

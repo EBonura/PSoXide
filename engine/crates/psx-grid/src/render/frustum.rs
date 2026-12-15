@@ -65,6 +65,7 @@ impl FrustumPlanes {
     /// Build a culling volume with separate vertical overscan in pixels.
     /// The horizontal guard, projection, and near and far distances stay
     /// unchanged. Use for room-local culling after determining residency.
+    #[must_use]
     pub fn from_view_with_vertical_margin(
         rotation: &Mat3I16,
         translation: GteVec3I32,
@@ -478,6 +479,7 @@ impl FrustumPlanes {
     /// rather than exactly 4096/12, so its last possible SZ is 8200.
     /// Allow two units on each face for snapping and an extra SZ unit for
     /// the rounded room translation. No authored draw distance is needed.
+    #[must_use]
     pub fn beyond_ordering_table(&self, eye: [i32; 3], min: [i32; 3], max: [i32; 3]) -> bool {
         let mut dot = 0;
         for (axis, n) in self.planes[0].0.iter().copied().enumerate() {

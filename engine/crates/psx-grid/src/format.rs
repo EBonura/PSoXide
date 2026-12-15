@@ -1000,6 +1000,7 @@ pub const QUAD_LOD_COVERED: u8 = 1 << 7;
 /// in the high byte of RoomHeader.flags raises one threshold within
 /// its original interval. Older readers use the lower, safe bounds.
 #[inline]
+#[must_use]
 pub fn face_bands(lo: i32, hi: i32, flags: u16) -> [i32; 5] {
     let step = (hi - lo) / 8;
     let bits = i32::from(flags >> 8);

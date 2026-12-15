@@ -15,6 +15,7 @@ pub const SWING_FRAMES: u16 = 14;
 /// Time to settle after contact, in simulation ticks.
 pub const SWING_TICKS: u32 = 48;
 /// Six intervals of eight ticks. Stop before the sampler wraps to the launch.
+#[must_use]
 pub fn swing_phase(elapsed: u32) -> Option<u32> {
     if elapsed < SWING_TICKS {
         Some((7 << 12) + (elapsed << 9))

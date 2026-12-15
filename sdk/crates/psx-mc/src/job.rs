@@ -256,6 +256,10 @@ impl<const N: usize> CardJob<N> {
     /// Like [`Self::step`], with one read-back after each commit wait.
     /// Use this for every step of the operation. A mismatch aborts the job
     /// before later frames (including directory updates) can be sent.
+    ///
+    /// # Errors
+    /// Propagates device errors and returns [`Error::BadChecksum`] when a
+    /// committed frame differs from the staged bytes.
     pub fn step_verified<B: Block>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
         self.advance::<B, true>(dev, now)
     }

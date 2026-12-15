@@ -5,6 +5,7 @@ use psx_asset::JointPose;
 
 /// Positive right-handed rotation about a model-space axis.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum BendAxis {
     /// Pitch about X.
     X,
@@ -16,6 +17,7 @@ pub enum BendAxis {
 
 /// A rigid group and the joint whose animated pose carries its pivot.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Bend {
     /// Bit per affected skin joint.
     pub mask: u32,
@@ -25,6 +27,19 @@ pub struct Bend {
     pub parent: u16,
     /// Model-space pivot in the bind pose, before instance scaling.
     pub bind: [i16; 3],
+}
+
+impl Bend {
+    /// Rotate the joints in `mask` about the parent joint’s bind-space pivot.
+    #[must_use]
+    pub const fn new(mask: u32, axis: BendAxis, parent: u16, bind: [i16; 3]) -> Self {
+        Self {
+            mask,
+            axis,
+            parent,
+            bind,
+        }
+    }
 }
 
 /// Up to nine independently driven groups, frozen with the sampled pose.

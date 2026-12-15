@@ -1376,6 +1376,7 @@ pub fn resolve_player_actor_pose<
 /// clip from a distance clock. One Q12 unit interval spans the full
 /// loop, excluding the duplicate endpoint. Use only for in-place loops.
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub fn resolve_player_actor_pose_with_cycle<
     const MAX_RUNTIME_MODELS: usize,
     const MAX_RUNTIME_MODEL_CLIPS: usize,

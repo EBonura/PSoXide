@@ -50,6 +50,7 @@ impl<'a> PoseBlends<'a> {
     }
 
     /// Includes post-blend channels in the no-blend fast path decision.
+    #[must_use]
     pub fn empty(&self) -> bool {
         if self.articulation.is_some() {
             return false;

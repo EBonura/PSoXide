@@ -12,6 +12,7 @@ type Color = [i32; 3];
 
 /// Packed PS1 image and colour tables, in input polygon order.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Banded {
     /// Four 4-bit texels per word, least significant nibble first.
     pub words: Vec<u16>,
@@ -41,24 +42,26 @@ fn fit(pixels: impl Iterator<Item = Color>, pal: &mut [Color], locked: &[bool]) 
         if locked[i] {
             continue;
         }
-        pal[i] = *hist
-            .keys()
-            .max_by_key(|&&c| {
-                let d = pal
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j < i || locked[*j])
-                    .map(|(_, &v)| distance(c, v))
-                    .min()
-                    .unwrap_or(1);
-                d as usize * (hist[&c] as f64).powf(0.65).ceil() as usize
-            })
-            .unwrap();
+        let Some(&seed) = hist.keys().max_by_key(|&&c| {
+            let d = pal
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j < i || locked[*j])
+                .map(|(_, &v)| distance(c, v))
+                .min()
+                .unwrap_or(1);
+            d as usize * (hist[&c] as f64).powf(0.65).ceil() as usize
+        }) else {
+            return;
+        };
+        pal[i] = seed;
     }
     for _ in 0..20 {
         let mut sums = [[0.; 4]; 16];
         for (&c, &freq) in &hist {
-            let i = (0..pal.len()).min_by_key(|&i| distance(c, pal[i])).unwrap();
+            let Some(i) = (0..pal.len()).min_by_key(|&i| distance(c, pal[i])) else {
+                return;
+            };
             let weight = (freq as f64).powf(0.88);
             for (sum, channel) in sums[i].iter_mut().zip(c) {
                 *sum += weight * channel as f64
@@ -85,6 +88,10 @@ fn fit(pixels: impl Iterator<Item = Color>, pal: &mut [Color], locked: &[bool]) 
 /// `starts` begins with zero and must increase. `diffusion` (0..=1) scales
 /// colour error carried to neighbours. No transparency or blending flags
 /// are inferred from the RGB input.
+///
+/// # Errors
+/// Returns an error for invalid dimensions, diffusion, strip boundaries or V
+/// ranges, polygons spanning multiple boundaries, or overlapping seams.
 pub fn cook(
     width: usize,
     rgb: &[[u8; 3]],
@@ -103,7 +110,7 @@ pub fn cook(
     if height > 256
         || starts.first() != Some(&0)
         || starts.windows(2).any(|w| w[0] >= w[1])
-        || starts.last().unwrap() >= &height
+        || starts.last().is_none_or(|&last| last >= height)
     {
         return Err("invalid band boundaries");
     }
@@ -175,7 +182,7 @@ pub fn cook(
                     .map(|k| ((f[k] - colors[i][k] as f32).powi(2) * [300., 400., 200.][k]) as i32)
                     .sum::<i32>()
             })
-            .unwrap();
+            .ok_or("empty palette selection")?;
         for (k, &channel) in f.iter().enumerate() {
             let e = (channel - colors[i][k] as f32).clamp(-3., 3.) * diffusion;
             for (delta, wt) in [(1, 7), (width - 1, 3), (width, 5), (width + 1, 1)] {
@@ -256,6 +263,7 @@ mod tests {
         assert!(cook(4, &rgb, &[0, 2, 2], &[], 0.).is_err());
         assert!(cook(4, &rgb, &[0], &[(0, 8)], 0.).is_err());
         assert!(cook(4, &rgb, &[0], &[(3, 2)], 0.).is_err());
+        assert!(cook(4, &[], &[0], &[], 0.).is_err());
         assert!(cook(4, &rgb, &[], &[], 0.).is_err());
         assert!(cook(0, &rgb, &[0], &[], 0.).is_err());
         assert!(cook(4, &rgb, &[0], &[], f32::NAN).is_err());

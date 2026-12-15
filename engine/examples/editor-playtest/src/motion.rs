@@ -171,61 +171,16 @@ mod kinetics {
     // left 19..25, neck 9. All descendants share their parent's pivot.
     const UPPER: u32 = 0x03ff_ff00;
     static RIG: [Bend; 9] = [
-        Bend {
-            mask: 1 << 9,
-            axis: Y,
-            parent: 8,
-            bind: [0, 1273, -415],
-        },
-        Bend {
-            mask: 1 << 9,
-            axis: X,
-            parent: 8,
-            bind: [0, 1273, -415],
-        },
-        Bend {
-            mask: 0x0003_f800,
-            axis: Z,
-            parent: 10,
-            bind: [-299, 1162, -415],
-        },
-        Bend {
-            mask: 0x0003_f800,
-            axis: X,
-            parent: 10,
-            bind: [-299, 1162, -415],
-        },
-        Bend {
-            mask: 0x03f8_0000,
-            axis: Z,
-            parent: 18,
-            bind: [299, 1162, -415],
-        },
-        Bend {
-            mask: 0x03f8_0000,
-            axis: X,
-            parent: 18,
-            bind: [299, 1162, -415],
-        },
-        Bend {
-            mask: UPPER,
-            axis: Y,
-            parent: 7,
-            bind: [0, 893, -373],
-        },
-        Bend {
-            mask: UPPER,
-            axis: Z,
-            parent: 7,
-            bind: [0, 893, -373],
-        },
+        Bend::new(1 << 9, Y, 8, [0, 1273, -415]),
+        Bend::new(1 << 9, X, 8, [0, 1273, -415]),
+        Bend::new(0x0003_f800, Z, 10, [-299, 1162, -415]),
+        Bend::new(0x0003_f800, X, 10, [-299, 1162, -415]),
+        Bend::new(0x03f8_0000, Z, 18, [299, 1162, -415]),
+        Bend::new(0x03f8_0000, X, 18, [299, 1162, -415]),
+        Bend::new(UPPER, Y, 7, [0, 893, -373]),
+        Bend::new(UPPER, Z, 7, [0, 893, -373]),
         // Carry the whole spine above its root. The legs retain contact.
-        Bend {
-            mask: UPPER | (1 << 7),
-            axis: X,
-            parent: 0,
-            bind: [0, 512, -347],
-        },
+        Bend::new(UPPER | (1 << 7), X, 0, [0, 512, -347]),
     ];
 
     // Ease to centre before the signed yaw wraps at half a turn.
@@ -543,42 +498,12 @@ mod kinetics {
 
     // Artigli. No lower-body bits, even when the legs play a second clip.
     static ARTIGLI: [Bend; 6] = [
-        Bend {
-            mask: 0x30,
-            axis: Y,
-            parent: 3,
-            bind: [-163, 840, 80],
-        },
-        Bend {
-            mask: 0x30,
-            axis: X,
-            parent: 3,
-            bind: [-163, 840, 80],
-        },
-        Bend {
-            mask: 0x380,
-            axis: X,
-            parent: 6,
-            bind: [160, 740, 0],
-        },
-        Bend {
-            mask: 0x3800,
-            axis: X,
-            parent: 10,
-            bind: [-470, 740, 0],
-        },
-        Bend {
-            mask: 0x3ffc,
-            axis: Y,
-            parent: 1,
-            bind: [-163, 610, -100],
-        },
-        Bend {
-            mask: 0x3ffe,
-            axis: X,
-            parent: 0,
-            bind: [-163, 310, -90],
-        },
+        Bend::new(0x30, Y, 3, [-163, 840, 80]),
+        Bend::new(0x30, X, 3, [-163, 840, 80]),
+        Bend::new(0x380, X, 6, [160, 740, 0]),
+        Bend::new(0x3800, X, 10, [-470, 740, 0]),
+        Bend::new(0x3ffc, Y, 1, [-163, 610, -100]),
+        Bend::new(0x3ffe, X, 0, [-163, 310, -90]),
     ];
 
     #[derive(Default, Clone, Copy)]

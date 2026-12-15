@@ -3814,6 +3814,7 @@ pub const MESSAGE_PANEL_EXPAND_FRAMES: u16 = 5;
 pub const MESSAGE_PANEL_TYPE_TICKS_PER_CHAR: u16 = 1;
 /// Layout and chrome for native message panels.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PanelStyle {
     /// Original bottom edge and red archive glass.
     Archive,

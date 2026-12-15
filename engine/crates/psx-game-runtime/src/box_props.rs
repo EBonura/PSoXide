@@ -703,6 +703,7 @@ impl<
     /// Current world-space physical bounds for one box, including its
     /// transient falling offset. Rendering, checked collision, and break
     /// probes all consume this single position authority.
+    #[must_use]
     pub fn live_collision_aabb(&self, index: usize) -> Option<(RoomPoint, RoomPoint)> {
         let runtime = self.runtime.get(index)?;
         let fall_y = self.fall.get(index)?.fall_y;
