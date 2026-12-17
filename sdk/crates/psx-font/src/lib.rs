@@ -97,6 +97,7 @@ use psx_vram::{
     VramRegionSource,
 };
 
+pub mod buttons;
 pub mod fonts;
 pub mod hex;
 
