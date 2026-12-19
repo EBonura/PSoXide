@@ -773,9 +773,10 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         self.speak(i, Volume::linear(1, den.max(1)), SPEECH_OWNER_SHARED)
     }
 
+    /// Level at the current listener before applying directional gains.
     #[inline]
-    unsafe fn authored_volume(
-        &mut self,
+    pub fn authored_volume(
+        &self,
         volume_percent: u8,
         packed_attenuation: u8,
         pos: [i32; 3],
@@ -959,15 +960,35 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         volume_percent: u8,
         packed_attenuation: u8,
     ) {
-        let Some((addr, rate)) = self.map_sample(local_id) else {
-            return;
-        };
         let gain = self.authored_volume(volume_percent, packed_attenuation, pos);
-        if gain == Volume::SILENCE {
+        self.play_map_stereo(local_id, gain, gain);
+    }
+
+    /// Play a panned map effect using one rotating voice.
+    /// # Safety
+    /// Serialize calls with all users of this bank and its SPU voice channels.
+    pub unsafe fn play_map_stereo(&mut self, local_id: u8, left: Volume, right: Volume) {
+        if let Some((addr, rate)) = self.map_sample(local_id) {
+            self.play_effect(addr, rate, left, right);
+        }
+    }
+
+    /// Play a panned effect from the resident bank using one rotating voice.
+    /// # Safety
+    /// Serialize calls with all users of this bank and its SPU voice channels.
+    pub unsafe fn play_world_stereo(&mut self, id: u8, left: Volume, right: Volume) {
+        let i = id as usize;
+        if i < self.count {
+            self.play_effect(self.addrs[i], self.rates[i], left, right);
+        }
+    }
+
+    fn play_effect(&mut self, addr: u32, rate: u32, left: Volume, right: Volume) {
+        if left == Volume::SILENCE && right == Volume::SILENCE {
             return;
         }
         let voice = Voice::new(self.next_pool_voice());
-        OneShot::new(Sample::resident(SpuAddr::new(addr), rate, 0), gain).play(voice);
+        OneShot::new_stereo(Sample::resident(SpuAddr::new(addr), rate, 0), left, right).play(voice);
     }
 
     #[inline]
@@ -1305,6 +1326,21 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Default for Hsfx<N, HEALT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inaudible_or_missing_effects_leave_the_voice_pool_alone() {
+        let mut bank = Hsfx::<4, 2, 3>::new();
+        bank.count = 1;
+        bank.voice_count = 1;
+        let cursor = bank.next_voice;
+        unsafe {
+            bank.play_world_stereo(0, Volume::SILENCE, Volume::SILENCE);
+            bank.play_map_stereo(0, Volume::SILENCE, Volume::SILENCE);
+            bank.play_world_stereo(1, Volume::MAX, Volume::HALF);
+            bank.play_map_stereo(1, Volume::HALF, Volume::MAX);
+        }
+        assert_eq!(bank.next_voice, cursor);
+    }
 
     #[test]
     fn staged_lines_follow_the_mixer_and_reserve_a_parking_block() {

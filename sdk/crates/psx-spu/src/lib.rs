@@ -839,7 +839,19 @@ impl Voice {
 
     /// Configure this voice to play a sample already uploaded at `addr`.
     pub fn configure_sample(self, addr: SpuAddr, sample_rate_hz: u32, volume: Volume, adsr: Adsr) {
-        self.set_volume(volume, volume);
+        self.configure_sample_stereo(addr, sample_rate_hz, volume, volume, adsr);
+    }
+
+    /// Configure a single sample with independent gains at each output.
+    pub fn configure_sample_stereo(
+        self,
+        addr: SpuAddr,
+        sample_rate_hz: u32,
+        left: Volume,
+        right: Volume,
+        adsr: Adsr,
+    ) {
+        self.set_volume(left, right);
         self.set_pitch(Pitch::for_sample_rate(sample_rate_hz));
         self.set_start_addr(addr);
         // Where silicon jumps when the sample's last block raises END. The

@@ -391,7 +391,7 @@ impl Bank {
 #[derive(Clone, Copy)]
 pub struct OneShot {
     sample: Sample,
-    volume: Volume,
+    levels: [Volume; 2],
     adsr: Adsr,
     pitch: Option<Pitch>,
 }
@@ -403,9 +403,14 @@ impl OneShot {
     /// 150 ms, which is most of a quarter-second sound. The cutoff, not the
     /// envelope, is what stops this.
     pub const fn new(sample: Sample, volume: Volume) -> Self {
+        Self::new_stereo(sample, volume, volume)
+    }
+
+    /// Pan a mono sample using the two output gains of a single SPU voice.
+    pub const fn new_stereo(sample: Sample, left: Volume, right: Volume) -> Self {
         Self {
             sample,
-            volume,
+            levels: [left, right],
             adsr: Adsr::default_tone(),
             pitch: None,
         }
@@ -415,7 +420,7 @@ impl OneShot {
     /// happened -- how hard a hit landed, a volume setting -- rather than on
     /// which sample it is.
     pub const fn with_volume(mut self, volume: Volume) -> Self {
-        self.volume = volume;
+        self.levels = [volume; 2];
         self
     }
 
@@ -473,10 +478,11 @@ impl OneShot {
     /// per sound can set it up once at boot and then only key on. A program
     /// sharing voices has to do both together.
     pub fn configure(&self, voice: Voice) {
-        voice.configure_sample(
+        voice.configure_sample_stereo(
             self.sample.addr,
             self.sample.rate_hz,
-            self.volume,
+            self.levels[0],
+            self.levels[1],
             self.adsr,
         );
         if let Some(pitch) = self.pitch {
@@ -803,6 +809,23 @@ mod tests {
     #[test]
     fn a_zero_rate_sample_does_not_divide_by_zero() {
         assert_eq!(sample(0, 10).ticks_at(60), Some(10 * 28 * 60 + TAIL_TICKS));
+    }
+
+    #[test]
+    fn independent_output_levels_share_one_sample_and_cutoff() {
+        let s = sample(44100, 394);
+        let mono = OneShot::new(s, Volume::HALF);
+        assert_eq!(mono.levels, [Volume::HALF; 2]);
+        for [left, right] in [
+            [Volume::MAX, Volume::SILENCE],
+            [Volume::SILENCE, Volume::MAX],
+        ] {
+            let shot = OneShot::new_stereo(s, left, right);
+            assert_eq!(shot.levels, [left, right]);
+            assert_eq!(shot.ticks(60), mono.ticks(60));
+            assert_eq!(shot.with_volume(Volume::HALF).levels, mono.levels);
+        }
+        assert!(core::mem::size_of::<OneShot>() <= 24);
     }
 
     #[test]
