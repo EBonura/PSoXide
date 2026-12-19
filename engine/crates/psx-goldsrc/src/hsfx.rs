@@ -423,6 +423,23 @@ fn integer_distance(from: [i32; 3], to: [i32; 3]) -> i32 {
     bounded_square_root(clamped_distance_squared(from, to), 4_159) // ceil(sqrt(3 * 2401^2))
 }
 
+// The old denominator is 1 + ceil(sqrt(d2)) / 200. Each step starts
+// immediately after (200*k - 1)^2. Compare squared distances directly
+// so an effect needs neither a square root nor a MIPS division.
+fn effect_volume(d2: i32) -> Option<Volume> {
+    Some(match d2 {
+        0..=39601 => Volume::MAX,
+        39602..=159201 => Volume::linear(1, 2),
+        159202..=358801 => Volume::linear(1, 3),
+        358802..=638401 => Volume::linear(1, 4),
+        638402..=998001 => Volume::linear(1, 5),
+        998002..=1437601 => Volume::linear(1, 6),
+        1437602..=1957201 => Volume::linear(1, 7),
+        1957202..=2556801 => Volume::linear(1, 8),
+        _ => return None,
+    })
+}
+
 /// The cooked distance from which [`authored_gain_milli`] is exactly zero for
 /// this attenuation byte, or `None` when it never is (ATTN_NONE).
 #[inline]
@@ -1002,10 +1019,15 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     /// Serialize calls with all users of this bank and its SPU voice channels.
     #[inline(never)]
     pub unsafe fn play_map_world(&mut self, local_id: u8, pos: [i32; 3]) {
-        let distance = integer_distance(pos, self.ear);
-        if distance < 1600 {
-            self.play_map_vol(local_id, (1 + distance / 200) as u16);
+        if let Some(level) = self.world_volume(pos) {
+            self.play_map_stereo(local_id, level, level);
         }
+    }
+
+    /// Resident and map one-shot gain before panning. Out-of-range effects
+    /// need no voice and no directional math.
+    pub fn world_volume(&self, pos: [i32; 3]) -> Option<Volume> {
+        effect_volume(clamped_distance_squared(pos, self.ear))
     }
 
     /// Start an authored map sample on an owner-addressable voice. `owner` is the
@@ -1289,7 +1311,9 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     /// Serialize calls with all users of this bank and its SPU voice channels.
     #[inline(never)]
     pub unsafe fn play_world(&mut self, id: u8, pos: [i32; 3]) {
-        self.play_at_distance(id, integer_distance(pos, self.ear));
+        if let Some(level) = self.world_volume(pos) {
+            self.play_world_stereo(id, level, level);
+        }
     }
 
     /// World-positioned one-shot: volume falls off with distance, silent past
@@ -1297,24 +1321,9 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     /// # Safety
     /// Serialize calls with all users of this bank and its SPU voice channels.
     pub unsafe fn play_at(&mut self, id: u8, dist2: i32) {
-        // den = 1 + dist/200 (integer): full <200u, 1/2 at 400u, 1/8 past 1400u.
-        self.play_at_distance(id, bounded_square_root(dist2, 1600));
-    }
-
-    unsafe fn play_at_distance(&mut self, id: u8, distance: i32) {
-        if distance >= 1600 {
-            return;
+        if let Some(level) = effect_volume(dist2) {
+            self.play_world_stereo(id, level, level);
         }
-        let i = id as usize;
-        if i >= self.count {
-            return;
-        }
-        let voice = Voice::new(self.next_pool_voice());
-        OneShot::new(
-            Sample::resident(SpuAddr::new(self.addrs[i]), self.rates[i], 0),
-            Volume::linear(1, (1 + distance / 200) as u16),
-        )
-        .play(voice);
     }
 }
 
@@ -1326,6 +1335,22 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Default for Hsfx<N, HEALT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn squared_falloff_matches_every_audible_distance_and_cutoff() {
+        for d2 in -1..=1600 * 1600 {
+            let d = bounded_square_root(d2, 1600);
+            let old = (d < 1600).then(|| Volume::linear(1, (1 + d / 200) as u16));
+            assert_eq!(effect_volume(d2), old, "d2={d2}");
+        }
+        let mut bank = Hsfx::<4, 2, 3>::new();
+        bank.ear = [100, -80, 50];
+        assert_eq!(
+            bank.world_volume([400, 320, 50]),
+            Some(Volume::linear(1, 3))
+        );
+        assert_eq!(bank.world_volume([100, -80, -1550]), None);
+    }
 
     #[test]
     fn inaudible_or_missing_effects_leave_the_voice_pool_alone() {
