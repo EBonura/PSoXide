@@ -590,3 +590,54 @@ fn a_well_formed_timed_clip_still_interpolates() {
     let (a, _, _) = model.one_shot_clip_phase(0, 100, 100);
     assert_eq!(a, 1);
 }
+
+#[test]
+fn packed_normals_match_signed_components() {
+    for p in 0..=u16::MAX {
+        let component = |shift: u32| {
+            let v = ((p >> shift) & 31) as i16;
+            ((if v >= 16 { v - 32 } else { v }) * 8) as i8
+        };
+        assert_eq!(
+            psx_asset::hmd8::unpack_normal_555(p),
+            [component(0), component(5), component(10)]
+        );
+    }
+}
+
+#[test]
+fn packed_view_requires_a_complete_aligned_packed_table() {
+    assert!(load(build_blob()).packed_triangles().is_none());
+    let mut blob = build_blob();
+    blob[30] = 1 << 2;
+    let offset = blob.len() - N_TRIS * 16;
+    blob[offset + 8..offset + 16].copy_from_slice(&[9, 42, 18, 203, 255, 1, 0xa1, 0xc2]);
+    let mut padded = blob.clone();
+    padded.extend_from_slice(&[0, 0]);
+    let bytes = Box::leak(padded.into_boxed_slice());
+    let aligned = bytes.as_ptr() as usize & 1;
+    bytes.copy_within(..blob.len(), aligned);
+    let model = Model::from_bytes(&bytes[aligned..aligned + blob.len()]);
+    assert_eq!(model.triangle_count(), N_TRIS);
+    if cfg!(target_endian = "little") {
+        let rows = model.packed_triangles().unwrap();
+        assert_eq!(rows.len(), N_TRIS);
+        for (i, row) in rows.iter().enumerate() {
+            let tri = model.triangle(i);
+            assert_eq!(tri.idx, [row[0], row[1], row[2]]);
+            assert_eq!(tri.tex, row[3] as usize);
+            assert_eq!(row[4..7], model.triangle_uv_words(i));
+            assert_eq!(tri.normal, psx_asset::hmd8::unpack_normal_555(row[7]));
+        }
+    } else {
+        assert!(model.packed_triangles().is_none());
+    }
+    let bytes = Box::leak(vec![0; blob.len() + 1].into_boxed_slice());
+    let odd = 1 - (bytes.as_ptr() as usize & 1);
+    bytes[odd..odd + blob.len()].copy_from_slice(&blob);
+    let shifted = Model::from_bytes(&bytes[odd..odd + blob.len()]);
+    assert_eq!(shifted.triangle_count(), N_TRIS);
+    assert!(shifted.packed_triangles().is_none());
+    blob.pop();
+    assert!(load(blob).packed_triangles().is_none());
+}
