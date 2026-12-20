@@ -228,6 +228,7 @@ impl<const ACTIONS: usize, const SCORES: usize> Profile<ACTIONS, SCORES> {
     /// picture options, so those read as their defaults; a record older than
     /// version 3 carries no game bytes, so those read as zero. Every other
     /// field is preserved.
+    #[inline]
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         if bytes.len() < HEADER_LEN_V1 {
             return Err(CodecError::BufferTooSmall);
