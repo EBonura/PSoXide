@@ -338,6 +338,7 @@ pub enum CardError {
 /// [`format_and_save`]. Formatting drops every save on the card from its
 /// directory.
 #[cfg(feature = "card")]
+#[inline]
 pub fn save<B: psx_mc::Block, const ACTIONS: usize, const SCORES: usize>(
     card: &mut psx_mc::Card<B>,
     name: &str,
