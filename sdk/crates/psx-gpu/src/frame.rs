@@ -291,7 +291,8 @@ impl<'f, const N: usize> OtFrame<'f, N> {
     /// Add a contiguous stream of packets whose tags carry their own slot.
     ///
     /// Before this call each tag holds the packet's payload word count in
-    /// bits 24..=31 and its slot in bits 0..=15. Packets are prepended from
+    /// bits 24..=31 and its slot in bits 0..=15. Bits 16..=23 are ignored.
+    /// Packets are prepended from
     /// `first` to `end`, as repeated `addPrim` calls would; slot `0xFFFF`
     /// skips a packet, so separately ordered HUD packets can share the
     /// arena. Renderers stage depth keys in the tags as they build packets

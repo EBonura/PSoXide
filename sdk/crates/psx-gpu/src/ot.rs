@@ -476,21 +476,18 @@ impl<const N: usize> OrderingTable<N> {
                     "lui $18, 0xff00",
                     "2:",
                     "lw $9, 0($8)",
-                    // The packet's 24-bit address fills the tag load delay.
-                    "and $11, $8, $15",
-                    // tag>>22 is the packet byte count excluding its tag;
-                    // add four bytes while filling the sentinel branch slot.
-                    "srl $10, $9, 22",
+                    // Account for the tag in its load delay. Discard bits 16..23
+                    // before converting words to bytes, including on skipped packets.
+                    "addiu $10, $8, 4",
                     "andi $13, $9, 0xffff",
-                    "addu $10, $8, $10",
+                    "and $9, $9, $18",
+                    "srl $11, $9, 22",
                     "beq $13, $17, 3f",
-                    "addiu $10, $10, 4",
-                    // Prepend the packet to its already-bounded OT slot; the
-                    // word-count mask fills the OT-head load delay.
+                    "addu $10, $10, $11",
                     "sll $13, $13, 2",
                     "addu $13, $12, $13",
                     "lw $14, 0($13)",
-                    "and $9, $9, $18",
+                    "and $11, $8, $15",
                     "or $14, $14, $9",
                     "sw $14, 0($8)",
                     "sw $11, 0($13)",
@@ -577,17 +574,19 @@ impl<const N: usize> OrderingTable<N> {
                     "lui $18, 0xff00",
                     "2:",
                     "lw $9, 0($8)",
-                    "and $11, $8, $15",
-                    "srl $10, $9, 22",
+                    // Account for the tag in its load delay. Discard bits 16..23
+                    // before converting words to bytes, including on skipped packets.
+                    "addiu $10, $8, 4",
                     "andi $13, $9, 0xffff",
-                    "addu $10, $8, $10",
+                    "and $9, $9, $18",
+                    "srl $11, $9, 22",
                     "beq $13, $17, 3f",
-                    "addiu $10, $10, 4",
+                    "addu $10, $10, $11",
                     "srl $13, $13, {slot_shift}",
                     "sll $13, $13, 2",
                     "addu $13, $12, $13",
                     "lw $14, 0($13)",
-                    "and $9, $9, $18",
+                    "and $11, $8, $15",
                     "or $14, $14, $9",
                     "sw $14, 0($8)",
                     "sw $11, 0($13)",
@@ -1020,9 +1019,9 @@ mod tests {
         let mut ot: OrderingTable<4> = OrderingTable::new();
         ot.clear();
         let mut packets = [
-            (1 << 24) | 31,
+            (1 << 24) | 0x0080_0000 | 31,
             0xaaaa_aaaa,
-            (1 << 24) | u16::MAX as u32,
+            (1 << 24) | 0x0040_ffff,
             0xbbbb_bbbb,
             (1 << 24) | 24,
             0xcccc_cccc,
@@ -1046,7 +1045,7 @@ mod tests {
         assert_eq!(iter.next().unwrap().0, unsafe { packets.as_ptr().add(4) });
         assert_eq!(iter.next().unwrap().0, packets.as_ptr());
         assert!(iter.next().is_none());
-        assert_eq!(packets[2] & OT_ADDR_MASK, u16::MAX as u32);
+        assert_eq!(packets[2], (1 << 24) | 0x0040_ffff);
     }
 
     /// Build a primitive packet by hand (one tag word + N data words),
