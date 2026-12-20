@@ -9,6 +9,9 @@
 use psx_gpu::prim::{QuadTexturedGouraud, TriTexturedGouraud};
 use psx_math::int32::InvariantDivisor31;
 
+mod copy;
+pub use copy::copy_packet_words;
+
 /// GPU primitive packet that can be inserted into an ordering table; the
 /// SDK trait, re-exported where engine code has always found it.
 pub use psx_gpu::prim::GpuPacket;
@@ -1152,7 +1155,20 @@ impl<'a> PrimitivePacketArena<'a> {
         // hands this slot out again; the unsafe `mutate_typed_slots` and
         // `reuse_packet` leave that to their callers.
         unsafe {
-            ptr.write(prim);
+            // Move the by-value argument exactly once. Its temporary
+            // cannot alias this fresh slot. Preserve ptr.write for
+            // unaligned types, including byte arrays of the same size.
+            if cfg!(target_arch = "mips") && core::mem::align_of::<T>() == 4 && matches!(size, 44 | 56) {
+                let src = core::ptr::addr_of!(prim).cast();
+                if size == 44 {
+                    copy_packet_words::<11>(ptr.cast(), src);
+                } else {
+                    copy_packet_words::<14>(ptr.cast(), src);
+                }
+                core::mem::forget(prim);
+            } else {
+                ptr.write(prim);
+            }
             self.used_slots += 1;
             self.packet_count += 1;
             Some(&mut *ptr)
