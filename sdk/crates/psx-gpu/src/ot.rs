@@ -424,6 +424,58 @@ impl<const N: usize> OrderingTable<N> {
         }
     }
 
+    /// Prepend a contiguous stream of count-only packets into slot zero.
+    ///
+    /// # Safety
+    /// The range meets the tagged-stream contract with every low 24 bits
+    /// zero. No other writer or DMA walk may observe the intermediate head.
+    #[inline(always)]
+    pub(crate) unsafe fn link_counted_stream_unchecked(&mut self, first: *mut u32, end: *mut u32) {
+        if first >= end {
+            return;
+        }
+        #[cfg(target_arch = "mips")]
+        {
+            // The head is always a 24-bit address. Keep it in a register
+            // across the walk, including any earlier draw-done packet.
+            // SAFETY: Each exact count advances to a complete packet or end.
+            // The branch delay store is to the current tag, never the next.
+            unsafe {
+                core::arch::asm!(
+                    ".set noreorder",
+                    "lw $11, 0($10)",
+                    "lui $12, 0x00ff",
+                    "ori $12, $12, 0xffff",
+                    "2:",
+                    "lw $13, 0($8)",
+                    "addiu $14, $8, 4",
+                    "or $15, $13, $11",
+                    "srl $13, $13, 22",
+                    "and $11, $8, $12",
+                    "addu $8, $14, $13",
+                    "bne $8, $9, 2b",
+                    "sw $15, -4($14)",
+                    "sw $11, 0($10)",
+                    ".set reorder",
+                    inout("$8") first => _,
+                    in("$9") end,
+                    in("$10") self.entries.as_mut_ptr(),
+                    lateout("$11") _,
+                    lateout("$12") _,
+                    lateout("$13") _,
+                    lateout("$14") _,
+                    lateout("$15") _,
+                    options(nostack),
+                );
+            }
+        }
+        // SAFETY: Count-only tags are the slot-zero subset of staged tags.
+        #[cfg(not(target_arch = "mips"))]
+        unsafe {
+            self.link_tagged_packet_stream_unchecked(first, end);
+        }
+    }
+
     /// Insert a contiguous stream of classic tagged GPU packets.
     ///
     /// Before this call, each packet tag stores its GPU data-word count in
