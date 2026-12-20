@@ -990,6 +990,27 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         }
     }
 
+    /// Play a map one-shot at a percentage of its original rate. A pitch of
+    /// 100 preserves the sample, 120 raises it by a fifth of its rate. Zero
+    /// skips playback without borrowing a voice. The bank remains unchanged.
+    ///
+    /// # Safety
+    /// Serialize calls with all users of this bank and its SPU voice channels.
+    pub unsafe fn play_map_stereo_pitch(
+        &mut self,
+        local_id: u8,
+        left: Volume,
+        right: Volume,
+        percent: u8,
+    ) {
+        if percent == 0 {
+            return;
+        }
+        if let Some((addr, rate)) = self.map_sample(local_id) {
+            self.play_effect(addr, map_pitch_rate(rate as u16, percent), left, right);
+        }
+    }
+
     /// Play a panned effect from the resident bank using one rotating voice.
     /// # Safety
     /// Serialize calls with all users of this bank and its SPU voice channels.
@@ -1026,7 +1047,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
 
     /// Resident and map one-shot gain before panning. Out-of-range effects
     /// need no voice and no directional math.
-    pub fn world_volume(&self, pos: [i32; 3]) -> Option<Volume> {
+    fn world_volume(&self, pos: [i32; 3]) -> Option<Volume> {
         effect_volume(clamped_distance_squared(pos, self.ear))
     }
 
@@ -1332,6 +1353,14 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Default for Hsfx<N, HEALT
         Self::new()
     }
 }
+
+// Map rates occupy the low sixteen bits of each entry. Even the highest
+// nonzero percentage fits in u32. Round once to the nearest Hz.
+#[inline]
+fn map_pitch_rate(rate: u16, percent: u8) -> u32 {
+    (u32::from(rate) * u32::from(percent) + 50) / 100
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,6 +1382,17 @@ mod tests {
     }
 
     #[test]
+    fn map_pitch_uses_only_the_stored_sample_rate() {
+        assert_eq!(map_pitch_rate(11_025, 120), 13_230);
+        assert_eq!(map_pitch_rate(22_050, 120), 26_460);
+        assert_eq!(map_pitch_rate(11_025, 50), 5_513);
+        assert_eq!(map_pitch_rate(u16::MAX, u8::MAX), 167_114);
+        for rate in [8_000, 11_025, 16_000, 22_050, 44_100, u16::MAX] {
+            assert_eq!(map_pitch_rate(rate, 100), u32::from(rate));
+        }
+    }
+
+    #[test]
     fn inaudible_or_missing_effects_leave_the_voice_pool_alone() {
         let mut bank = Hsfx::<4, 2, 3>::new();
         bank.count = 1;
@@ -1363,6 +1403,9 @@ mod tests {
             bank.play_map_stereo(0, Volume::SILENCE, Volume::SILENCE);
             bank.play_world_stereo(1, Volume::MAX, Volume::HALF);
             bank.play_map_stereo(1, Volume::HALF, Volume::MAX);
+            bank.play_map_stereo_pitch(1, Volume::HALF, Volume::MAX, 120);
+            bank.play_map_stereo_pitch(0, Volume::MAX, Volume::HALF, 0);
+            bank.play_map_stereo_pitch(0, Volume::SILENCE, Volume::SILENCE, 120);
         }
         assert_eq!(bank.next_voice, cursor);
     }
