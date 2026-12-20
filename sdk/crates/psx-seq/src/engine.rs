@@ -903,8 +903,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     rd8(code, &mut ly.script);
                 }
                 0xce => {
-                    let v = rd8(code, &mut ly.script);
-                    ly.bend_q16 = BEND_TWO_SEMITONES_Q16[v.wrapping_add(0x80) as usize];
+                    ly.bend = rd8(code, &mut ly.script);
                 }
                 0xd0..=0xdf => {
                     let t = match short_vel {
@@ -1145,7 +1144,12 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 }
             }
         }
-        ly.freq_q16 = mul_q16(ly.freq_q16, ly.bend_q16);
+        // Zero is the exact Q16 identity. Keep the signed command byte on
+        // each layer and expand it only when a bent note starts.
+        if ly.bend != 0 {
+            let factor = BEND_TWO_SEMITONES_Q16[ly.bend.wrapping_add(0x80) as usize];
+            ly.freq_q16 = mul_q16(ly.freq_q16, factor);
+        }
         if ly.delay == 0 {
             // a note with no written length lasts as long as its sample
             let end = bank.sample(ly.tuned.sample).map_or(0, |s| s.end_samples);

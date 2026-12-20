@@ -831,3 +831,15 @@ fn a_reused_voice_restarts_the_layer_glide() {
     assert!(next > 4);
     assert_eq!(&p[..4], &p[next..next + 4]);
 }
+
+#[test]
+fn every_signed_layer_bend_uses_the_authored_two_semitone_curve() {
+    for value in 0..=u8::MAX {
+        let layer = [0xce, value, 0x27, 0x30, 127, 0, 0xff];
+        let mut code = song_with_channel(&[0xc1, 0, 0xdf, 127], &layer);
+        let (hw, _) = play(&mut code, 0b1111, 10);
+        let index = (i16::from(value as i8) + 128) as usize;
+        let expected = tables::BEND_TWO_SEMITONES_Q16[index] >> 4;
+        assert_eq!(u32::from(pitches(&hw)[0]), expected, "bend {value}");
+    }
+}
