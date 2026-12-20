@@ -50,7 +50,10 @@ const AUDIBLE_GAIN_MILLI: u16 = 32;
 
 /// Caller-owned bank/voice state; no allocation and no additional SPU owner.
 /// `HEALTH` and `SUIT` select the two resident charger samples.
-pub struct Hsfx<const N: usize, const HEALTH: u8, const SUIT: u8> {
+/// Each optional REF_WORDS entry records 32 immutable one-shot slots
+/// eligible for compact map references. No extra storage by default.
+pub struct Hsfx<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize = 0> {
+    shareable: [u32; REF_WORDS],
     addrs: [u32; N],
     rates: [u32; N],
     count: usize,
@@ -231,6 +234,7 @@ impl SpeechVoices {
         lent: u8,
         slots: [u8; 2],
         addresses: &[u32],
+        dialogue_base: u32,
         bytes: usize,
     ) -> Option<(u8, u32)> {
         if owner == SPEECH_FREE || bytes == 0 || bytes % 16 != 0 {
@@ -242,6 +246,11 @@ impl SpeechVoices {
         // Bound each reservation by the next resident sample, including
         // the parking block. The last entry has no such bound.
         let base = *addresses.get(index)?;
+        // A compact map may name a read-only core one-shot in either
+        // staging position. Never upload a streamed line over that sample.
+        if base < dialogue_base {
+            return None;
+        }
         let end = *addresses.get(index + 1)?;
         let available = end.checked_sub(base)? as usize;
         if bytes.checked_add(SAMPLE_TAIL.len())? > available {
@@ -489,10 +498,11 @@ fn authored_gain_milli(volume_percent: u8, packed_attenuation: u8, distance: i32
     (volume_percent.min(100) as i32 * (1_000 - loss).max(0) / 100) as u16
 }
 
-impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
+impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> Hsfx<N, HEALTH, SUIT, REF_WORDS> {
     /// Empty state before the resident bank is uploaded.
     pub const fn new() -> Self {
         Self {
+            shareable: [0; REF_WORDS],
             addrs: [0; N],
             rates: [0; N],
             count: 0,
@@ -692,6 +702,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     #[inline(never)]
     unsafe fn upload_core<const SHARE: bool>(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
         let mut marker = 0;
+        self.shareable = [0; REF_WORDS];
         self.speech = SpeechVoices::new();
         if pack.len() < 8 || &pack[0..4] != b"HSFX" {
             return 0;
@@ -708,6 +719,14 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
             let Ok(audio) = Audio::from_bytes(&pack[off..off + len]) else {
                 break;
             };
+            // Only completed slots below count can be referenced. Check
+            // the terminal repeat bit once, while the core data is here.
+            if let Some(bits) = self.shareable.get_mut(i / 32) {
+                let data = audio.adpcm_bytes();
+                if data.len() >= 16 && data[data.len() - 15] & 2 == 0 {
+                    *bits |= 1 << (i % 32);
+                }
+            }
             if SHARE && i + 1 < n && is_silent_marker(&pack[off..off + len]) {
                 if marker != 0 {
                     self.addrs[i] = marker;
@@ -756,8 +775,28 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     /// 0..count-1 index this map's lines. Returns the number of lines ready.
     /// # Safety
     /// Serialize calls with all users of this bank and its SPU voice channels.
-    #[inline(never)]
+    #[inline]
     pub unsafe fn load_dialogue_pack(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
+        // SAFETY: inherited serialized bank access.
+        unsafe { self.upload_map::<false>(spu, pack) }
+    }
+
+    /// Map one-shots can reuse an immutable resident sample. A zero-length
+    /// directory entry encodes 0x80000000 | (ticks_at_20_hz << 8) | slot.
+    /// Only supported under REF_WORDS, excluding loops and the final core
+    /// slot. The cooker must verify matching payloads and durations across
+    /// every eligible map. A bad reference ends the successfully loaded prefix.
+    ///
+    /// # Safety
+    /// As [Self::load_dialogue_pack]. Keep referenced core slots immutable.
+    #[inline]
+    pub unsafe fn load_compact_dialogue_pack(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
+        // SAFETY: inherited serialized bank access.
+        unsafe { self.upload_map::<true>(spu, pack) }
+    }
+
+    #[inline(never)]
+    unsafe fn upload_map<const REFERENCES: bool>(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
         // The previous map may changelevel in the middle of a sentence. Silence
         // and stop both speech voices before DMA replaces their samples.
         self.stop_dialogue();
@@ -770,9 +809,25 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         let mut ready = 0usize;
         self.map_sample_loops = [0; MAX_VOICES / 32];
         for i in 0..n {
+            if REFERENCES && 16 + i * 8 > pack.len() {
+                break;
+            }
             let off = rd_u32(pack, 8 + i * 8) as usize;
             let len = rd_u32(pack, 12 + i * 8) as usize;
-            if off + len > pack.len() {
+            if REFERENCES && len == 0 {
+                let slot = off & 255;
+                let ticks = (off >> 8) as u16;
+                if off >> 24 != 0x80 || ticks == 0 || slot + 1 >= self.count
+                    || !self.shareable.get(slot / 32).is_some_and(|word| word & (1 << (slot % 32)) != 0)
+                {
+                    break;
+                }
+                self.voice_addrs[i] = self.addrs[slot];
+                self.voice_rates[i] = self.rates[slot].min(0xffff) | (u32::from(ticks) << 16);
+                ready = i + 1;
+                continue;
+            }
+            if off > pack.len() || len > pack.len() - off {
                 break;
             }
             let Ok(audio) = Audio::from_bytes(&pack[off..off + len]) else {
@@ -929,6 +984,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
             self.pool - 1,
             slots,
             &self.voice_addrs[..self.voice_count],
+            self.dialogue_base,
             bytes.len(),
         ) else {
             return 0;
@@ -1412,7 +1468,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     }
 }
 
-impl<const N: usize, const HEALTH: u8, const SUIT: u8> Default for Hsfx<N, HEALTH, SUIT> {
+impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> Default for Hsfx<N, HEALTH, SUIT, REF_WORDS> {
     fn default() -> Self {
         Self::new()
     }
@@ -1484,22 +1540,24 @@ mod tests {
     fn staged_lines_follow_the_mixer_and_reserve_a_parking_block() {
         let mut s = SpeechVoices::new();
         let addresses = [0x1010, 0x1050, 0x1100, 0x1140];
-        let mut stage = |owner, ended, bytes| s.stage(owner, ended, 13, [0, 2], &addresses, bytes);
+        assert_eq!(s.stage(7, 0, 13, [0, 2], &addresses, 0x1050, 16), None);
+        assert_eq!(s.owner, [SPEECH_FREE; 2]);
+        let mut stage = |owner, ended, bytes| s.stage(owner, ended, 13, [0, 2], &addresses, 0x1010, bytes);
         assert_eq!(stage(7, 0, 48), Some((15, 0x1010)));
         assert_eq!(stage(9, 0, 32), Some((13, 0x1100)));
         assert_eq!(stage(9, 0, 16), Some((13, 0x1100)));
         assert_eq!(stage(11, 0, 64), None);
         assert_eq!(stage(11, 0, 17), None);
         assert_eq!(s.owner, [7, 9]);
-        assert_eq!(s.stage(11, 0, 13, [3, 2], &addresses, 16), None);
+        assert_eq!(s.stage(11, 0, 13, [3, 2], &addresses, 0x1010, 16), None);
         assert_eq!(s.owner, [7, 9]);
         assert_eq!(
-            s.stage(11, 0, 13, [0, 2], &addresses, 48),
+            s.stage(11, 0, 13, [0, 2], &addresses, 0x1010, 48),
             Some((15, 0x1010))
         );
         assert_eq!(s.owner, [11, 9]);
         assert_eq!(
-            s.stage(9, 1 << 13, 13, [0, 2], &addresses, 16),
+            s.stage(9, 1 << 13, 13, [0, 2], &addresses, 0x1010, 16),
             Some((13, 0x1100))
         );
     }

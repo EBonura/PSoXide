@@ -61,7 +61,8 @@ fn copy_module_tree(from: &std::path::Path, to: &std::path::Path, inner_attribut
 }
 
 const SNAPSHOT_IMPL: &str = r#"
-impl<const N:usize,const H:u8,const S:u8> Hsfx<N,H,S> {
+impl<const N:usize,const H:u8,const S:u8,const W:usize> Hsfx<N,H,S,W> {
+ pub unsafe fn sample_for_test(&mut self, i:u8)->Option<(u32,u32)> { unsafe { self.map_sample(i) } }
  pub fn snapshot(&self)->Vec<u64> {
   let mut v=Vec::new();
   for n in self.addrs {v.push(n as u64)} for n in self.rates {v.push(n as u64)}

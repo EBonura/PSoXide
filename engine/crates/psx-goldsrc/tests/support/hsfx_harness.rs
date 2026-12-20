@@ -137,7 +137,36 @@ fn silent_slots() {
     }
 }
 
+fn core_references() {
+    let mut looping = audio(22050, 1);
+    looping[33] = 3;
+    let core = bank(&[audio(11025, 2), looping, audio(16000, 1)]);
+    let mut pack = bank(&[audio(22050, 1), vec![], audio(8000, 1)]);
+    let mut state = shared::Hsfx::<3, 1, 2, 1>::new();
+    // SAFETY: one scratch driver, and no concurrent users.
+    unsafe {
+        let mut spu = spu::Spu::bare();
+        assert_eq!(state.init_from_compact_pack(&mut spu, &core), 3);
+        for tag in [0x80000101u32, 0x80000102, 0x80000103, 0x81000100, 0x80000000, 0] {
+            pack[16..20].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(state.load_compact_dialogue_pack(&mut spu, &pack), 1);
+        }
+        pack[16..20].copy_from_slice(&0x80000100u32.to_le_bytes());
+        assert_eq!(state.load_dialogue_pack(&mut spu, &pack), 1);
+        take();
+        assert_eq!(state.load_compact_dialogue_pack(&mut spu, &pack), 3);
+        let writes: Vec<_> = take().into_iter().filter_map(|op| match op {
+            Op::Upload(addr, _) => Some(addr), _ => None,
+        }).collect();
+        assert_eq!(writes, [0x1080, 0x1090, 0x10a0, 0x10b0]);
+        assert_eq!(state.voice_ticks(1), 1);
+        assert_eq!(state.sample_for_test(1), Some((0x1010, 11025)));
+        assert_eq!(state.sample_for_test(2), Some((0x10a0, 8000)));
+    }
+}
+
 fn main(){
+ core_references();
  silent_slots();
  speech_registers();
  std::panic::set_hook(Box::new(|_|{}));
