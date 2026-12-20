@@ -1007,7 +1007,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
             return;
         }
         if let Some((addr, rate)) = self.map_sample(local_id) {
-            self.play_effect(addr, map_pitch_rate(rate as u16, percent), left, right);
+            self.play_effect(addr, pitched_rate(rate, percent), left, right);
         }
     }
 
@@ -1018,6 +1018,25 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
         let i = id as usize;
         if i < self.count {
             self.play_effect(self.addrs[i], self.rates[i], left, right);
+        }
+    }
+
+    /// Play one resident effect at an authored percentage of its stored
+    /// sample rate. Zero skips playback. 100 is the unmodified effect.
+    ///
+    /// # Safety
+    /// Serialize calls with all users of this bank and its SPU voice channels.
+    pub unsafe fn play_world_stereo_pitch(
+        &mut self,
+        id: u8,
+        left: Volume,
+        right: Volume,
+        percent: u8,
+    ) {
+        let i = id as usize;
+        if i < self.count && percent != 0 {
+            let rate = pitched_rate(self.rates[i], percent);
+            self.play_effect(self.addrs[i], rate, left, right);
         }
     }
 
@@ -1354,11 +1373,12 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Default for Hsfx<N, HEALT
     }
 }
 
-// Map rates occupy the low sixteen bits of each entry. Even the highest
-// nonzero percentage fits in u32. Round once to the nearest Hz.
+// Resident rates are u32. Saturate above the SPU's maximum step before
+// conversion to Q12, including for out-of-range asset metadata.
 #[inline]
-fn map_pitch_rate(rate: u16, percent: u8) -> u32 {
-    (u32::from(rate) * u32::from(percent) + 50) / 100
+fn pitched_rate(rate: u32, percent: u8) -> u32 {
+    let scaled = rate.saturating_mul(u32::from(percent)).saturating_add(50);
+    scaled.min(176_400 * 100) / 100
 }
 
 #[cfg(test)]
@@ -1383,12 +1403,14 @@ mod tests {
 
     #[test]
     fn map_pitch_uses_only_the_stored_sample_rate() {
-        assert_eq!(map_pitch_rate(11_025, 120), 13_230);
-        assert_eq!(map_pitch_rate(22_050, 120), 26_460);
-        assert_eq!(map_pitch_rate(11_025, 50), 5_513);
-        assert_eq!(map_pitch_rate(u16::MAX, u8::MAX), 167_114);
-        for rate in [8_000, 11_025, 16_000, 22_050, 44_100, u16::MAX] {
-            assert_eq!(map_pitch_rate(rate, 100), u32::from(rate));
+        assert_eq!(pitched_rate(11_025, 120), 13_230);
+        assert_eq!(pitched_rate(22_050, 120), 26_460);
+        assert_eq!(pitched_rate(11_025, 50), 5_513);
+        assert_eq!(pitched_rate(u32::from(u16::MAX), u8::MAX), 167_114);
+        assert_eq!(pitched_rate(u32::MAX, 120), 176_400);
+        assert_eq!(pitched_rate(88_200, 120), 105_840);
+        for rate in [8_000, 11_025, 16_000, 22_050, 44_100, 65_535, 88_200, 96_000] {
+            assert_eq!(pitched_rate(rate, 100), rate);
         }
     }
 
@@ -1402,6 +1424,9 @@ mod tests {
             bank.play_world_stereo(0, Volume::SILENCE, Volume::SILENCE);
             bank.play_map_stereo(0, Volume::SILENCE, Volume::SILENCE);
             bank.play_world_stereo(1, Volume::MAX, Volume::HALF);
+            bank.play_world_stereo_pitch(1, Volume::MAX, Volume::HALF, 120);
+            bank.play_world_stereo_pitch(0, Volume::MAX, Volume::HALF, 0);
+            bank.play_world_stereo_pitch(0, Volume::SILENCE, Volume::SILENCE, 120);
             bank.play_map_stereo(1, Volume::HALF, Volume::MAX);
             bank.play_map_stereo_pitch(1, Volume::HALF, Volume::MAX, 120);
             bank.play_map_stereo_pitch(0, Volume::MAX, Volume::HALF, 0);
