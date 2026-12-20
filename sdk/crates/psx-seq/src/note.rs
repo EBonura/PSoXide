@@ -684,7 +684,6 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 let nt = &self.notes[n];
                 (nt.parent, nt.phase, nt.priority, nt.live)
             };
-            let mut run = true;
             if parent != NO_OWNER {
                 let (p, c, l) = unpack(parent);
                 let pl = &self.players[p];
@@ -707,10 +706,10 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     self.notes[n].priority = 1;
                     self.notes[n].phase = 2;
                 }
-            } else if phase == 0 && priority >= 1 && !live {
-                run = false;
+            } else if phase == 0 && !live {
+                continue;
             }
-            if !run || self.notes[n].priority == 0 {
+            if self.notes[n].priority == 0 {
                 continue;
             }
             let (parent, phase, finished, disabled, wanted) = {
@@ -723,44 +722,32 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     nt.wanted,
                 )
             };
-            if phase >= 1 || finished {
-                if disabled || finished {
-                    if wanted != NO_OWNER {
-                        let w = wanted;
-                        self.note_disable(n, hw);
-                        let (wp, wc, wl) = unpack(w);
-                        let _ = (wc, wl);
-                        if self.players[wp].channels[wc].layers[wl].alloc {
-                            self.init_for_layer(n, w);
-                            self.vibrato_init(n);
-                            self.notes[n].porta = self.players[wp].channels[wc].layers[wl].porta;
-                            self.notes[n].porta_freq_q16 = 1 << 16;
-                            self.notes[n].list = NoteList::Active;
-                            self.move_back(n);
-                            self.notes[n].wanted = NO_OWNER;
-                        } else {
-                            self.notes[n].list = NoteList::Disabled;
-                            self.notes[n].wanted = NO_OWNER;
-                            continue;
-                        }
-                    } else {
-                        if parent != NO_OWNER {
-                            let (p, c, l) = unpack(parent);
-                            self.players[p].channels[c].layers[l].bit1 = true;
-                        }
-                        self.note_disable(n, hw);
-                        self.notes[n].list = NoteList::Disabled;
-                        continue;
-                    }
-                }
-            } else if disabled {
-                if parent != NO_OWNER {
+            if disabled || finished {
+                // A disabled attack still belongs to its parent. Only a
+                // release or a finished sample can transfer to a new layer.
+                let transfer = wanted != NO_OWNER && (phase >= 1 || finished);
+                if !transfer && parent != NO_OWNER {
                     let (p, c, l) = unpack(parent);
                     self.players[p].channels[c].layers[l].bit1 = true;
                 }
                 self.note_disable(n, hw);
-                self.notes[n].list = NoteList::Disabled;
-                continue;
+                if !transfer {
+                    self.notes[n].list = NoteList::Disabled;
+                    continue;
+                }
+                let (wp, wc, wl) = unpack(wanted);
+                if !self.players[wp].channels[wc].layers[wl].alloc {
+                    self.notes[n].list = NoteList::Disabled;
+                    self.notes[n].wanted = NO_OWNER;
+                    continue;
+                }
+                self.init_for_layer(n, wanted);
+                self.vibrato_init(n);
+                self.notes[n].porta = self.players[wp].channels[wc].layers[wl].porta;
+                self.notes[n].porta_freq_q16 = 1 << 16;
+                self.notes[n].list = NoteList::Active;
+                self.move_back(n);
+                self.notes[n].wanted = NO_OWNER;
             }
             self.drive_voice(n, hw);
         }
@@ -803,7 +790,13 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 (ly.note_freq_q16, ly.note_vel_q15 as u32, ly.note_pan)
             }
         };
-        freq = mul_q16(mul_q16(freq, vib_freq), porta_freq);
+        // Unity is exact in Q16. Skip both wide products for steady notes.
+        if vib_freq != 1 << 16 {
+            freq = mul_q16(freq, vib_freq);
+        }
+        if porta_freq != 1 << 16 {
+            freq = mul_q16(freq, porta_freq);
+        }
         vel = mul_q15(vel, (env >> 9).min(32768));
         // Use the source sequencer's mono gain (0.707 rounded to Q15).
         // Folding the channels after pan would attenuate hard-panned notes.
