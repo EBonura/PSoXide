@@ -93,7 +93,52 @@ fn speech_registers() {
     }
 }
 
+fn silent_slots() {
+    let mut m = audio(5000, 1);
+    m[33] = 1;
+    assert!(shared::is_silent_marker(&m));
+    for i in 0..48 {
+        let mut changed = m.clone();
+        changed[i] ^= 1;
+        assert!(!shared::is_silent_marker(&changed));
+    }
+    let mut other = m.clone();
+    other[47] = 1;
+    let pack = bank(&[m.clone(), other, m.clone(), m.clone()]);
+    let mut state = shared::Hsfx::<4, 1, 2>::new();
+    let uploads = || take().into_iter().filter_map(|op| match op {
+        Op::Upload(addr, bytes) => Some((addr, bytes)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    // SAFETY: the harness owns this SPU. Core and dialogue are serialized.
+    unsafe {
+        let mut spu = spu::Spu::bare();
+        take();
+        assert_eq!(state.init_from_pack(&mut spu, &pack), 4);
+        let normal = uploads();
+        assert_eq!(normal.len(), 8);
+        assert_eq!(state.init_from_compact_pack(&mut spu, &pack), 4);
+        let packed = uploads();
+        assert_eq!(packed, normal[..6]);
+        let ids = state.snapshot();
+        assert_eq!(&ids[..4], &[0x1010, 0x1030, 0x1010, 0x1050]);
+        assert_eq!(&ids[4..8], &[5000; 4]);
+        assert_eq!(ids[8], 4);
+        assert_eq!(state.load_dialogue_pack(&mut spu, &pack), 4);
+        let dialogue = uploads();
+        assert_eq!(dialogue.len(), 8);
+        assert_eq!(dialogue[0].0, 0x1010 + 3 * 32);
+        let fresh = bank(&[audio(22050, 3), m.clone(), m.clone(), m]);
+        assert_eq!(state.init_from_compact_pack(&mut spu, &fresh), 4);
+        let reloaded = uploads();
+        assert_eq!(reloaded.len(), 6);
+        assert_eq!(reloaded[2].0, 0x1010 + 64);
+        assert_eq!(&state.snapshot()[..4], &[0x1010, 0x1050, 0x1050, 0x1070]);
+    }
+}
+
 fn main(){
+ silent_slots();
  speech_registers();
  std::panic::set_hook(Box::new(|_|{}));
  let full=bank(&(0..85).map(|i|audio([8000,11025,22050,44100][i%4],i as u32%7+1)).collect::<Vec<_>>());

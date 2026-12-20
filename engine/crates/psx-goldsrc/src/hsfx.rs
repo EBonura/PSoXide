@@ -9,6 +9,19 @@ use psx_asset::Audio;
 use psx_sfx::{parking_tail, OneShot, Sample, PARKING_TAIL as SAMPLE_TAIL};
 use psx_spu::{Adsr, Spu, SpuAddr, Voice, Volume};
 
+/// Exact 5 kHz, 28-sample silent PSAU used for vacant resident IDs. The
+/// header, ADPCM predictor, END flag and payload must all match. A bank
+/// planner can use this to mirror [Hsfx::init_from_compact_pack].
+#[inline]
+pub fn is_silent_marker(sample: &[u8]) -> bool {
+    const MARKER: [u8; 48] = [
+        b'P', b'S', b'A', b'U', 1, 0, 3, 0, 36, 0, 0, 0, 1, 1, 0, 0,
+        0x88, 0x13, 0, 0, 28, 0, 0, 0, 1, 0, 0, 0, 255, 255, 255, 255,
+        0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    sample == MARKER
+}
+
 const SPU_SAMPLE_BASE: u32 = 0x1010;
 const VOICE_POOL: u8 = 15;
 const DIALOGUE_VOICE: u8 = 15;
@@ -656,8 +669,29 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
     ///
     /// # Safety
     /// Serialize calls with all users of this bank and its SPU voice channels.
-    #[inline(never)]
+    #[inline]
     pub unsafe fn init_from_pack(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
+        // SAFETY: same serialization contract as this entry point.
+        unsafe { self.upload_core::<false>(spu, pack) }
+    }
+
+    /// As [Self::init_from_pack], sharing one uploaded [is_silent_marker]
+    /// and its parking tail across immutable core IDs. The last resident
+    /// entry always has independent storage for a replaceable weapon bank.
+    /// Dialogue, map loops, IDs and rates keep their normal semantics.
+    ///
+    /// # Safety
+    /// Same requirements as [Self::init_from_pack]. Do not overwrite the
+    /// shared marker. Calculate the dialogue base using the same layout.
+    #[inline]
+    pub unsafe fn init_from_compact_pack(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
+        // SAFETY: same serialization contract as this entry point.
+        unsafe { self.upload_core::<true>(spu, pack) }
+    }
+
+    #[inline(never)]
+    unsafe fn upload_core<const SHARE: bool>(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
+        let mut marker = 0;
         self.speech = SpeechVoices::new();
         if pack.len() < 8 || &pack[0..4] != b"HSFX" {
             return 0;
@@ -674,6 +708,17 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8> Hsfx<N, HEALTH, SUIT> {
             let Ok(audio) = Audio::from_bytes(&pack[off..off + len]) else {
                 break;
             };
+            if SHARE && i + 1 < n && is_silent_marker(&pack[off..off + len]) {
+                if marker != 0 {
+                    self.addrs[i] = marker;
+                    self.rates[i] = audio.sample_rate_hz();
+                    ready = i + 1;
+                    continue;
+                }
+                // The first upload or its tail failing breaks this loop,
+                // so no later ID can ever alias a failed upload.
+                marker = next_addr;
+            }
             let bytes = audio.adpcm_bytes();
             if next_addr + bytes.len() as u32 > 512 * 1024 {
                 break;
