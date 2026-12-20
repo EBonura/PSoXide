@@ -13,7 +13,8 @@
 [shipping]
 psx-rt   = ["runtime", "start-marker", "called-program"]
 psx-mc   = ["hw"]
-psx-settings = ["card"]
+# overlay-local changes inlining only. The same settings codec runs in every build.
+psx-settings = ["card", "overlay-local"]
 # The program side of the scene core (sdk/crates/psx-core): every program on the core enables it.
 psx-core = ["link"]
 psx-io   = ["core-cd"]
