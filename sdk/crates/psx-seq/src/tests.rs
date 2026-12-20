@@ -815,3 +815,19 @@ fn mono_ignores_pan_and_returns_to_stereo_without_restarting_the_voice() {
         assert_eq!(hw.dropped(), 0);
     }
 }
+
+#[test]
+fn a_reused_voice_restarts_the_layer_glide() {
+    let layer = [
+        0xc4, // legato
+        0xc7, 3, 0x33, 96, // repeated portamento over one octave
+        0x27, 0x18, 100, 0, 0x27, 0x18, 100, 0, 0xff,
+    ];
+    let mut code = song_with_channel(&[0xc1, 0, 0xdf, 127], &layer);
+    let (hw, keys) = play(&mut code, 0b1111, 100);
+    assert_eq!(keys.len(), 1);
+    let p = pitches(&hw);
+    let next = p.iter().skip(1).position(|&v| v == p[0]).unwrap() + 1;
+    assert!(next > 4);
+    assert_eq!(&p[..4], &p[next..next + 4]);
+}

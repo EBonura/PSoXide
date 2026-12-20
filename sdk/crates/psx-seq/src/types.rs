@@ -100,7 +100,6 @@ pub(crate) struct Porta {
     pub mode: u8,
     pub extent_q16: i32,
     pub speed: u16,
-    pub cur: u16,
 }
 
 impl Porta {
@@ -108,7 +107,6 @@ impl Porta {
         mode: 0,
         extent_q16: 0,
         speed: 0,
-        cur: 0,
     };
 }
 
@@ -417,8 +415,10 @@ pub(crate) struct Note {
     pub vib: Vibrato,
     pub vib_freq_q16: u32,
     pub porta: Porta,
+    /// Only sounding notes advance. A layer holds the parameters for a new glide.
+    pub porta_cur: u16,
     pub porta_freq_q16: u32,
-    pub tuned: TunedRef,
+    pub sample: u16,
     pub font: u8,
     /// Attributes saved when the layer lets go of the note.
     pub saved_freq_q16: u32,
@@ -456,8 +456,9 @@ impl Note {
         vib: Vibrato::INIT,
         vib_freq_q16: 1 << 16,
         porta: Porta::OFF,
+        porta_cur: 0,
         porta_freq_q16: 1 << 16,
-        tuned: TunedRef::NONE,
+        sample: NONE16,
         font: NONE8,
         saved_freq_q16: 1 << 16,
         saved_vel_q15: 0,

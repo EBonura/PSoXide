@@ -1130,7 +1130,6 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     };
                     speed = speed.clamp(1, 0x7fff);
                     ly.porta.speed = speed as u16;
-                    ly.porta.cur = 0;
                     ly.freq_q16 = f1;
                     if ly.porta.mode & 0x7f == 5 {
                         ly.porta_target = semitone;

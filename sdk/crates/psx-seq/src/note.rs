@@ -207,6 +207,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         let n = self.players[p].channels[c].layers[l].note;
         if n != NONE8 && self.notes[n as usize].parent == o {
             self.notes[n as usize].porta = self.players[p].channels[c].layers[l].porta;
+            self.notes[n as usize].porta_cur = 0;
             self.notes[n as usize].porta_freq_q16 = 1 << 16;
         }
     }
@@ -291,9 +292,9 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     fn init_for_layer(&mut self, n: usize, o: u16) {
         let (p, c, l) = unpack(o);
         let ch = &self.players[p].channels[c];
-        let (ly_tuned, ly_env, ly_decay) = {
+        let (ly_sample, ly_env, ly_decay) = {
             let ly = &ch.layers[l];
-            (ly.tuned, ly.env, ly.decay_idx)
+            (ly.tuned.sample, ly.env, ly.decay_idx)
         };
         let env = if ly_decay == 0 { ch.env } else { ly_env };
         self.order += 1;
@@ -318,14 +319,14 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         a.want_release = false;
         nt.phase = 0;
         nt.live = false;
-        nt.tuned = ly_tuned;
+        nt.sample = ly_sample;
         nt.font = font;
         nt.reverb = reverb;
         nt.needs_key_on = true;
         nt.finished = false;
         nt.vib_freq_q16 = 1 << 16;
         let cached = self.bank.and_then(|b| {
-            let info = b.sample(ly_tuned.sample)?;
+            let info = b.sample(ly_sample)?;
             Some((
                 self.spu_base + info.adpcm_off,
                 info.rate_hz,
@@ -341,7 +342,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 nt.sample_blocks = bl;
                 nt.sample_looped = lp;
             }
-            None => nt.tuned = TunedRef::NONE,
+            None => nt.sample = NONE16,
         }
         self.players[p].channels[c].dirty = true;
         let ly = &mut self.players[p].channels[c].layers[l];
@@ -443,9 +444,10 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
 
     #[optimize(size)]
     fn porta_scale(&mut self, n: usize) -> u32 {
-        let pt = &mut self.notes[n].porta;
-        pt.cur = pt.cur.wrapping_add(pt.speed);
-        let mut lo = ((pt.cur >> 8) & 0xff) as usize;
+        let note = &mut self.notes[n];
+        let pt = &mut note.porta;
+        note.porta_cur = note.porta_cur.wrapping_add(pt.speed);
+        let mut lo = ((note.porta_cur >> 8) & 0xff) as usize;
         if lo >= 127 {
             lo = 127;
             pt.mode = 0;
@@ -503,7 +505,8 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 }
                 if a.state == EnvState::Loop {
                     loop {
-                        let (d, arg) = Self::env_point(&self.codes, self.bank, a.player, a.env, a.index);
+                        let (d, arg) =
+                            Self::env_point(&self.codes, self.bank, a.player, a.env, a.index);
                         a.delay = d;
                         match d {
                             0 => a.state = EnvState::Disabled,
@@ -747,6 +750,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 self.init_for_layer(n, wanted);
                 self.vibrato_init(n);
                 self.notes[n].porta = self.players[wp].channels[wc].layers[wl].porta;
+                self.notes[n].porta_cur = 0;
                 self.notes[n].porta_freq_q16 = 1 << 16;
                 self.notes[n].list = NoteList::Active;
                 self.move_back(n);
@@ -774,7 +778,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 nt.phase,
                 nt.live,
                 nt.parent,
-                nt.tuned.sample,
+                nt.sample,
                 nt.needs_key_on,
                 nt.vib_freq_q16,
                 nt.porta_freq_q16,
