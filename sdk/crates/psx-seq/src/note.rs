@@ -344,7 +344,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             }
             None => nt.sample = NONE16,
         }
-        self.players[p].channels[c].dirty = true;
+        self.players[p].channels[c].changes.insert(Changes::LAYER);
         let ly = &mut self.players[p].channels[c].layers[l];
         ly.props_need_init = true;
         ly.bit3 = true;
@@ -595,27 +595,27 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             pl.applied_fade_q15 =
                 (((pl.fade_q24 >> 9) as u32 * pl.fade_scale_q15 as u32) >> 15) as u16;
         }
-        let apply_bend = false;
         for c in 0..CHANNELS {
             if self.players[p].channels[c].enabled {
-                self.channel_sound(p, c, recalc, apply_bend);
+                self.channel_sound(p, c, recalc);
             }
         }
         self.players[p].recalc_volume = false;
     }
 
     #[optimize(size)]
-    fn channel_sound(&mut self, p: usize, c: usize, recalc: bool, apply_bend: bool) {
+    fn channel_sound(&mut self, p: usize, c: usize, recalc: bool) {
         let fade = self.players[p].applied_fade_q15 as u32;
         let muted = self.players[p].muted;
         let mute_scale = self.players[p].mute_scale_q15 as u32;
-        let pbend = self.players[p].bend_q16;
         let ch = &mut self.players[p].channels[c];
-        if !(ch.dirty || recalc || apply_bend || ch.changes.any()) {
+        if !(recalc || ch.changes.any()) {
             return;
         }
-        ch.dirty = false;
-        if ch.changes.volume || recalc {
+        if recalc {
+            ch.changes.insert(Changes::VOLUME);
+        }
+        if ch.changes.has(Changes::VOLUME) {
             let mut v = mul_q15(
                 mul_q15(ch.volume_q15 as u32, ch.volume_scale_q15 as u32),
                 fade,
@@ -625,36 +625,29 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             }
             ch.applied_volume_q15 = mul_q15(v, v) as u16;
         }
-        if ch.changes.pan {
+        if ch.changes.has(Changes::PAN) {
             ch.pan = ch.new_pan as u16 * ch.pan_weight as u16;
         }
-        let mut chan_freq = ch.freq_q16;
-        if apply_bend {
-            chan_freq = mul_q16(chan_freq, pbend);
-            ch.changes.freq = true;
-        }
-        let changes = ch.changes;
+        let chan_freq = ch.freq_q16;
         let (pan, weight, applied) = (ch.pan, ch.pan_weight as u16, ch.applied_volume_q15 as u32);
         for ly in ch.layers.iter_mut() {
             if !(ly.alloc && ly.enabled && ly.note != NONE8) {
                 continue;
             }
-            let note_pan = ((pan + ly.pan as u16 * (0x80 - weight)) >> 7).min(127) as u8;
-            if ly.props_need_init {
-                ly.note_freq_q16 = mul_q16(ly.freq_q16, chan_freq);
-                ly.note_vel_q15 = mul_q15(ly.vel_sq2_q15 as u32, applied) as u16;
-                ly.note_pan = note_pan;
+            let changes = if ly.props_need_init {
                 ly.props_need_init = false;
+                Changes::ALL
             } else {
-                if changes.freq {
-                    ly.note_freq_q16 = mul_q16(ly.freq_q16, chan_freq);
-                }
-                if changes.volume || recalc {
-                    ly.note_vel_q15 = mul_q15(ly.vel_sq2_q15 as u32, applied) as u16;
-                }
-                if changes.pan {
-                    ly.note_pan = note_pan;
-                }
+                ch.changes
+            };
+            if changes.has(Changes::FREQ) {
+                ly.note_freq_q16 = mul_q16(ly.freq_q16, chan_freq);
+            }
+            if changes.has(Changes::VOLUME) {
+                ly.note_vel_q15 = mul_q15(ly.vel_sq2_q15 as u32, applied) as u16;
+            }
+            if changes.has(Changes::PAN) {
+                ly.note_pan = ((pan + ly.pan as u16 * (0x80 - weight)) >> 7).min(127) as u8;
             }
         }
         ch.changes = Changes::NONE;
