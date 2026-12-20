@@ -8,7 +8,7 @@
 //! stolen note keeps ringing for a few updates before the new one starts.
 
 use crate::engine::{owner, unpack};
-use crate::format::NONE16;
+use crate::format::{Bank, NONE16};
 use crate::tables::*;
 use crate::types::*;
 use crate::Sequencer;
@@ -460,7 +460,13 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
 
     /// One point of an envelope: `(delay, arg)`.
     #[optimize(size)]
-    fn env_point(&self, player: u8, r: EnvRef, idx: u8) -> (i16, i16) {
+    fn env_point(
+        codes: &[&mut [u8]; P],
+        bank: Option<Bank<'_>>,
+        player: u8,
+        r: EnvRef,
+        idx: u8,
+    ) -> (i16, i16) {
         match r {
             EnvRef::Default => DEFAULT_ENVELOPE
                 .get(idx as usize)
@@ -468,7 +474,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 .unwrap_or((0, 0)),
             EnvRef::Song(off) => {
                 let at = off as usize + 4 * idx as usize;
-                let code = &self.codes[player as usize];
+                let code = &codes[player as usize];
                 match code.get(at..at + 4) {
                     Some(b) => (
                         i16::from_be_bytes([b[0], b[1]]),
@@ -477,8 +483,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     None => (0, 0),
                 }
             }
-            EnvRef::Bank(w) => self
-                .bank
+            EnvRef::Bank(w) => bank
                 .and_then(|b| b.envelope_point(w as u32 + idx as u32))
                 .unwrap_or((0, 0)),
         }
@@ -488,7 +493,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     /// amplitude domain.
     #[optimize(size)]
     fn adsr_update(&mut self, n: usize) -> i32 {
-        let mut a = self.notes[n].adsr;
+        let a = &mut self.notes[n].adsr;
         match a.state {
             EnvState::Disabled => return 0,
             EnvState::Initial | EnvState::Loop | EnvState::Fade => {
@@ -498,7 +503,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 }
                 if a.state == EnvState::Loop {
                     loop {
-                        let (d, arg) = self.env_point(a.player, a.env, a.index);
+                        let (d, arg) = Self::env_point(&self.codes, self.bank, a.player, a.env, a.index);
                         a.delay = d;
                         match d {
                             0 => a.state = EnvState::Disabled,
@@ -556,9 +561,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             a.state = EnvState::Release;
             a.want_release = false;
         }
-        let level = a.current.clamp(0, ONE_Q24);
-        self.notes[n].adsr = a;
-        level
+        a.current.clamp(0, ONE_Q24)
     }
 
     // ---- players' sound --------------------------------------------------
