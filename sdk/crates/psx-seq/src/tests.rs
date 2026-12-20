@@ -783,3 +783,35 @@ fn a_dynamic_call_runs_the_script_the_table_names() {
     );
     assert_eq!(pitches(&hw)[0], 2048, "entry 2 is the octave-down layer");
 }
+
+#[test]
+fn mono_ignores_pan_and_returns_to_stereo_without_restarting_the_voice() {
+    let bank = test_bank();
+    let mut expected = None;
+    for pan in 0..=127 {
+        let mut song = song_with_channel(
+            &[0xc1, 0, 0xdf, 127, 0xdd, pan],
+            &[0x27, 0x30, 127, 0x00, 0xff],
+        );
+        let mut seq: Sequencer<'_, 1, 4> = Sequencer::new(0b1111);
+        let mut hw = Recorder::<512>::new();
+        seq.set_bank(Bank::parse(&bank).unwrap(), 0x1000);
+        seq.start(0, &mut song).unwrap();
+        hw.set_mono_output(true);
+        let at = run(&mut seq, &mut hw, 20);
+        assert_eq!(at.len(), 1);
+        let levels = volumes(&hw);
+        assert!(levels.iter().all(|&(l, r)| l == r));
+        let mono = levels.last().unwrap().0;
+        assert!(mono > 0);
+        assert_eq!(*expected.get_or_insert(mono), mono);
+        hw.set_mono_output(false);
+        assert!(run(&mut seq, &mut hw, 3).is_empty());
+        if pan == 0 || pan == 127 {
+            let &(l, r) = volumes(&hw).last().unwrap();
+            assert_eq!(l.min(r), 0);
+            assert!((i32::from(l.max(r)) * 707 / 1000 - i32::from(mono)).abs() <= 2);
+        }
+        assert_eq!(hw.dropped(), 0);
+    }
+}

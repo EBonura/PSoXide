@@ -805,9 +805,18 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         };
         freq = mul_q16(mul_q16(freq, vib_freq), porta_freq);
         vel = mul_q15(vel, (env >> 9).min(32768));
-        let pan = pan.min(127) as usize;
-        let l15 = mul_q15(vel, PAN_Q15[pan] as u32);
-        let r15 = mul_q15(vel, PAN_Q15[127 - pan] as u32);
+        // Use the source sequencer's mono gain (0.707 rounded to Q15).
+        // Folding the channels after pan would attenuate hard-panned notes.
+        let (l15, r15) = if hw.mono_output() {
+            let center = mul_q15(vel, 23_167);
+            (center, center)
+        } else {
+            let pan = pan.min(127) as usize;
+            (
+                mul_q15(vel, PAN_Q15[pan] as u32),
+                mul_q15(vel, PAN_Q15[127 - pan] as u32),
+            )
+        };
         let to_spu = |v: u32| -> i16 {
             let s = (v * SPU_FULL) >> 15;
             ((s * self.master_q12 as u32) >> 12).min(SPU_FULL) as i16
