@@ -127,6 +127,62 @@ fn overwrite_replaces_and_frees() {
 }
 
 #[test]
+fn in_place_grows_with_one_free_block() {
+    let mut c = fresh();
+    for i in 0..13 {
+        let mut other = *b"BASLUS-99999OTHER00";
+        other[17] = b'0' + i / 10;
+        other[18] = b'0' + i % 10;
+        c.write(core::str::from_utf8(&other).unwrap(), "OTHER", b"o")
+            .unwrap();
+    }
+    c.write(NAME, "T", b"old").unwrap();
+    assert_eq!(c.free_blocks().unwrap(), 1);
+    let big = [9u8; 10_000];
+    // The safe writer needs two free blocks for the full replacement copy.
+    assert_eq!(c.write(NAME, "T", &big), Err(Error::NoSpace));
+    // In place reuses the one block it already has and needs only one more.
+    c.write_in_place(NAME, "T", &big).unwrap();
+    let mut buf = [0u8; 10_000];
+    let n = c.read(NAME, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &big);
+    assert_eq!(c.free_blocks().unwrap(), 0);
+    c.validate_filesystem().unwrap();
+}
+
+#[test]
+fn in_place_shrinks_frees_the_extra_blocks() {
+    let mut c = fresh();
+    let big = [7u8; 10_000];
+    c.write(NAME, "T", &big).unwrap();
+    assert_eq!(c.free_blocks().unwrap(), DATA_BLOCKS - 2);
+    c.write_in_place(NAME, "T", b"small now").unwrap();
+    let mut buf = [0u8; 32];
+    let n = c.read(NAME, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"small now");
+    assert_eq!(c.free_blocks().unwrap(), DATA_BLOCKS - 1);
+    c.validate_filesystem().unwrap();
+}
+
+#[test]
+fn in_place_keeps_other_saves_and_reuses_the_same_blocks() {
+    let mut c = fresh();
+    c.write(NAME, "T", b"first").unwrap();
+    c.write(NAME2, "B", b"other").unwrap();
+    let before = c.find(NAME.as_bytes()).unwrap();
+    c.write_in_place(NAME, "T", b"second version").unwrap();
+    let after = c.find(NAME.as_bytes()).unwrap();
+    assert_eq!(before, after);
+    let mut buf = [0u8; 32];
+    let n = c.read(NAME, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"second version");
+    let n = c.read(NAME2, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"other");
+    assert_eq!(c.free_blocks().unwrap(), DATA_BLOCKS - 2);
+    c.validate_filesystem().unwrap();
+}
+
+#[test]
 fn delete_frees_blocks() {
     let mut c = fresh();
     c.write(NAME, "T", b"data").unwrap();

@@ -216,6 +216,25 @@ fn a_job_leaves_the_card_byte_identical_to_the_blocking_call() {
 }
 
 #[test]
+fn an_in_place_job_matches_the_blocking_call() {
+    let old = [0x11u8; 9_000];
+    let new = [0x22u8; 9_500];
+    let base = formatted_with(&[(NAME, &old), (OTHER, b"another game's save")]);
+
+    let mut blocking = Card::new(Heap::from_image(&base));
+    blocking.write_in_place(NAME, "T", &new).unwrap();
+
+    let mut dev = Logged::on(&base);
+    let mut job = CardJob::<{ queue_frames(9_500) }>::new();
+    run(&mut job, &mut dev, 100, |c| c.write_in_place(NAME, "T", &new)).unwrap();
+
+    assert!(dev.inner.image() == blocking.into_inner().image());
+    assert!(!job.is_busy());
+    let mut buf = [0u8; 10_000];
+    assert_eq!(read_back(dev, NAME, &mut buf), Ok(new.len()));
+}
+
+#[test]
 fn it_reads_the_directory_then_only_writes() {
     let base = formatted_with(&[(NAME, b"old")]);
     let mut dev = Logged::on(&base);

@@ -775,6 +775,17 @@ impl<B: Block> Card<B> {
         self.write_inner(name, title, data, false, data.len() as u32, Some(icon))
     }
 
+    /// Replace an existing save in place, reusing its blocks. Unlike [`Card::write`],
+    /// this does not allocate a second full copy: blocks already owned by `name` are
+    /// overwritten directly, and only a growing file asks for the extra free blocks it
+    /// needs. A shrinking file frees its extra old blocks after the new chain is written.
+    ///
+    /// The trade is safety: a card pulled or power loss mid-write can corrupt the save
+    /// (or the card) instead of leaving the previous copy readable.
+    pub fn write_in_place(&mut self, name: &str, title: &str, data: &[u8]) -> Result<()> {
+        self.write_in_place_inner(name, title, data, false, data.len() as u32, None)
+    }
+
     /// Write a save, compressing the payload with LZSS when it helps. `scratch`
     /// receives the compressor output and must be at least `data.len()` bytes;
     /// if compression does not shrink the data, it is stored as-is.
@@ -834,8 +845,83 @@ impl<B: Block> Card<B> {
         if got < need {
             return Err(Error::NoSpace);
         }
+        self.write_chain(name, title, &alloc[..need], stored, compressed, raw_len, icon)?;
 
-        // Physical block numbers (dir index + 1) for the data cursor.
+        // The new save is whole. Release the old one, first entry first so it
+        // disappears in one frame write.
+        self.free_blocks_in(old.first_entries)?;
+        self.free_blocks_in(old.all_entries & !old.first_entries)
+    }
+
+    fn write_in_place_inner(
+        &mut self,
+        name: &str,
+        title: &str,
+        stored: &[u8],
+        compressed: bool,
+        raw_len: u32,
+        icon: Option<&SaveIcon>,
+    ) -> Result<()> {
+        let name = name.as_bytes();
+        validate_name(name)?;
+        validate_title(title)?;
+
+        let total = CONTAINER_LEN + stored.len();
+        let need = blocks_for(total);
+        if need > DATA_BLOCKS {
+            return Err(Error::NoSpace);
+        }
+
+        let old = self.same_name_blocks(name)?;
+        let mut alloc = [0u8; DATA_BLOCKS];
+        let mut got = 0;
+        if old.first_entries != 0 {
+            let first = old.first_entries.trailing_zeros() as usize;
+            let chain = self.chain(first)?;
+            let take = need.min(chain.len);
+            for k in 0..take {
+                alloc[got] = chain.blocks[k] - 1;
+                got += 1;
+            }
+        }
+        if got < need {
+            for i in 0..block_count() {
+                if got == need {
+                    break;
+                }
+                if is_free(self.read_dir(i)?[E_STATE]) {
+                    alloc[got] = i as u8;
+                    got += 1;
+                }
+            }
+        }
+        if got < need {
+            return Err(Error::NoSpace);
+        }
+
+        self.write_chain(name, title, &alloc[..need], stored, compressed, raw_len, icon)?;
+
+        let mut used = 0u16;
+        for &idx in &alloc[..need] {
+            used |= 1 << idx;
+        }
+        let first_free = old.first_entries & !used;
+        let other_free = (old.all_entries & !used) & !first_free;
+        self.free_blocks_in(first_free)?;
+        self.free_blocks_in(other_free)
+    }
+
+    fn write_chain(
+        &mut self,
+        name: &[u8],
+        title: &str,
+        alloc: &[u8],
+        stored: &[u8],
+        compressed: bool,
+        raw_len: u32,
+        icon: Option<&SaveIcon>,
+    ) -> Result<()> {
+        let need = alloc.len();
         let mut phys = [0u8; DATA_BLOCKS];
         for k in 0..need {
             phys[k] = alloc[k] + 1;
@@ -889,11 +975,7 @@ impl<B: Block> Card<B> {
             }
             self.write_dir(alloc[k] as usize, &mut e)?;
         }
-
-        // The new save is whole. Release the old one, first entry first so it
-        // disappears in one frame write.
-        self.free_blocks_in(old.first_entries)?;
-        self.free_blocks_in(old.all_entries & !old.first_entries)
+        Ok(())
     }
 
     /// Directory indices of every file called `name`, as bit masks: the first
