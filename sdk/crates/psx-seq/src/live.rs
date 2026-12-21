@@ -128,12 +128,10 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 let v = &mut self.notes[n].vib;
                 v.live = true;
                 v.active = depth != 0;
+                v.parked = false;
                 v.depth = depth as u32 * 8 * 256;
                 v.rate = rate as u32 * 32 * 256;
                 v.delay = 0;
-                if depth == 0 {
-                    self.notes[n].vib_freq_q16 = 1 << 16;
-                }
                 true
             }
             None => false,

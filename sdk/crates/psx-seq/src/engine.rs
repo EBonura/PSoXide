@@ -290,6 +290,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         for l in 0..LAYERS {
             self.free_layer(p, c, l);
         }
+        self.players[p].dirty = true;
         let ch = &mut self.players[p].channels[c];
         ch.enabled = true;
         ch.finished = false;
@@ -318,6 +319,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             if self.players[p].channels[c].delay >= 2 {
                 self.players[p].channels[c].delay -= 1;
             } else {
+                self.players[p].dirty = true;
                 self.run_channel_script(p, c, code);
             }
         }
@@ -692,6 +694,9 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             0xb0 | 0xb1 | 0xb3 | 0xbb | 0xed => self.unsupported += 1,
             _ => {}
         }
+        if matches!(cmd, 0xd7 | 0xd8 | 0xe1 | 0xe2 | 0xec) {
+            self.wake_vibrato(p, c);
+        }
         false
     }
 
@@ -785,6 +790,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             }
             ly.props_need_init = true;
             self.players[p].channels[c].changes.insert(Changes::LAYER);
+            self.players[p].dirty = true;
         }
         let Some(cmd) = self.layer_commands(p, c, l, code) else {
             return;
