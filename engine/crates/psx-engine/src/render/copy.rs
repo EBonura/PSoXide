@@ -11,6 +11,7 @@
 #[inline(always)]
 pub unsafe fn copy_packet_words<const N: usize>(dst: *mut u32, src: *const u32) {
     #[cfg(target_arch = "mips")]
+    // SAFETY: Each assembly entry copies exactly the promised N disjoint words.
     unsafe {
         match N {
             9 => return psx_engine_copy9(dst, src),
@@ -20,6 +21,7 @@ pub unsafe fn copy_packet_words<const N: usize>(dst: *mut u32, src: *const u32) 
             _ => {}
         }
     }
+    // SAFETY: The caller supplies aligned, disjoint ranges valid for N words.
     unsafe { core::ptr::copy_nonoverlapping(src, dst, N) }
 }
 

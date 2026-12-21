@@ -20,6 +20,7 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 #[allow(missing_docs)]
+#[allow(clippy::exhaustive_enums)] // Exactly one variant for each bit of the 16-bit pad report.
 pub enum Button {
     Select,
     L3,
@@ -45,6 +46,7 @@ use Button::{
 
 /// Tile palette convention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Style {
     /// Bevelled keys and coloured face symbols. Use [CLUT].
     Colour,
@@ -107,6 +109,7 @@ macro_rules! tile {
 
 impl Button {
     /// A chord or an empty input has no unique prompt.
+    #[must_use]
     pub const fn from_mask(bits: u16) -> Option<Self> {
         if bits.is_power_of_two() {
             Some(ALL[bits.trailing_zeros() as usize])
@@ -116,6 +119,7 @@ impl Button {
     }
 
     /// Active-high physical button mask.
+    #[must_use]
     pub const fn mask(self) -> u16 {
         1u16 << (self as u8)
     }

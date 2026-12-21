@@ -136,6 +136,7 @@ unsafe fn rd_q11_pair(d: &[u8], o: usize) -> (i16, i16) {
 /// Decode the signed five-bit components of a packed HMD8 face normal.
 /// Moving the sign bit into bit 7 also scales each component by eight.
 #[inline(always)]
+#[must_use]
 pub fn unpack_normal_555(packed: u16) -> [i8; 3] {
     [
         (packed << 3) as i8,
@@ -1475,6 +1476,7 @@ impl Model {
     /// These models have no body masks. Fall back to [`Self::triangle`] for
     /// other layouts, big-endian targets or unaligned storage.
     #[inline]
+    #[must_use]
     pub fn packed_triangles(&self) -> Option<&'static [[u16; 8]]> {
         if !cfg!(target_endian = "little")
             || self.normal_encoding != NORMAL_PACKED_555

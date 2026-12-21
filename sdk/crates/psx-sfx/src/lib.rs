@@ -407,6 +407,7 @@ impl OneShot {
     }
 
     /// Pan a mono sample using the two output gains of a single SPU voice.
+    #[must_use]
     pub const fn new_stereo(sample: Sample, left: Volume, right: Volume) -> Self {
         Self {
             sample,

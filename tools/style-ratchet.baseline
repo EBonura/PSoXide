@@ -49,7 +49,7 @@ content clippy::unwrap_used 38
 content clippy::exhaustive_enums 211
 content clippy::exhaustive_structs 487
 content clippy::missing_errors_doc 309
-content clippy::missing_panics_doc 62
+content clippy::missing_panics_doc 61
 content clippy::wildcard_imports 24
 content clippy::string_add 1
 content clippy::string_add_assign 0

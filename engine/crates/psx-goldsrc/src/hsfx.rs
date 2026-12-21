@@ -13,6 +13,7 @@ use psx_spu::{Adsr, Spu, SpuAddr, Voice, Volume};
 /// header, ADPCM predictor, END flag and payload must all match. A bank
 /// planner can use this to mirror [Hsfx::init_from_compact_pack].
 #[inline]
+#[must_use]
 pub fn is_silent_marker(sample: &[u8]) -> bool {
     const MARKER: [u8; 48] = [
         b'P', b'S', b'A', b'U', 1, 0, 3, 0, 36, 0, 0, 0, 1, 1, 0, 0, 0x88, 0x13, 0, 0, 28, 0, 0, 0,
@@ -992,6 +993,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize>
 
     /// Level at the current listener before applying directional gains.
     #[inline]
+    #[must_use]
     pub fn authored_volume(
         &self,
         volume_percent: u8,
