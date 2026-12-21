@@ -15,9 +15,8 @@ use psx_spu::{Adsr, Spu, SpuAddr, Voice, Volume};
 #[inline]
 pub fn is_silent_marker(sample: &[u8]) -> bool {
     const MARKER: [u8; 48] = [
-        b'P', b'S', b'A', b'U', 1, 0, 3, 0, 36, 0, 0, 0, 1, 1, 0, 0,
-        0x88, 0x13, 0, 0, 28, 0, 0, 0, 1, 0, 0, 0, 255, 255, 255, 255,
-        0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        b'P', b'S', b'A', b'U', 1, 0, 3, 0, 36, 0, 0, 0, 1, 1, 0, 0, 0x88, 0x13, 0, 0, 28, 0, 0, 0,
+        1, 0, 0, 0, 255, 255, 255, 255, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     sample == MARKER
 }
@@ -211,17 +210,16 @@ impl MapLoops {
 ///
 /// GoldSrc gives every entity its own CHAN_VOICE: a scanner, a scream and a
 /// scripted line play together, and an entity that speaks again cuts only its
-/// own line. Here two lines can sound at once: the dialogue voice's and one on
-/// the last voice of the one-shot pool, which a second speaker borrows while
-/// it is idle (unused or its END seen) and the pool skips while the line plays. A third
-/// speaker takes the dialogue voice, cutting its line, as one channel did.
+/// own line. Resident samples can borrow any idle pool voice except zero,
+/// which stays available for one-shots. Streamed lines have only two upload
+/// windows, so they must stay on dialogue and the first borrowed voice.
 #[derive(Clone, Copy)]
 struct SpeechVoices {
-    /// Owner of the dialogue voice's line, then of the borrowed voice's.
-    owner: [u16; 2],
-    /// The tail has played a one-shot since it was last known idle.
-    /// A newly reset voice is idle even before its first END flag.
-    tail_keyed: bool,
+    // Slot zero is dialogue. The other slots count down from the pool tail.
+    owner: [u16; VOICE_POOL as usize],
+    // A one-shot remains protected until ENDX. Before the first key-on
+    // a voice is available even though ENDX is still clear.
+    keyed: u16,
 }
 
 impl SpeechVoices {
@@ -237,11 +235,11 @@ impl SpeechVoices {
         dialogue_base: u32,
         bytes: usize,
     ) -> Option<(u8, u32)> {
-        if owner == SPEECH_FREE || bytes == 0 || bytes % 16 != 0 {
+        if owner == SPEECH_FREE || bytes == 0 || !bytes.is_multiple_of(16) {
             return None;
         }
         let mut next = *self;
-        let voice = next.claim(owner, ended, lent);
+        let voice = next.claim_with_limit(owner, ended, lent, lent.min(1));
         let index = usize::from(slots[usize::from(voice != DIALOGUE_VOICE)]);
         // Bound each reservation by the next resident sample, including
         // the parking block. The last entry has no such bound.
@@ -262,55 +260,94 @@ impl SpeechVoices {
 
     const fn new() -> Self {
         Self {
-            owner: [SPEECH_FREE; 2],
-            tail_keyed: false,
+            owner: [SPEECH_FREE; VOICE_POOL as usize],
+            keyed: 0,
         }
     }
 
-    /// Whether the line on `lent` (the borrowed voice) still plays.
     fn lent_busy(&self) -> bool {
-        self.owner[1] != SPEECH_FREE
+        self.owner[1..].iter().any(|&o| o != SPEECH_FREE)
     }
 
-    /// The voice `owner`'s new line keys. `ended` is ENDX and `lent` the pool
-    /// voice a second speaker may borrow.
-    #[inline(never)]
+    fn channel(slot: u8, lent: u8) -> u8 {
+        if slot == 0 {
+            DIALOGUE_VOICE
+        } else {
+            lent + 1 - slot
+        }
+    }
+
     fn claim(&mut self, owner: u16, ended: u32, lent: u8) -> u8 {
-        let voices = [DIALOGUE_VOICE, lent];
-        for (holder, voice) in self.owner.iter_mut().zip(voices) {
-            if ended >> voice & 1 != 0 {
-                *holder = SPEECH_FREE;
-            }
-        }
-        if owner < SPEECH_OWNER_SHARED && lent != 0 {
-            // The same speaker cuts its own line.
-            if self.owner[1] == owner {
-                return lent;
-            }
-            if self.owner[0] != owner
-                && self.owner[0] != SPEECH_FREE
-                && !self.lent_busy()
-                && (!self.tail_keyed || ended >> lent & 1 != 0)
-            {
-                self.owner[1] = owner;
-                self.tail_keyed = false;
-                return lent;
-            }
-        }
-        self.owner[0] = owner;
-        DIALOGUE_VOICE
+        self.claim_with_limit(owner, ended, lent, lent)
     }
 
-    /// Forget `owner`'s lines; answers the voices they held (bit per voice).
-    fn release(&mut self, owner: u16, lent: u8) -> u32 {
+    #[inline(never)]
+    fn claim_with_limit(&mut self, owner: u16, ended: u32, lent: u8, last: u8) -> u8 {
+        self.keyed &= !(ended as u16);
+        let mut chosen = None;
+        for slot in 0..=lent {
+            let voice = Self::channel(slot, lent);
+            let held = &mut self.owner[slot as usize];
+            if ended & (1 << voice) != 0 {
+                *held = SPEECH_FREE;
+            }
+            if *held == owner {
+                // A streamed replacement can only use the two upload windows.
+                *held = SPEECH_FREE;
+                if slot <= last {
+                    chosen = Some(slot);
+                }
+            }
+            if chosen.is_none()
+                && slot <= last
+                && *held == SPEECH_FREE
+                && self.keyed & (1 << voice) == 0
+            {
+                chosen = Some(slot);
+            }
+        }
+        let slot = if owner >= SPEECH_OWNER_SHARED {
+            0
+        } else {
+            chosen.unwrap_or(0)
+        };
+        self.owner[slot as usize] = owner;
+        Self::channel(slot, lent)
+    }
+
+    fn mask(&self, owner: Option<u16>, lent: u8) -> u32 {
         let mut mask = 0;
-        for (holder, voice) in self.owner.iter_mut().zip([DIALOGUE_VOICE, lent]) {
-            if owner != SPEECH_FREE && *holder == owner {
-                *holder = SPEECH_FREE;
-                mask |= 1 << voice;
+        for slot in 0..=lent {
+            let held = self.owner[slot as usize];
+            if held != SPEECH_FREE && owner.is_none_or(|who| held == who) {
+                mask |= 1 << Self::channel(slot, lent);
             }
         }
         mask
+    }
+
+    fn release(&mut self, owner: u16, lent: u8) -> u32 {
+        let mask = self.mask(Some(owner), lent);
+        for held in &mut self.owner {
+            if *held == owner {
+                *held = SPEECH_FREE;
+            }
+        }
+        mask
+    }
+
+    fn take_effect(&mut self, cursor: u8, pool: u8, ended: u32) -> u8 {
+        let mut voice = cursor;
+        while voice != 0 {
+            let held = &mut self.owner[(pool - voice) as usize];
+            if *held == SPEECH_FREE || ended & (1 << voice) != 0 {
+                *held = SPEECH_FREE;
+                break;
+            }
+            voice = if voice + 1 == pool { 0 } else { voice + 1 };
+        }
+        self.keyed |= 1 << voice;
+        voice
     }
 }
 
@@ -498,7 +535,9 @@ fn authored_gain_milli(volume_percent: u8, packed_attenuation: u8, distance: i32
     (volume_percent.min(100) as i32 * (1_000 - loss).max(0) / 100) as u16
 }
 
-impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> Hsfx<N, HEALTH, SUIT, REF_WORDS> {
+impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize>
+    Hsfx<N, HEALTH, SUIT, REF_WORDS>
+{
     /// Empty state before the resident bank is uploaded.
     pub const fn new() -> Self {
         Self {
@@ -549,13 +588,8 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> H
     /// # Safety
     /// Serialize calls with all users of this bank and its SPU voice channels.
     pub unsafe fn stop_dialogue(&mut self) {
-        let lent = if self.speech.lent_busy() {
-            1 << (self.pool - 1)
-        } else {
-            0
-        };
-        self.silence(lent | 1 << DIALOGUE_VOICE);
-        self.speech.owner = [SPEECH_FREE; 2];
+        self.silence(self.speech.mask(None, self.pool - 1) | 1 << DIALOGUE_VOICE);
+        self.speech.owner.fill(SPEECH_FREE);
         self.voice_count = 0;
     }
 
@@ -576,11 +610,23 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> H
         self.speech_last
     }
 
-    /// Mute and release the speech voices in `mask` (the dialogue voice and
-    /// the borrowed one).
+    /// Stable index for lip sync and panning. Slot zero is dialogue.
+    /// Subsequent slots count down the unreserved one-shot pool.
+    #[must_use]
+    pub fn speech_slot(&self) -> usize {
+        self.pool.saturating_sub(self.speech_last) as usize
+    }
+
+    /// A returned effect channel must no longer follow an old speaker.
+    #[must_use]
+    pub fn speech_slot_active(&self, slot: usize) -> bool {
+        slot < self.pool as usize && self.speech.owner[slot] != SPEECH_FREE
+    }
+
+    /// Silence every channel owned by the selected speakers.
     #[inline(never)]
     unsafe fn silence(&self, mask: u32) {
-        for voice in [DIALOGUE_VOICE, self.pool - 1] {
+        for voice in 0..=DIALOGUE_VOICE {
             if mask >> voice & 1 != 0 {
                 Voice::new(voice).set_volume(Volume::SILENCE, Volume::SILENCE);
             }
@@ -592,15 +638,14 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> H
     /// line holds.
     #[inline(never)]
     fn next_pool_voice(&mut self) -> u8 {
-        let mut voice = self.next_voice;
-        if voice == self.pool - 1 {
-            if self.speech.lent_busy() && Voice::ended_voices() >> voice & 1 == 0 {
-                voice = 0;
-            } else {
-                self.speech.owner[1] = SPEECH_FREE;
-                self.speech.tail_keyed = true;
-            }
-        }
+        let ended = if self.next_voice != 0
+            && self.speech.owner[(self.pool - self.next_voice) as usize] != SPEECH_FREE
+        {
+            Voice::ended_voices()
+        } else {
+            0
+        };
+        let voice = self.speech.take_effect(self.next_voice, self.pool, ended);
         self.next_voice = if voice + 1 == self.pool { 0 } else { voice + 1 };
         voice
     }
@@ -798,7 +843,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> H
     #[inline(never)]
     unsafe fn upload_map<const REFERENCES: bool>(&mut self, spu: &mut Spu, pack: &[u8]) -> usize {
         // The previous map may changelevel in the middle of a sentence. Silence
-        // and stop both speech voices before DMA replaces their samples.
+        // and stop all speech voices before DMA replaces their samples.
         self.stop_dialogue();
         self.stop_map_loops();
         if pack.len() < 8 || &pack[0..4] != b"HSFX" || self.dialogue_base == 0 {
@@ -817,8 +862,13 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> H
             if REFERENCES && len == 0 {
                 let slot = off & 255;
                 let ticks = (off >> 8) as u16;
-                if off >> 24 != 0x80 || ticks == 0 || slot + 1 >= self.count
-                    || !self.shareable.get(slot / 32).is_some_and(|word| word & (1 << (slot % 32)) != 0)
+                if off >> 24 != 0x80
+                    || ticks == 0
+                    || slot + 1 >= self.count
+                    || self
+                        .shareable
+                        .get(slot / 32)
+                        .is_none_or(|word| word & (1 << (slot % 32)) == 0)
                 {
                     break;
                 }
@@ -978,6 +1028,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> H
             return 0;
         }
         let bytes = audio.adpcm_bytes();
+        let previous = self.speech.mask(Some(owner), self.pool - 1);
         let Some((voice, base)) = self.speech.stage(
             owner,
             Voice::ended_voices(),
@@ -989,7 +1040,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> H
         ) else {
             return 0;
         };
-        self.silence(1 << voice);
+        self.silence(previous | (1 << voice));
         let addr = SpuAddr::new(base);
         let tail = SpuAddr::new(base + bytes.len() as u32);
         if spu.upload_adpcm(addr, bytes).is_err() || spu.upload_adpcm(tail, parking_tail()).is_err()
@@ -1468,7 +1519,9 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> H
     }
 }
 
-impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> Default for Hsfx<N, HEALTH, SUIT, REF_WORDS> {
+impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize> Default
+    for Hsfx<N, HEALTH, SUIT, REF_WORDS>
+{
     fn default() -> Self {
         Self::new()
     }
@@ -1510,7 +1563,9 @@ mod tests {
         assert_eq!(pitched_rate(u32::from(u16::MAX), u8::MAX), 167_114);
         assert_eq!(pitched_rate(u32::MAX, 120), 176_400);
         assert_eq!(pitched_rate(88_200, 120), 105_840);
-        for rate in [8_000, 11_025, 16_000, 22_050, 44_100, 65_535, 88_200, 96_000] {
+        for rate in [
+            8_000, 11_025, 16_000, 22_050, 44_100, 65_535, 88_200, 96_000,
+        ] {
             assert_eq!(pitched_rate(rate, 100), rate);
         }
     }
@@ -1541,21 +1596,22 @@ mod tests {
         let mut s = SpeechVoices::new();
         let addresses = [0x1010, 0x1050, 0x1100, 0x1140];
         assert_eq!(s.stage(7, 0, 13, [0, 2], &addresses, 0x1050, 16), None);
-        assert_eq!(s.owner, [SPEECH_FREE; 2]);
-        let mut stage = |owner, ended, bytes| s.stage(owner, ended, 13, [0, 2], &addresses, 0x1010, bytes);
+        assert_eq!(s.owner, [SPEECH_FREE; VOICE_POOL as usize]);
+        let mut stage =
+            |owner, ended, bytes| s.stage(owner, ended, 13, [0, 2], &addresses, 0x1010, bytes);
         assert_eq!(stage(7, 0, 48), Some((15, 0x1010)));
         assert_eq!(stage(9, 0, 32), Some((13, 0x1100)));
         assert_eq!(stage(9, 0, 16), Some((13, 0x1100)));
         assert_eq!(stage(11, 0, 64), None);
         assert_eq!(stage(11, 0, 17), None);
-        assert_eq!(s.owner, [7, 9]);
+        assert_eq!(s.owner[..2], [7, 9]);
         assert_eq!(s.stage(11, 0, 13, [3, 2], &addresses, 0x1010, 16), None);
-        assert_eq!(s.owner, [7, 9]);
+        assert_eq!(s.owner[..2], [7, 9]);
         assert_eq!(
             s.stage(11, 0, 13, [0, 2], &addresses, 0x1010, 48),
             Some((15, 0x1010))
         );
-        assert_eq!(s.owner, [11, 9]);
+        assert_eq!(s.owner[..2], [11, 9]);
         assert_eq!(
             s.stage(9, 1 << 13, 13, [0, 2], &addresses, 0x1010, 16),
             Some((13, 0x1100))
@@ -1565,7 +1621,7 @@ mod tests {
     #[test]
     fn a_second_speaker_borrows_the_idle_pool_voice_and_cuts_only_its_own_line() {
         let mut speech = SpeechVoices::new();
-        speech.tail_keyed = true;
+        speech.keyed = 0x3fff;
         // Nothing playing: the first line takes the dialogue voice.
         assert_eq!(speech.claim(7, 0, 13), DIALOGUE_VOICE);
         // A second speaker borrows voice 13 once its one-shot has ended;
@@ -1602,6 +1658,45 @@ mod tests {
         assert_eq!(speech.claim(2, 1, 0), DIALOGUE_VOICE);
         assert!(!speech.lent_busy());
         assert_eq!(speech.release(SPEECH_FREE, 0), 0);
+    }
+
+    #[test]
+    fn resident_dialogue_uses_all_idle_channels_and_keeps_effects_alive() {
+        for pool in 1..=VOICE_POOL {
+            let mut s = SpeechVoices::new();
+            for owner in 0..pool {
+                let ch = s.claim(owner as u16, 0, pool - 1);
+                assert_eq!(ch, if owner == 0 { 15 } else { pool - owner });
+            }
+            for cursor in 0..pool {
+                assert_eq!(s.take_effect(cursor, pool, 0), 0);
+            }
+            assert_eq!(s.claim(99, 0, pool - 1), DIALOGUE_VOICE);
+            for owner in 1..pool {
+                assert_eq!(s.release(owner as u16, pool - 1), 1 << (pool - owner));
+            }
+        }
+    }
+
+    #[test]
+    fn active_effects_keep_their_voice_and_staged_replacement_is_atomic() {
+        let mut s = SpeechVoices::new();
+        assert_eq!(s.take_effect(13, 14, 0), 13);
+        assert_eq!(s.claim(1, 0, 13), 15);
+        assert_eq!(s.claim(2, 0, 13), 12);
+        assert_eq!(s.claim(3, 0, 13), 11);
+        assert_eq!(s.claim(2, 0, 13), 12);
+        let old = s.owner;
+        assert_eq!(s.stage(3, 0, 13, [0, 1], &[16, 32, 96], 16, 32), None);
+        assert_eq!(s.owner, old);
+        assert_eq!(
+            s.stage(3, 1 << 13, 13, [0, 1], &[16, 32, 96], 16, 32),
+            Some((13, 32))
+        );
+        assert_eq!(s.mask(Some(3), 13), 1 << 13);
+        assert_eq!(s.take_effect(11, 14, 0), 11);
+        assert_eq!(s.take_effect(12, 14, 1 << 12), 12);
+        assert_eq!(s.mask(Some(2), 13), 0);
     }
 
     #[test]
