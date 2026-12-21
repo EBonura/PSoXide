@@ -353,7 +353,11 @@ impl Adsr {
 /// A note's vibrato.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Vibrato {
+    /// Stepped every update.
     pub active: bool,
+    /// Not stepped, because the channel asks for no depth and both ramps have arrived: stepping would change nothing until the
+    /// channel's targets do ([`Sequencer::wake_vibrato`](crate::Sequencer)).
+    pub parked: bool,
     /// Driven by the game (a live note), not by a channel's targets.
     pub live: bool,
     pub time: u32,
@@ -371,6 +375,7 @@ pub(crate) struct Vibrato {
 impl Vibrato {
     pub const INIT: Self = Self {
         active: false,
+        parked: false,
         live: false,
         time: 0,
         depth: 0,
@@ -410,7 +415,6 @@ pub(crate) struct Note {
     pub pos: i32,
     pub adsr: Adsr,
     pub vib: Vibrato,
-    pub vib_freq_q16: u32,
     pub porta: Porta,
     /// Only sounding notes advance. A layer holds the parameters for a new glide.
     pub porta_cur: u16,
@@ -451,7 +455,6 @@ impl Note {
         pos: 0,
         adsr: Adsr::INIT,
         vib: Vibrato::INIT,
-        vib_freq_q16: 1 << 16,
         porta: Porta::OFF,
         porta_cur: 0,
         porta_freq_q16: 1 << 16,
@@ -507,6 +510,8 @@ pub(crate) struct Player {
     pub fade_scale_q15: u16,
     pub applied_fade_q15: u16,
     pub recalc_volume: bool,
+    /// A channel has [`Changes`] that `player_sound` has not applied yet.
+    pub dirty: bool,
     pub script_counter: u16,
     pub channels: [Channel; CHANNELS],
 }
@@ -556,6 +561,7 @@ impl Player {
             put!(fade_scale_q15 = 32768);
             put!(applied_fade_q15 = 32768);
             put!(recalc_volume = true);
+            put!(dirty = true);
             put!(script_counter = 0);
             for c in 0..CHANNELS {
                 addr_of_mut!((*slot).channels[c]).write(Channel::INIT);

@@ -324,7 +324,6 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         nt.reverb = reverb;
         nt.needs_key_on = true;
         nt.finished = false;
-        nt.vib_freq_q16 = 1 << 16;
         let cached = self.bank.and_then(|b| {
             let info = b.sample(ly_sample)?;
             Some((
@@ -345,6 +344,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             None => nt.sample = NONE16,
         }
         self.players[p].channels[c].changes.insert(Changes::LAYER);
+        self.players[p].dirty = true;
         let ly = &mut self.players[p].channels[c].layers[l];
         ly.props_need_init = true;
         ly.bit3 = true;
@@ -384,10 +384,9 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         };
         let (p, c, _) = unpack(o);
         let ch = &self.players[p].channels[c];
-        let nt = &mut self.notes[n];
-        nt.vib_freq_q16 = 1 << 16;
-        let v = &mut nt.vib;
+        let v = &mut self.notes[n].vib;
         v.active = true;
+        v.parked = false;
         v.time = 0;
         v.chan = ((p as u8) << 4) | c as u8;
         v.depth_timer = ch.vib_depth_delay;
@@ -405,6 +404,17 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         }) as u32
             * 256;
         v.delay = ch.vib_delay;
+    }
+
+    /// Step the parked vibrato of channel `c`'s notes again: its targets changed.
+    #[optimize(size)]
+    pub(crate) fn wake_vibrato(&mut self, p: usize, c: usize) {
+        for nt in &mut self.notes {
+            if nt.vib.parked && nt.vib.chan == ((p as u8) << 4) | c as u8 {
+                nt.vib.parked = false;
+                nt.vib.active = true;
+            }
+        }
     }
 
     #[optimize(size)]
@@ -431,6 +441,10 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             ramp(&mut v.rate, &mut v.rate_timer, rt, rd);
         }
         if v.depth == 0 {
+            if !live && dt == 0 && v.rate == rt && v.depth_timer == 0 && v.rate_timer == 0 {
+                v.active = false;
+                v.parked = true;
+            }
             return 1 << 16;
         }
         v.time = v.time.wrapping_add(v.rate >> 8);
@@ -595,12 +609,16 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             pl.applied_fade_q15 =
                 (((pl.fade_q24 >> 9) as u32 * pl.fade_scale_q15 as u32) >> 15) as u16;
         }
+        if !(recalc || self.players[p].dirty) {
+            return;
+        }
         for c in 0..CHANNELS {
             if self.players[p].channels[c].enabled {
                 self.channel_sound(p, c, recalc);
             }
         }
         self.players[p].recalc_volume = false;
+        self.players[p].dirty = false;
     }
 
     #[optimize(size)]
@@ -678,25 +696,23 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     #[inline(never)]
     #[optimize(size)]
     pub(crate) fn process_notes(&mut self, hw: &mut impl Hw) {
+        let (mono, master) = (hw.mono_output(), self.master_q12 as u32);
         for n in 0..N {
-            let (parent, phase, priority, live) = {
-                let nt = &self.notes[n];
-                (nt.parent, nt.phase, nt.priority, nt.live)
-            };
+            let parent = self.notes[n].parent;
             if parent != NO_OWNER {
                 let (p, c, l) = unpack(parent);
+                let phase = self.notes[n].phase;
                 let pl = &self.players[p];
                 let ch = &pl.channels[c];
                 let ly = &ch.layers[l];
-                let (ly_note, ly_enabled) = (ly.note, ly.enabled);
-                let layer_gone = ly_note != n as u8 && phase == 0;
+                let layer_gone = phase == 0 && ly.note != n as u8;
                 if layer_gone {
                     let nt = &mut self.notes[n];
                     nt.adsr.want_release = true;
                     nt.adsr.fade_out = FAST_RELEASE_Q24;
                     nt.priority = 1;
                     nt.phase = 2;
-                } else if (!ly_enabled && phase == 0 && priority >= 1)
+                } else if (phase == 0 && !ly.enabled && self.notes[n].priority >= 1)
                     || (pl.muted && ch.mute_behavior & MUTE_STOP_NOTES != 0)
                 {
                     self.note_release(parent);
@@ -705,83 +721,78 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     self.notes[n].priority = 1;
                     self.notes[n].phase = 2;
                 }
-            } else if phase == 0 && !live {
+            } else if self.notes[n].phase == 0 && !self.notes[n].live {
                 continue;
             }
             if self.notes[n].priority == 0 {
                 continue;
             }
-            let (parent, phase, finished, disabled, wanted) = {
-                let nt = &self.notes[n];
-                (
-                    nt.parent,
-                    nt.phase,
-                    nt.finished,
-                    nt.adsr.state == EnvState::Disabled,
-                    nt.wanted,
-                )
-            };
-            if disabled || finished {
-                // A disabled attack still belongs to its parent. Only a
-                // release or a finished sample can transfer to a new layer.
-                let transfer = wanted != NO_OWNER && (phase >= 1 || finished);
-                if !transfer && parent != NO_OWNER {
-                    let (p, c, l) = unpack(parent);
-                    self.players[p].channels[c].layers[l].bit1 = true;
-                }
-                self.note_disable(n, hw);
-                if !transfer {
-                    self.notes[n].list = NoteList::Disabled;
-                    continue;
-                }
-                let (wp, wc, wl) = unpack(wanted);
-                if !self.players[wp].channels[wc].layers[wl].alloc {
-                    self.notes[n].list = NoteList::Disabled;
-                    self.notes[n].wanted = NO_OWNER;
-                    continue;
-                }
-                self.init_for_layer(n, wanted);
-                self.vibrato_init(n);
-                self.notes[n].porta = self.players[wp].channels[wc].layers[wl].porta;
-                self.notes[n].porta_cur = 0;
-                self.notes[n].porta_freq_q16 = 1 << 16;
-                self.notes[n].list = NoteList::Active;
-                self.move_back(n);
-                self.notes[n].wanted = NO_OWNER;
+            if (self.notes[n].adsr.state == EnvState::Disabled || self.notes[n].finished)
+                && !self.next_owner(n, hw)
+            {
+                continue;
             }
-            self.drive_voice(n, hw);
+            self.drive_voice(n, hw, mono, master);
         }
     }
 
-    /// Envelope, vibrato, portamento and the register writes for one note.
+    /// The note is over: free its voice, or give it to the layer that waits for it. Returns
+    /// whether a new note starts on it.
     #[optimize(size)]
-    fn drive_voice(&mut self, n: usize, hw: &mut impl Hw) {
+    fn next_owner(&mut self, n: usize, hw: &mut impl Hw) -> bool {
+        let (parent, phase, finished, wanted) = {
+            let nt = &self.notes[n];
+            (nt.parent, nt.phase, nt.finished, nt.wanted)
+        };
+        // A disabled attack still belongs to its parent. Only a
+        // release or a finished sample can transfer to a new layer.
+        let transfer = wanted != NO_OWNER && (phase >= 1 || finished);
+        if !transfer && parent != NO_OWNER {
+            let (p, c, l) = unpack(parent);
+            self.players[p].channels[c].layers[l].bit1 = true;
+        }
+        self.note_disable(n, hw);
+        if !transfer {
+            self.notes[n].list = NoteList::Disabled;
+            return false;
+        }
+        let (wp, wc, wl) = unpack(wanted);
+        if !self.players[wp].channels[wc].layers[wl].alloc {
+            self.notes[n].list = NoteList::Disabled;
+            self.notes[n].wanted = NO_OWNER;
+            return false;
+        }
+        self.init_for_layer(n, wanted);
+        self.vibrato_init(n);
+        self.notes[n].porta = self.players[wp].channels[wc].layers[wl].porta;
+        self.notes[n].porta_cur = 0;
+        self.notes[n].porta_freq_q16 = 1 << 16;
+        self.notes[n].list = NoteList::Active;
+        self.move_back(n);
+        self.notes[n].wanted = NO_OWNER;
+        true
+    }
+
+    /// Envelope, vibrato, portamento and the register writes for one note. Main RAM has no data
+    /// cache, so the steady path (a keyed note whose registers may move) reads each field once.
+    #[optimize(size)]
+    fn drive_voice(&mut self, n: usize, hw: &mut impl Hw, mono: bool, master: u32) {
         let env = self.adsr_update(n) as u32;
         if self.notes[n].porta.mode != 0 {
             let f = self.porta_scale(n);
             self.notes[n].porta_freq_q16 = f;
         }
-        if self.notes[n].vib.active {
-            let f = self.vibrato_scale(n);
-            self.notes[n].vib_freq_q16 = f;
-        }
-        let (phase, live, parent, tuned_sample, needs_key_on, vib_freq, porta_freq) = {
-            let nt = &self.notes[n];
-            (
-                nt.phase,
-                nt.live,
-                nt.parent,
-                nt.sample,
-                nt.needs_key_on,
-                nt.vib_freq_q16,
-                nt.porta_freq_q16,
-            )
+        let vib_freq = if self.notes[n].vib.active {
+            self.vibrato_scale(n)
+        } else {
+            1 << 16
         };
-        let (mut freq, mut vel, pan) = if phase >= 1 || live {
-            let nt = &self.notes[n];
+        let nt = &self.notes[n];
+        let porta_freq = nt.porta_freq_q16;
+        let (mut freq, mut vel, pan) = if nt.phase >= 1 || nt.live {
             (nt.saved_freq_q16, nt.saved_vel_q15 as u32, nt.saved_pan)
         } else {
-            let (p, c, l) = unpack(parent);
+            let (p, c, l) = unpack(nt.parent);
             let ch = &self.players[p].channels[c];
             let ly = &ch.layers[l];
             if self.players[p].muted && ch.mute_behavior & MUTE_SILENCE != 0 {
@@ -800,7 +811,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         vel = mul_q15(vel, (env >> 9).min(32768));
         // Use the source sequencer's mono gain (0.707 rounded to Q15).
         // Folding the channels after pan would attenuate hard-panned notes.
-        let (l15, r15) = if hw.mono_output() {
+        let (l15, r15) = if mono {
             let center = mul_q15(vel, 23_167);
             (center, center)
         } else {
@@ -812,29 +823,26 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         };
         let to_spu = |v: u32| -> i16 {
             let s = (v * SPU_FULL) >> 15;
-            ((s * self.master_q12 as u32) >> 12).min(SPU_FULL) as i16
+            ((s * master) >> 12).min(SPU_FULL) as i16
         };
         let (lv, rv) = (to_spu(l15), to_spu(r15));
         let pitch = (freq >> 4).clamp(1, 0xffff) as u16;
-        let voice = self.voice_of[n];
-        if tuned_sample == NONE16 {
-            return;
-        }
-        if needs_key_on {
-            let (addr, rate, blocks, looped) = {
-                let nt = &self.notes[n];
-                (
-                    nt.sample_addr,
-                    nt.sample_rate,
-                    nt.sample_blocks,
-                    nt.sample_looped,
-                )
-            };
-            let sample = Sample::resident(SpuAddr::new(addr), rate as u32, blocks as u32);
+        let ntm = &mut self.notes[n];
+        if ntm.needs_key_on {
+            // a layer whose instrument has no sample holds a silent note
+            if ntm.sample == NONE16 {
+                return;
+            }
+            let voice = self.voice_of[n];
+            let (blocks, looped) = (ntm.sample_blocks, ntm.sample_looped);
+            let sample = Sample::resident(
+                SpuAddr::new(ntm.sample_addr),
+                ntm.sample_rate as u32,
+                blocks as u32,
+            );
             hw.configure(voice, &sample, looped, pitch);
             hw.set_volume(voice, lv, rv);
             hw.key_on(1 << voice);
-            let ntm = &mut self.notes[n];
             ntm.needs_key_on = false;
             ntm.keyed = true;
             ntm.last_l = lv;
@@ -847,17 +855,16 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             };
             return;
         }
-        let ntm = &mut self.notes[n];
         if !ntm.keyed {
             return;
         }
         if (lv, rv) != (ntm.last_l, ntm.last_r) {
-            hw.set_volume(voice, lv, rv);
+            hw.set_volume(self.voice_of[n], lv, rv);
             ntm.last_l = lv;
             ntm.last_r = rv;
         }
         if pitch != ntm.last_pitch {
-            hw.set_pitch(voice, pitch);
+            hw.set_pitch(self.voice_of[n], pitch);
             ntm.last_pitch = pitch;
         }
         if ntm.remaining_q8 != u32::MAX {
