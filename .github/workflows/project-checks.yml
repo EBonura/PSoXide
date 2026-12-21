@@ -1,9 +1,9 @@
 name: PSoXide pipeline tests
 on:
   push:
-    paths: ['.github/actions/verify/**', '.github/workflows/project-checks.yml']
+    paths: ['.github/actions/itch-publish/**', '.github/actions/verify/**', '.github/workflows/project-checks.yml']
   pull_request:
-    paths: ['.github/actions/verify/**', '.github/workflows/project-checks.yml']
+    paths: ['.github/actions/itch-publish/**', '.github/actions/verify/**', '.github/workflows/project-checks.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,3 +23,4 @@ jobs:
           cargo +stable test --locked
           cargo +stable clippy --locked --all-targets -- -D warnings
           bash test-package.sh
+          bash ../itch-publish/tests/test.sh

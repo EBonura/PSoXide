@@ -4,9 +4,9 @@ on:
     - cron: '23 2 * * *'
   workflow_dispatch:
   push:
-    paths-ignore: ['website/**', '.github/workflows/website.yml', '.github/actions/verify/**', '.github/workflows/project-checks.yml']
+    paths-ignore: ['website/**', '.github/workflows/website.yml', '.github/actions/verify/**', '.github/actions/itch-publish/**', '.github/workflows/project-checks.yml']
   pull_request:
-    paths-ignore: ['website/**', '.github/workflows/website.yml', '.github/actions/verify/**', '.github/workflows/project-checks.yml']
+    paths-ignore: ['website/**', '.github/workflows/website.yml', '.github/actions/verify/**', '.github/actions/itch-publish/**', '.github/workflows/project-checks.yml']
 # Supersede all checks for a stale branch or PR revision together. Keep
 # separate groups for pushes, pull requests and every tagged release run.
 concurrency:
