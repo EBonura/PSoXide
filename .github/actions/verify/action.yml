@@ -1,0 +1,34 @@
+name: PSoXide project checks
+description: Validate SDK pins, builds and test baselines before project tests or delivery
+inputs:
+  mode:
+    description: Require the test manifest and baseline (test), validate a component pin (component) or a single-track disc (package)
+    default: test
+  path:
+    description: Checkout path relative to the workflow workspace
+    default: .
+runs:
+  using: composite
+  steps:
+    - name: Validate the pinned inputs and test plan
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        CHECK_MODE: ${{ inputs.mode }}
+        CHECK_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        root=$(realpath -e "$GITHUB_WORKSPACE/$CHECK_PATH")
+        [[ "$root/" == "$GITHUB_WORKSPACE/"* ]]
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/psoxide-ci"
+        cargo +stable run --locked --quiet -- "$root" "$GITHUB_REPOSITORY" "$CHECK_MODE" | tee "$RUNNER_TEMP/psx-check.txt"
+        cat "$RUNNER_TEMP/psx-check.txt" >> "$GITHUB_STEP_SUMMARY"
+        printf '\nChecked commit `%s` on %s.\n' "$GITHUB_SHA" "$GITHUB_EVENT_NAME" >> "$GITHUB_STEP_SUMMARY"
+    - name: Check the reviewed single-track release directory
+      if: inputs.mode == 'package'
+      shell: bash
+      env:
+        CHECK_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        bash "$GITHUB_ACTION_PATH/package.sh" "$GITHUB_WORKSPACE/$CHECK_PATH" | tee -a "$GITHUB_STEP_SUMMARY"
