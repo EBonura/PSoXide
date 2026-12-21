@@ -444,6 +444,49 @@ fn play(code: &mut Vec<u8>, voices: u32, updates: usize) -> (Recorder<512>, Vec<
     (hw, at)
 }
 
+/// A channel selects a (note, velocity) pair by pointer, then writes both
+/// bytes into the layer before starting it. Changing the pointer after B4
+/// must not change the table. B6 indexes relative to its base with a signed byte.
+fn table_note(pointer: u16, first: i8, second: i8) -> Vec<u8> {
+    let mut seq = SEQ_HEAD.to_vec();
+    seq.extend_from_slice(&[0xfd, 0x7f, 0xff]);
+    let mut chan = vec![
+        0xc4, 0xc1, 0, 0xdf, 127, 0xdd, 64, // instrument, volume and pan
+        0xce, 0, 0, 0xb4, 0xce, 0, 0, // take a snapshot of the pointer
+    ];
+    chan[8..10].copy_from_slice(&pointer.to_be_bytes());
+    let layer_at = (seq.len() + chan.len() + 2 * 7 + 6) as u16;
+    for (index, dst) in [(first, layer_at), (second, layer_at + 2)] {
+        chan.extend_from_slice(&[0xcc, index as u8, 0xb6, 0xc7, 0]);
+        chan.extend_from_slice(&dst.to_be_bytes());
+    }
+    chan.extend_from_slice(&[0x88, 0xdd, 0xdd, 0xfd, 0x7f, 0xff]);
+    song(&layout(&seq, &chan, &[0, 0x30, 0, 0, 0xff, 0x1b, 93]))
+}
+
+#[test]
+fn channel_pointer_table_supplies_note_and_velocity() {
+    let mut reference =
+        song_with_channel(&[0xc1, 0, 0xdf, 127, 0xdd, 64], &[0x1b, 0x30, 93, 0, 0xff]);
+    let (expected, _) = play(&mut reference, 15, 10);
+    let start = (SEQ_HEAD.len() + 3 + 14 + 2 * 7 + 6 + 5) as u16;
+    for (pointer, a, b) in [(start, 0, 1), (start + 1, -1, 0)] {
+        let (played, starts) = play(&mut table_note(pointer, a, b), 15, 10);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(pitches(&played), pitches(&expected));
+        assert_eq!(volumes(&played), volumes(&expected));
+        assert!(volumes(&played).iter().any(|&(l, r)| l > 0 && r > 0));
+    }
+}
+
+#[test]
+fn missing_channel_table_bytes_read_as_zero() {
+    for (pointer, index) in [(0, -1), (u16::MAX, 1)] {
+        let (hw, _) = play(&mut table_note(pointer, index, index), 15, 10);
+        assert!(volumes(&hw).iter().all(|&(l, r)| l == 0 && r == 0));
+    }
+}
+
 #[test]
 fn channel_volume_is_squared() {
     // Full volume against half volume: the original squares the channel
