@@ -30,7 +30,7 @@ const SLOT_BYTES: usize = 228;
 /// small blocks (the 2,280 B list, the camera and streamer lists), the flood planner's lists and
 /// the first frames' scratch lists. Measured from the guest's heap (every allocation logged, and
 /// the `ReuseHeap` bump pointer read from a RAM dump after a walk or a duel): grid-dungeon's
-/// peak is the need less 128 B, rib-room-h's (ten rooms) the need less 1.7 KB, so no per-room
+/// peak was 128 B below the contemporary estimate, rib-room-h's about 1.7 KB below. No per-room
 /// term is left (test `the_need_covers_the_measured_heap_peak`).
 const FIXED_BYTES: usize = 5_504;
 /// Bytes each grid material takes in the uploaded-material list (`grid_materials::bind_uploaded`).
@@ -619,22 +619,32 @@ mod tests {
     /// refused for heap it does not use.
     #[test]
     fn the_need_covers_the_measured_heap_peak() {
-        for (name, peak) in [("rib-room-h", 51_964usize), ("grid-dungeon", 14_340)] {
+        // The dumps in 0e6f36c26 predate removal of GridRenderer::stamp
+        // in 11f00bc8f. Reconstruct the working_bytes() of that renderer
+        // for the comparison only. It counted one u16 per vertex, before
+        // allocator rounding. Pin the measured geometry so a changed level
+        // cannot silently move this baseline.
+        for (name, peak, vertices) in [
+            ("rib-room-h", 51_964usize, 2_198usize),
+            ("grid-dungeon", 14_340, 285),
+        ] {
             let dir = crate::projects_dir().join(name);
             let project = ProjectDocument::load_from_path(dir.join("project.ron"))
                 .expect("the project loads");
             let (package, report) = super::super::build_package(&project, &dir);
             assert!(report.is_ok(), "{name}: {:?}", report.error_messages());
-            let budget = plan(&package.expect("a package")).expect("a grid world");
+            let package = package.expect("a package");
+            let level = LevelView::parse(&package.world_geometry.core).expect("a grid world");
+            assert_eq!(usize::from(level.maxima().vertices), vertices, "{name}");
+            let budget = plan(&package).expect("a grid world");
+            let measured_build_need = budget.need() + vertices * size_of::<u16>();
             assert!(
-                budget.need() >= peak,
-                "{name}: need {} under the peak {peak}",
-                budget.need()
+                measured_build_need >= peak,
+                "{name}: need {measured_build_need} under the peak {peak}"
             );
             assert!(
-                budget.need() <= peak + 2048,
-                "{name}: need {} more than 2 KiB over the peak {peak}",
-                budget.need()
+                measured_build_need <= peak + 2048,
+                "{name}: need {measured_build_need} more than 2 KiB over the peak {peak}"
             );
         }
     }
