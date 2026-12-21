@@ -165,7 +165,42 @@ fn core_references() {
     }
 }
 
+// A room can share immutable sounds on both sides of each 32-slot boundary.
+// Loading another profile must also remove eligibility for a former one-shot.
+fn shared_profile_reload() {
+    const SLOTS: usize = 91;
+    const WORDS: usize = SLOTS.div_ceil(32);
+    let mut sounds: Vec<_> = (0..SLOTS).map(|i| audio(8000 + i as u32, 1)).collect();
+    let slots = [23usize, 31, 32, 36, 63, 64, 68, 89];
+    let mut room = bank(&vec![Vec::new(); slots.len()]);
+    for (i, &slot) in slots.iter().enumerate() {
+        let tag = 0x8000_0000 | (((i + 1) as u32) << 8) | slot as u32;
+        room[8 + i * 8..12 + i * 8].copy_from_slice(&tag.to_le_bytes());
+    }
+    let mut state = shared::Hsfx::<SLOTS, 47, 48, WORDS>::new();
+    // SAFETY: the scratch driver records all uploads on this thread.
+    unsafe {
+        let mut spu = spu::Spu::bare();
+        for (flag, prefix) in [(1, slots.len()), (3, 6), (1, slots.len())] {
+            sounds[68][33] = flag;
+            assert_eq!(state.init_from_compact_pack(&mut spu, &bank(&sounds)), SLOTS);
+            let core = state.snapshot();
+            take();
+            assert_eq!(state.load_compact_dialogue_pack(&mut spu, &room), prefix);
+            assert!(!take().iter().any(|op| matches!(op, Op::Upload(..))));
+            for (i, &slot) in slots[..prefix].iter().enumerate() {
+                assert_eq!(state.voice_ticks(i as u8), i as u16 + 1);
+                assert_eq!(
+                    state.sample_for_test(i as u8),
+                    Some((core[slot] as u32, 8000 + slot as u32))
+                );
+            }
+        }
+    }
+}
+
 fn main(){
+ shared_profile_reload();
  core_references();
  silent_slots();
  speech_registers();
