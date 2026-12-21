@@ -211,8 +211,8 @@ impl MapLoops {
 /// GoldSrc gives every entity its own CHAN_VOICE: a scanner, a scream and a
 /// scripted line play together, and an entity that speaks again cuts only its
 /// own line. Resident samples can borrow any idle pool voice except zero,
-/// which stays available for one-shots. Streamed lines have only two upload
-/// windows, so they must stay on dialogue and the first borrowed voice.
+/// which stays available for one-shots. Streamed lines share two upload
+/// windows. Each owns its ADPCM and a parking block until ENDX or replacement.
 #[derive(Clone, Copy)]
 struct SpeechVoices {
     // Slot zero is dialogue. The other slots count down from the pool tail.
@@ -220,6 +220,9 @@ struct SpeechVoices {
     // A one-shot remains protected until ENDX. Before the first key-on
     // a voice is available even though ENDX is still clear.
     keyed: u16,
+    // Half-open SPU ranges in 16-byte ADPCM blocks, indexed by hardware voice minus one.
+    // Voice zero always remains available to the rotating one-shot pool.
+    uploads: [(u16, u16); VOICE_POOL as usize],
 }
 
 impl SpeechVoices {
@@ -238,30 +241,69 @@ impl SpeechVoices {
         if owner == SPEECH_FREE || bytes == 0 || !bytes.is_multiple_of(16) {
             return None;
         }
+        // Both named slots must have a known upper bound. An alias in the
+        // core bank may follow a slot but is never a writable reservation.
+        if slots[0].max(slots[1]) as usize + 1 >= addresses.len() {
+            return None;
+        }
+        let need = u32::try_from(bytes)
+            .ok()?
+            .checked_add(SAMPLE_TAIL.len() as u32)?;
         let mut next = *self;
-        let voice = next.claim_with_limit(owner, ended, lent, lent.min(1));
-        let index = usize::from(slots[usize::from(voice != DIALOGUE_VOICE)]);
-        // Bound each reservation by the next resident sample, including
-        // the parking block. The last entry has no such bound.
-        let base = *addresses.get(index)?;
-        // A compact map may name a read-only core one-shot in either
-        // staging position. Never upload a streamed line over that sample.
-        if base < dialogue_base {
-            return None;
+        let extra = self.uploads.iter().any(|&(_, end)| end != 0);
+        let limit = if extra { lent } else { lent.min(1) };
+        let mut voice = next.claim_with_limit(owner, ended, lent, limit);
+        let mut region = usize::from(voice != DIALOGUE_VOICE);
+        loop {
+            let index = usize::from(slots[region]);
+            let base = addresses[index];
+            let end = addresses[index + 1];
+            if base < dialogue_base || end > 512 * 1024 || base & 15 != 0 {
+                return None;
+            }
+            if let Some(at) = next.first_fit(base, end, need) {
+                next.uploads[voice as usize - 1] = ((at / 16) as u16, ((at + need) / 16) as u16);
+                *self = next;
+                return Some((voice, at));
+            }
+            // The borrowed channel has no usable tail. Preserve the old
+            // dialogue-channel fallback when both reserved slots were busy.
+            if voice == DIALOGUE_VOICE || voice == lent || slots[0] == slots[1] {
+                return None;
+            }
+            if region == 1 {
+                // A third speaker can still fit after a short first line.
+                region = 0;
+            } else {
+                next = *self;
+                voice = next.claim_with_limit(owner, ended, lent, 0);
+            }
         }
-        let end = *addresses.get(index + 1)?;
-        let available = end.checked_sub(base)? as usize;
-        if bytes.checked_add(SAMPLE_TAIL.len())? > available {
-            return None;
+    }
+
+    // Each pass skips at least one distinct live allocation. The search is
+    // bounded by the voice count, regardless of the size of the samples.
+    fn first_fit(&self, mut base: u32, end: u32, need: u32) -> Option<u32> {
+        while base.checked_add(need)? <= end {
+            let mut after = base;
+            for &(lo, hi) in &self.uploads {
+                if u32::from(lo) * 16 < base + need {
+                    after = after.max(u32::from(hi) * 16);
+                }
+            }
+            if after == base {
+                return Some(base);
+            }
+            base = after;
         }
-        *self = next;
-        Some((voice, base))
+        None
     }
 
     const fn new() -> Self {
         Self {
             owner: [SPEECH_FREE; VOICE_POOL as usize],
             keyed: 0,
+            uploads: [(0, 0); VOICE_POOL as usize],
         }
     }
 
@@ -288,11 +330,14 @@ impl SpeechVoices {
         for slot in 0..=lent {
             let voice = Self::channel(slot, lent);
             let held = &mut self.owner[slot as usize];
+            if ended & (1 << voice) != 0 || *held == owner {
+                self.uploads[voice as usize - 1] = (0, 0);
+            }
             if ended & (1 << voice) != 0 {
                 *held = SPEECH_FREE;
             }
             if *held == owner {
-                // A streamed replacement can only use the two upload windows.
+                // A new line silences the same owner on any previous channel.
                 *held = SPEECH_FREE;
                 if slot <= last {
                     chosen = Some(slot);
@@ -312,7 +357,9 @@ impl SpeechVoices {
             chosen.unwrap_or(0)
         };
         self.owner[slot as usize] = owner;
-        Self::channel(slot, lent)
+        let voice = Self::channel(slot, lent);
+        self.uploads[voice as usize - 1] = (0, 0);
+        voice
     }
 
     fn mask(&self, owner: Option<u16>, lent: u8) -> u32 {
@@ -328,8 +375,9 @@ impl SpeechVoices {
 
     fn release(&mut self, owner: u16, lent: u8) -> u32 {
         let mask = self.mask(Some(owner), lent);
-        for held in &mut self.owner {
+        for (slot, held) in self.owner.iter_mut().enumerate().take(lent as usize + 1) {
             if *held == owner {
+                self.uploads[Self::channel(slot as u8, lent) as usize - 1] = (0, 0);
                 *held = SPEECH_FREE;
             }
         }
@@ -341,6 +389,7 @@ impl SpeechVoices {
         while voice != 0 {
             let held = &mut self.owner[(pool - voice) as usize];
             if *held == SPEECH_FREE || ended & (1 << voice) != 0 {
+                self.uploads[voice as usize - 1] = (0, 0);
                 *held = SPEECH_FREE;
                 break;
             }
@@ -590,6 +639,7 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize>
     pub unsafe fn stop_dialogue(&mut self) {
         self.silence(self.speech.mask(None, self.pool - 1) | 1 << DIALOGUE_VOICE);
         self.speech.owner.fill(SPEECH_FREE);
+        self.speech.uploads.fill((0, 0));
         self.voice_count = 0;
     }
 
@@ -1004,8 +1054,8 @@ impl<const N: usize, const HEALTH: u8, const SUIT: u8, const REF_WORDS: usize>
         self.speak(i, gain, owner)
     }
 
-    /// Upload a room-backed line into the slot belonging to its claimed
-    /// speech channel. Returns the duration in 20 Hz ticks, or zero on failure.
+    /// Upload a room-backed line into space reserved for staged speech.
+    /// Returns the duration in 20 Hz ticks, or zero on failure.
     /// The two slot IDs name reserved entries in the loaded dialogue pack.
     ///
     /// # Safety
@@ -1675,6 +1725,75 @@ mod tests {
             for owner in 1..pool {
                 assert_eq!(s.release(owner as u16, pool - 1), 1 << (pool - owner));
             }
+        }
+    }
+
+    #[test]
+    fn pa_and_two_attacks_keep_distinct_samples_and_parking_blocks() {
+        // c1a1f: the second attack begins six ticks after the first,
+        // while both the PA and the first attack are still audible.
+        let mut s = SpeechVoices::new();
+        let a = [195504, 215600, 235696];
+        assert_eq!(
+            s.stage(172, 0, 13, [0, 1], &a, a[0], 20080),
+            Some((15, a[0]))
+        );
+        assert_eq!(
+            s.stage(173, 0, 13, [0, 1], &a, a[0], 3360),
+            Some((13, a[1]))
+        );
+        assert_eq!(
+            s.stage(174, 0, 13, [0, 1], &a, a[0], 3360),
+            Some((12, a[1] + 3376))
+        );
+        assert_eq!(s.owner[..3], [172, 173, 174]);
+        assert_eq!(
+            s.stage(175, 1 << 13, 13, [0, 1], &a, a[0], 3360),
+            Some((13, a[1]))
+        );
+        assert_eq!(s.owner[..3], [172, 175, 174]);
+        assert_eq!(s.release(174, 13), 1 << 12);
+        assert_eq!(
+            s.stage(176, 0, 13, [0, 1], &a, a[0], 3360),
+            Some((12, a[1] + 3376))
+        );
+        assert_eq!(s.claim(176, 0, 13), 12);
+        assert_eq!(
+            s.stage(177, 0, 13, [0, 1], &a, a[0], 3360),
+            Some((11, a[1] + 3376))
+        );
+    }
+
+    #[test]
+    fn full_second_slot_borrows_free_space_behind_dialogue() {
+        let mut s = SpeechVoices::new();
+        let a = [0x2000, 0x2080, 0x2100];
+        assert_eq!(s.stage(1, 0, 13, [0, 1], &a, a[0], 16), Some((15, a[0])));
+        assert_eq!(s.stage(2, 0, 13, [0, 1], &a, a[0], 112), Some((13, a[1])));
+        assert_eq!(
+            s.stage(3, 0, 13, [0, 1], &a, a[0], 80),
+            Some((12, a[0] + 32))
+        );
+        assert_eq!(s.stage(4, 0, 13, [0, 1], &a, a[0], 32), None);
+        assert_eq!(s.owner[..3], [1, 2, 3]);
+        assert_eq!(s.stage(4, 0, 13, [0, 1], &a, a[0], 16), Some((15, a[0])));
+        assert_eq!(s.owner[..3], [4, 2, 3]);
+    }
+
+    #[test]
+    fn staged_rejects_unbounded_uploads_without_mutating_live_voices() {
+        let mut s = SpeechVoices::new();
+        let a = [0x2000, 0x2020, 0x2100];
+        assert_eq!(s.stage(7, 0, 13, [0, 1], &a, a[0], 16), Some((15, a[0])));
+        let before = s;
+        for bad in [
+            [0x2000, 0x2021, 0x2100],
+            [0x2000, 0x2020, 524304],
+            [0x2000, 0x2020, 0x2010],
+        ] {
+            assert_eq!(s.stage(8, 0, 13, [0, 1], &bad, a[0], 16), None);
+            assert_eq!(s.owner, before.owner);
+            assert_eq!(s.uploads, before.uploads);
         }
     }
 
