@@ -24,7 +24,9 @@ mod legacy {
             if count == 0 {
                 0
             } else {
-                (tenth as usize / 2) % count
+                // Half-Life uses 20 animation units per second, two per frame.
+                let phase = (usize::from(tenth) * 2) % (count * 2);
+                phase / 2
             }
         }
         pub fn tex_anim_set(id: usize, a: u8, b: u8) -> bool {
@@ -72,7 +74,17 @@ fn old_lookup(
 }
 
 #[test]
-fn texture_driver_matches_frozen_source_over_entire_simulation_clock() {
+fn half_life_frames_advance_every_second_simulation_tick() {
+    let expected = [0, 0, 1, 1, 2, 2, 0, 0, 1, 1];
+    for (tick, want) in expected.into_iter().enumerate() {
+        assert_eq!(animation::frame_index((tick >> 1) as u16, 3), want);
+    }
+    assert_eq!(animation::frame_index(u16::MAX, 0), 0);
+    assert_eq!(animation::frame_index(u16::MAX, 10), 5);
+}
+
+#[test]
+fn texture_driver_matches_frozen_traversal_at_half_life_rate_over_entire_clock() {
     let configurations: &[&[(&[u8], &[u8])]] = &[
         &[],
         &[(&[], &[])],

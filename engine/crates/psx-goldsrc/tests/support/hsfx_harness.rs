@@ -93,7 +93,116 @@ fn speech_registers() {
     }
 }
 
+fn silent_slots() {
+    let mut m = audio(5000, 1);
+    m[33] = 1;
+    assert!(shared::is_silent_marker(&m));
+    for i in 0..48 {
+        let mut changed = m.clone();
+        changed[i] ^= 1;
+        assert!(!shared::is_silent_marker(&changed));
+    }
+    let mut other = m.clone();
+    other[47] = 1;
+    let pack = bank(&[m.clone(), other, m.clone(), m.clone()]);
+    let mut state = shared::Hsfx::<4, 1, 2>::new();
+    let uploads = || take().into_iter().filter_map(|op| match op {
+        Op::Upload(addr, bytes) => Some((addr, bytes)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    // SAFETY: the harness owns this SPU. Core and dialogue are serialized.
+    unsafe {
+        let mut spu = spu::Spu::bare();
+        take();
+        assert_eq!(state.init_from_pack(&mut spu, &pack), 4);
+        let normal = uploads();
+        assert_eq!(normal.len(), 8);
+        assert_eq!(state.init_from_compact_pack(&mut spu, &pack), 4);
+        let packed = uploads();
+        assert_eq!(packed, normal[..6]);
+        let ids = state.snapshot();
+        assert_eq!(&ids[..4], &[0x1010, 0x1030, 0x1010, 0x1050]);
+        assert_eq!(&ids[4..8], &[5000; 4]);
+        assert_eq!(ids[8], 4);
+        assert_eq!(state.load_dialogue_pack(&mut spu, &pack), 4);
+        let dialogue = uploads();
+        assert_eq!(dialogue.len(), 8);
+        assert_eq!(dialogue[0].0, 0x1010 + 3 * 32);
+        let fresh = bank(&[audio(22050, 3), m.clone(), m.clone(), m]);
+        assert_eq!(state.init_from_compact_pack(&mut spu, &fresh), 4);
+        let reloaded = uploads();
+        assert_eq!(reloaded.len(), 6);
+        assert_eq!(reloaded[2].0, 0x1010 + 64);
+        assert_eq!(&state.snapshot()[..4], &[0x1010, 0x1050, 0x1050, 0x1070]);
+    }
+}
+
+fn core_references() {
+    let mut looping = audio(22050, 1);
+    looping[33] = 3;
+    let core = bank(&[audio(11025, 2), looping, audio(16000, 1)]);
+    let mut pack = bank(&[audio(22050, 1), vec![], audio(8000, 1)]);
+    let mut state = shared::Hsfx::<3, 1, 2, 1>::new();
+    // SAFETY: one scratch driver, and no concurrent users.
+    unsafe {
+        let mut spu = spu::Spu::bare();
+        assert_eq!(state.init_from_compact_pack(&mut spu, &core), 3);
+        for tag in [0x80000101u32, 0x80000102, 0x80000103, 0x81000100, 0x80000000, 0] {
+            pack[16..20].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(state.load_compact_dialogue_pack(&mut spu, &pack), 1);
+        }
+        pack[16..20].copy_from_slice(&0x80000100u32.to_le_bytes());
+        assert_eq!(state.load_dialogue_pack(&mut spu, &pack), 1);
+        take();
+        assert_eq!(state.load_compact_dialogue_pack(&mut spu, &pack), 3);
+        let writes: Vec<_> = take().into_iter().filter_map(|op| match op {
+            Op::Upload(addr, _) => Some(addr), _ => None,
+        }).collect();
+        assert_eq!(writes, [0x1080, 0x1090, 0x10a0, 0x10b0]);
+        assert_eq!(state.voice_ticks(1), 1);
+        assert_eq!(state.sample_for_test(1), Some((0x1010, 11025)));
+        assert_eq!(state.sample_for_test(2), Some((0x10a0, 8000)));
+    }
+}
+
+// A room can share immutable sounds on both sides of each 32-slot boundary.
+// Loading another profile must also remove eligibility for a former one-shot.
+fn shared_profile_reload() {
+    const SLOTS: usize = 91;
+    const WORDS: usize = SLOTS.div_ceil(32);
+    let mut sounds: Vec<_> = (0..SLOTS).map(|i| audio(8000 + i as u32, 1)).collect();
+    let slots = [23usize, 31, 32, 36, 63, 64, 68, 89];
+    let mut room = bank(&vec![Vec::new(); slots.len()]);
+    for (i, &slot) in slots.iter().enumerate() {
+        let tag = 0x8000_0000 | (((i + 1) as u32) << 8) | slot as u32;
+        room[8 + i * 8..12 + i * 8].copy_from_slice(&tag.to_le_bytes());
+    }
+    let mut state = shared::Hsfx::<SLOTS, 47, 48, WORDS>::new();
+    // SAFETY: the scratch driver records all uploads on this thread.
+    unsafe {
+        let mut spu = spu::Spu::bare();
+        for (flag, prefix) in [(1, slots.len()), (3, 6), (1, slots.len())] {
+            sounds[68][33] = flag;
+            assert_eq!(state.init_from_compact_pack(&mut spu, &bank(&sounds)), SLOTS);
+            let core = state.snapshot();
+            take();
+            assert_eq!(state.load_compact_dialogue_pack(&mut spu, &room), prefix);
+            assert!(!take().iter().any(|op| matches!(op, Op::Upload(..))));
+            for (i, &slot) in slots[..prefix].iter().enumerate() {
+                assert_eq!(state.voice_ticks(i as u8), i as u16 + 1);
+                assert_eq!(
+                    state.sample_for_test(i as u8),
+                    Some((core[slot] as u32, 8000 + slot as u32))
+                );
+            }
+        }
+    }
+}
+
 fn main(){
+ shared_profile_reload();
+ core_references();
+ silent_slots();
  speech_registers();
  std::panic::set_hook(Box::new(|_|{}));
  let full=bank(&(0..85).map(|i|audio([8000,11025,22050,44100][i%4],i as u32%7+1)).collect::<Vec<_>>());

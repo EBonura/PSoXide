@@ -132,14 +132,16 @@ unsafe fn rd_q11_pair(d: &[u8], o: usize) -> (i16, i16) {
         )
     }
 }
+
+/// Decode the signed five-bit components of a packed HMD8 face normal.
+/// Moving the sign bit into bit 7 also scales each component by eight.
 #[inline(always)]
-fn unpack_normal_555(packed: u16) -> [i8; 3] {
-    let component = |shift: u32| -> i8 {
-        let bits = ((packed >> shift) & 0x1f) as i16;
-        let signed = if bits & 0x10 != 0 { bits - 32 } else { bits };
-        (signed * 8) as i8
-    };
-    [component(0), component(5), component(10)]
+pub fn unpack_normal_555(packed: u16) -> [i8; 3] {
+    [
+        (packed << 3) as i8,
+        ((packed >> 2) & 0xf8) as i8,
+        ((packed >> 7) & 0xf8) as i8,
+    ]
 }
 
 /// A parsed HMD8 blob: mesh, bone ranges, clip table and every clip's composed
@@ -1465,6 +1467,32 @@ impl Model {
         // `tri_sz` is TRI_SZ or TRI_SZ_FULL_NORMALS in every model (EMPTY
         // included), so this covers every byte `triangle_unchecked` reads.
         fits(self.data, self.tri_off + t * self.tri_sz, self.tri_sz)
+    }
+
+    /// Borrow aligned 16-byte records for a packed-normal model.
+    /// Words 0 through 2 are vertex indices, 3 is the texture index, 4 through
+    /// 6 are packet-order UV pairs and 7 is the input to [`unpack_normal_555`].
+    /// These models have no body masks. Fall back to [`Self::triangle`] for
+    /// other layouts, big-endian targets or unaligned storage.
+    #[inline]
+    pub fn packed_triangles(&self) -> Option<&'static [[u16; 8]]> {
+        if !cfg!(target_endian = "little")
+            || self.normal_encoding != NORMAL_PACKED_555
+            || self.tri_sz != core::mem::size_of::<[u16; 8]>()
+        {
+            return None;
+        }
+        let bytes = self
+            .data
+            .get(self.tri_off..)?
+            .get(..self.n_tris.checked_mul(16)?)?;
+        let ptr = bytes.as_ptr().cast::<[u16; 8]>();
+        if !ptr.is_aligned() {
+            return None;
+        }
+        // SAFETY: The immutable static slice contains exactly n_tris whole
+        // records, the pointer is aligned and every u16 bit pattern is valid.
+        Some(unsafe { core::slice::from_raw_parts(ptr, self.n_tris) })
     }
 
     /// Triangle `t`, unpacked. An index past the triangle table reads as a
