@@ -588,6 +588,17 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 s.value = code.get(at).copied().unwrap_or(0) as i8;
             }
             0xce => self.players[p].channels[c].ptr = a[0] as u16,
+            // ptrtodyntbl, dyntblv: GENERAL_SFX uses a per-voice (sample, level)
+            // pair, copied into a note script just before starting the layer.
+            0xb4 => self.players[p].channels[c].dyn_table = self.players[p].channels[c].ptr,
+            0xb6 => {
+                let base = usize::from(self.players[p].channels[c].dyn_table);
+                s.value = base
+                    .checked_add_signed(isize::from(s.value))
+                    .and_then(|at| code.get(at))
+                    .copied()
+                    .unwrap_or(0) as i8;
+            }
             // dyntable: where the table of `dyncall` lives.
             0xc2 => self.players[p].channels[c].dyn_table = a[0] as u16,
             // dyncall: call the script whose offset is entry `value` of that table. A game with many
