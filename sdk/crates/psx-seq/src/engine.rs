@@ -505,17 +505,17 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             0xdf => {
                 let ch = &mut self.players[p].channels[c];
                 ch.volume_q15 = vol_q15(u8_0);
-                ch.changes.volume = true;
+                ch.changes.insert(Changes::VOLUME);
             }
             0xe0 => {
                 let ch = &mut self.players[p].channels[c];
                 ch.volume_scale_q15 = (u8_0 as u16) << 8;
-                ch.changes.volume = true;
+                ch.changes.insert(Changes::VOLUME);
             }
             0xde => {
                 let ch = &mut self.players[p].channels[c];
                 ch.freq_q16 = (a[0] & 0xffff) << 1;
-                ch.changes.freq = true;
+                ch.changes.insert(Changes::FREQ);
             }
             0xd3 | 0xee => {
                 let idx = u8_0.wrapping_add(0x80) as usize;
@@ -525,17 +525,17 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 } else {
                     BEND_TWO_SEMITONES_Q16[idx]
                 };
-                ch.changes.freq = true;
+                ch.changes.insert(Changes::FREQ);
             }
             0xdd => {
                 let ch = &mut self.players[p].channels[c];
                 ch.new_pan = u8_0;
-                ch.changes.pan = true;
+                ch.changes.insert(Changes::PAN);
             }
             0xdc => {
                 let ch = &mut self.players[p].channels[c];
                 ch.pan_weight = u8_0;
-                ch.changes.pan = true;
+                ch.changes.insert(Changes::PAN);
             }
             0xdb => self.players[p].channels[c].transpose = u8_0 as i8,
             0xda => self.players[p].channels[c].env = EnvRef::Song(a[0] as u16),
@@ -572,7 +572,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             0xca => {
                 let ch = &mut self.players[p].channels[c];
                 ch.mute_behavior = u8_0;
-                ch.changes.volume = true;
+                ch.changes.insert(Changes::VOLUME);
             }
             0xc8 => s.value = s.value.wrapping_sub(u8_0 as i8),
             0xc9 => s.value &= u8_0 as i8,
@@ -643,7 +643,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     ch.new_pan = d[4];
                     ch.pan_weight = d[5];
                     ch.reverb = d[6];
-                    ch.changes.pan = true;
+                    ch.changes.insert(Changes::PAN);
                 }
             }
             0xe8 => {
@@ -663,7 +663,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 ch.new_pan = pan;
                 ch.pan_weight = weight;
                 ch.reverb = rev;
-                ch.changes.pan = true;
+                ch.changes.insert(Changes::PAN);
             }
             0xe9 => set_priorities(&mut self.players[p].channels[c], u8_0),
             0xec => {
@@ -784,7 +784,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 ly.porta.mode = 0;
             }
             ly.props_need_init = true;
-            self.players[p].channels[c].dirty = true;
+            self.players[p].channels[c].changes.insert(Changes::LAYER);
         }
         let Some(cmd) = self.layer_commands(p, c, l, code) else {
             return;
@@ -914,8 +914,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     rd8(code, &mut ly.script);
                 }
                 0xce => {
-                    let v = rd8(code, &mut ly.script);
-                    ly.bend_q16 = BEND_TWO_SEMITONES_Q16[v.wrapping_add(0x80) as usize];
+                    ly.bend = rd8(code, &mut ly.script);
                 }
                 0xd0..=0xdf => {
                     let t = match short_vel {
@@ -1141,7 +1140,6 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     };
                     speed = speed.clamp(1, 0x7fff);
                     ly.porta.speed = speed as u16;
-                    ly.porta.cur = 0;
                     ly.freq_q16 = f1;
                     if ly.porta.mode & 0x7f == 5 {
                         ly.porta_target = semitone;
@@ -1157,7 +1155,12 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 }
             }
         }
-        ly.freq_q16 = mul_q16(ly.freq_q16, ly.bend_q16);
+        // Zero is the exact Q16 identity. Keep the signed command byte on
+        // each layer and expand it only when a bent note starts.
+        if ly.bend != 0 {
+            let factor = BEND_TWO_SEMITONES_Q16[ly.bend.wrapping_add(0x80) as usize];
+            ly.freq_q16 = mul_q16(ly.freq_q16, factor);
+        }
         if ly.delay == 0 {
             // a note with no written length lasts as long as its sample
             let end = bank.sample(ly.tuned.sample).map_or(0, |s| s.end_samples);

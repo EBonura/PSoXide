@@ -251,6 +251,61 @@ pub struct CookedEffectSet {
 /// If an id is not an effect, or a sample cannot be read.
 pub fn cook_effects(data: &AudioData, ids: &[u16]) -> Result<CookedEffectSet, Error> {
     let probe = EffectProbe::new(data)?;
+    assemble(&probe, ids, |i| cook_source(data, probe.sources[i]))
+}
+
+/// Encode each cartridge sample once across several independent effect banks.
+///
+/// A source index only has meaning within one probe. Borrowing the input for
+/// the lifetime of the cooker keeps the sequence and soundfonts fixed. Drop
+/// this cooker and start a new one after editing them.
+pub struct EffectCooker<'a> {
+    data: &'a AudioData,
+    probe: EffectProbe,
+    encoded: BTreeMap<usize, Vec<u8>>,
+}
+
+impl<'a> EffectCooker<'a> {
+    /// Prepare the fixed soundfont and sequence used by every bank.
+    ///
+    /// # Errors
+    /// Returns the same cartridge errors as [EffectProbe::new].
+    pub fn new(data: &'a AudioData) -> Result<Self, Error> {
+        Ok(Self {
+            data,
+            probe: EffectProbe::new(data)?,
+            encoded: BTreeMap::new(),
+        })
+    }
+
+    /// Cook a bank in first-use order, with private samples that can be
+    /// trimmed or otherwise edited without changing another bank.
+    ///
+    /// # Errors
+    /// An invalid effect or unreadable sample fails this bank. Failed
+    /// encodes do not enter the cache.
+    pub fn cook(&mut self, ids: &[u16]) -> Result<CookedEffectSet, Error> {
+        use std::collections::btree_map::Entry;
+        let Self {
+            data,
+            probe,
+            encoded,
+        } = self;
+        assemble(probe, ids, |i| {
+            let sample = match encoded.entry(i) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(cook_source(data, probe.sources[i])?),
+            };
+            Ok(sample.clone())
+        })
+    }
+}
+
+fn assemble(
+    probe: &EffectProbe,
+    ids: &[u16],
+    mut encode: impl FnMut(usize) -> Result<Vec<u8>, Error>,
+) -> Result<CookedEffectSet, Error> {
     let mut samples: Vec<Vec<u8>> = Vec::new();
     let mut slot: BTreeMap<usize, usize> = BTreeMap::new();
     let mut effects = Vec::new();
@@ -260,7 +315,7 @@ pub fn cook_effects(data: &AudioData, ids: &[u16]) -> Result<CookedEffectSet, Er
             let at = match slot.get(&v.source) {
                 Some(&at) => at,
                 None => {
-                    samples.push(cook_source(data, probe.sources[v.source])?);
+                    samples.push(encode(v.source)?);
                     slot.insert(v.source, samples.len() - 1);
                     samples.len() - 1
                 }
@@ -365,4 +420,36 @@ pub fn render_effect(set: &CookedEffectSet, id: u16, seconds: f64) -> Result<Vec
         .into_iter()
         .map(|x| x.clamp(-32768, 32767) as i16)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires local NTSC 1.2 audio data and segments under OOT_ROOT"]
+    fn batch_keeps_first_use_order_and_independent_sample_storage() {
+        let root = std::path::PathBuf::from(std::env::var_os("OOT_ROOT").unwrap());
+        let rom = crate::rom::Rom::load(
+            &root.join("rom/baserom.z64"),
+            &root.join("third_party/oot/baseroms/ntsc-1.2/segments.csv"),
+        )
+        .unwrap();
+        let data = AudioData::load(&rom).unwrap();
+        let mut cooker = EffectCooker::new(&data).unwrap();
+        let first = [0x4803, 0x4839, 0x4803];
+        let second = [0x4839, 0x4803];
+        let mut a = cooker.cook(&first).unwrap();
+        assert_eq!(a, cook_effects(&data, &first).unwrap());
+        let distinct = a.samples.len();
+        assert!(distinct >= 2);
+        for sample in &mut a.samples {
+            sample.clear();
+        }
+        assert!(cooker.cook(&[0xffff]).is_err());
+        for ids in [&second[..], &first, &[]] {
+            assert_eq!(cooker.cook(ids).unwrap(), cook_effects(&data, ids).unwrap());
+        }
+        assert_eq!(cooker.encoded.len(), distinct);
+    }
 }

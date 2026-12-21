@@ -100,7 +100,6 @@ pub(crate) struct Porta {
     pub mode: u8,
     pub extent_q16: i32,
     pub speed: u16,
-    pub cur: u16,
 }
 
 impl Porta {
@@ -108,40 +107,37 @@ impl Porta {
         mode: 0,
         extent_q16: 0,
         speed: 0,
-        cur: 0,
     };
 }
 
 /// Fields of a channel that changed since the last property update.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Changes {
-    pub volume: bool,
-    pub pan: bool,
-    pub freq: bool,
-}
+pub(crate) struct Changes(u8);
 
 impl Changes {
-    pub const fn any(self) -> bool {
-        self.volume || self.pan || self.freq
-    }
+    pub const VOLUME: Self = Self(1);
+    pub const PAN: Self = Self(2);
+    pub const FREQ: Self = Self(4);
+    /// Visit the layers even if the channel parameters stayed constant.
+    pub const LAYER: Self = Self(8);
+    pub const ALL: Self = Self(Self::VOLUME.0 | Self::PAN.0 | Self::FREQ.0);
+    pub const NONE: Self = Self(0);
 
-    pub const ALL: Self = Self {
-        volume: true,
-        pan: true,
-        freq: true,
-    };
-    pub const NONE: Self = Self {
-        volume: false,
-        pan: false,
-        freq: false,
-    };
+    pub const fn any(self) -> bool {
+        self.0 != 0
+    }
+    pub const fn has(self, change: Self) -> bool {
+        self.0 & change.0 != 0
+    }
+    pub fn insert(&mut self, change: Self) {
+        self.0 |= change.0;
+    }
 }
 
 /// A sequence channel.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Channel {
     pub enabled: bool,
-    pub dirty: bool,
     pub muted: bool,
     pub finished: bool,
     pub stop_script: bool,
@@ -188,7 +184,6 @@ pub(crate) struct Channel {
 impl Channel {
     pub const INIT: Self = Self {
         enabled: false,
-        dirty: true,
         muted: false,
         finished: false,
         stop_script: false,
@@ -260,7 +255,7 @@ pub(crate) struct Layer {
     pub decay_idx: u8,
     pub tuned: TunedRef,
     pub freq_q16: u32,
-    pub bend_q16: u32,
+    pub bend: u8,
     pub porta: Porta,
     pub porta_target: u8,
     pub porta_time: u16,
@@ -297,7 +292,7 @@ impl Layer {
         decay_idx: 0,
         tuned: TunedRef::NONE,
         freq_q16: 1 << 16,
-        bend_q16: 1 << 16,
+        bend: 0,
         porta: Porta::OFF,
         porta_target: 0,
         porta_time: 0,
@@ -417,8 +412,10 @@ pub(crate) struct Note {
     pub vib: Vibrato,
     pub vib_freq_q16: u32,
     pub porta: Porta,
+    /// Only sounding notes advance. A layer holds the parameters for a new glide.
+    pub porta_cur: u16,
     pub porta_freq_q16: u32,
-    pub tuned: TunedRef,
+    pub sample: u16,
     pub font: u8,
     /// Attributes saved when the layer lets go of the note.
     pub saved_freq_q16: u32,
@@ -456,8 +453,9 @@ impl Note {
         vib: Vibrato::INIT,
         vib_freq_q16: 1 << 16,
         porta: Porta::OFF,
+        porta_cur: 0,
         porta_freq_q16: 1 << 16,
-        tuned: TunedRef::NONE,
+        sample: NONE16,
         font: NONE8,
         saved_freq_q16: 1 << 16,
         saved_vel_q15: 0,
@@ -509,7 +507,6 @@ pub(crate) struct Player {
     pub fade_scale_q15: u16,
     pub applied_fade_q15: u16,
     pub recalc_volume: bool,
-    pub bend_q16: u32,
     pub script_counter: u16,
     pub channels: [Channel; CHANNELS],
 }
@@ -559,7 +556,6 @@ impl Player {
             put!(fade_scale_q15 = 32768);
             put!(applied_fade_q15 = 32768);
             put!(recalc_volume = true);
-            put!(bend_q16 = 1 << 16);
             put!(script_counter = 0);
             for c in 0..CHANNELS {
                 addr_of_mut!((*slot).channels[c]).write(Channel::INIT);

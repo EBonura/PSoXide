@@ -826,3 +826,63 @@ fn a_dynamic_call_runs_the_script_the_table_names() {
     );
     assert_eq!(pitches(&hw)[0], 2048, "entry 2 is the octave-down layer");
 }
+
+#[test]
+fn mono_ignores_pan_and_returns_to_stereo_without_restarting_the_voice() {
+    let bank = test_bank();
+    let mut expected = None;
+    for pan in 0..=127 {
+        let mut song = song_with_channel(
+            &[0xc1, 0, 0xdf, 127, 0xdd, pan],
+            &[0x27, 0x30, 127, 0x00, 0xff],
+        );
+        let mut seq: Sequencer<'_, 1, 4> = Sequencer::new(0b1111);
+        let mut hw = Recorder::<512>::new();
+        seq.set_bank(Bank::parse(&bank).unwrap(), 0x1000);
+        seq.start(0, &mut song).unwrap();
+        hw.set_mono_output(true);
+        let at = run(&mut seq, &mut hw, 20);
+        assert_eq!(at.len(), 1);
+        let levels = volumes(&hw);
+        assert!(levels.iter().all(|&(l, r)| l == r));
+        let mono = levels.last().unwrap().0;
+        assert!(mono > 0);
+        assert_eq!(*expected.get_or_insert(mono), mono);
+        hw.set_mono_output(false);
+        assert!(run(&mut seq, &mut hw, 3).is_empty());
+        if pan == 0 || pan == 127 {
+            let &(l, r) = volumes(&hw).last().unwrap();
+            assert_eq!(l.min(r), 0);
+            assert!((i32::from(l.max(r)) * 707 / 1000 - i32::from(mono)).abs() <= 2);
+        }
+        assert_eq!(hw.dropped(), 0);
+    }
+}
+
+#[test]
+fn a_reused_voice_restarts_the_layer_glide() {
+    let layer = [
+        0xc4, // legato
+        0xc7, 3, 0x33, 96, // repeated portamento over one octave
+        0x27, 0x18, 100, 0, 0x27, 0x18, 100, 0, 0xff,
+    ];
+    let mut code = song_with_channel(&[0xc1, 0, 0xdf, 127], &layer);
+    let (hw, keys) = play(&mut code, 0b1111, 100);
+    assert_eq!(keys.len(), 1);
+    let p = pitches(&hw);
+    let next = p.iter().skip(1).position(|&v| v == p[0]).unwrap() + 1;
+    assert!(next > 4);
+    assert_eq!(&p[..4], &p[next..next + 4]);
+}
+
+#[test]
+fn every_signed_layer_bend_uses_the_authored_two_semitone_curve() {
+    for value in 0..=u8::MAX {
+        let layer = [0xce, value, 0x27, 0x30, 127, 0, 0xff];
+        let mut code = song_with_channel(&[0xc1, 0, 0xdf, 127], &layer);
+        let (hw, _) = play(&mut code, 0b1111, 10);
+        let index = (i16::from(value as i8) + 128) as usize;
+        let expected = tables::BEND_TWO_SEMITONES_Q16[index] >> 4;
+        assert_eq!(u32::from(pitches(&hw)[0]), expected, "bend {value}");
+    }
+}

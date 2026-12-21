@@ -8,7 +8,7 @@
 //! stolen note keeps ringing for a few updates before the new one starts.
 
 use crate::engine::{owner, unpack};
-use crate::format::NONE16;
+use crate::format::{Bank, NONE16};
 use crate::tables::*;
 use crate::types::*;
 use crate::Sequencer;
@@ -207,6 +207,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         let n = self.players[p].channels[c].layers[l].note;
         if n != NONE8 && self.notes[n as usize].parent == o {
             self.notes[n as usize].porta = self.players[p].channels[c].layers[l].porta;
+            self.notes[n as usize].porta_cur = 0;
             self.notes[n as usize].porta_freq_q16 = 1 << 16;
         }
     }
@@ -291,9 +292,9 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     fn init_for_layer(&mut self, n: usize, o: u16) {
         let (p, c, l) = unpack(o);
         let ch = &self.players[p].channels[c];
-        let (ly_tuned, ly_env, ly_decay) = {
+        let (ly_sample, ly_env, ly_decay) = {
             let ly = &ch.layers[l];
-            (ly.tuned, ly.env, ly.decay_idx)
+            (ly.tuned.sample, ly.env, ly.decay_idx)
         };
         let env = if ly_decay == 0 { ch.env } else { ly_env };
         self.order += 1;
@@ -318,14 +319,14 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         a.want_release = false;
         nt.phase = 0;
         nt.live = false;
-        nt.tuned = ly_tuned;
+        nt.sample = ly_sample;
         nt.font = font;
         nt.reverb = reverb;
         nt.needs_key_on = true;
         nt.finished = false;
         nt.vib_freq_q16 = 1 << 16;
         let cached = self.bank.and_then(|b| {
-            let info = b.sample(ly_tuned.sample)?;
+            let info = b.sample(ly_sample)?;
             Some((
                 self.spu_base + info.adpcm_off,
                 info.rate_hz,
@@ -341,9 +342,9 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 nt.sample_blocks = bl;
                 nt.sample_looped = lp;
             }
-            None => nt.tuned = TunedRef::NONE,
+            None => nt.sample = NONE16,
         }
-        self.players[p].channels[c].dirty = true;
+        self.players[p].channels[c].changes.insert(Changes::LAYER);
         let ly = &mut self.players[p].channels[c].layers[l];
         ly.props_need_init = true;
         ly.bit3 = true;
@@ -443,9 +444,10 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
 
     #[optimize(size)]
     fn porta_scale(&mut self, n: usize) -> u32 {
-        let pt = &mut self.notes[n].porta;
-        pt.cur = pt.cur.wrapping_add(pt.speed);
-        let mut lo = ((pt.cur >> 8) & 0xff) as usize;
+        let note = &mut self.notes[n];
+        let pt = &mut note.porta;
+        note.porta_cur = note.porta_cur.wrapping_add(pt.speed);
+        let mut lo = ((note.porta_cur >> 8) & 0xff) as usize;
         if lo >= 127 {
             lo = 127;
             pt.mode = 0;
@@ -460,7 +462,13 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
 
     /// One point of an envelope: `(delay, arg)`.
     #[optimize(size)]
-    fn env_point(&self, player: u8, r: EnvRef, idx: u8) -> (i16, i16) {
+    fn env_point(
+        codes: &[&mut [u8]; P],
+        bank: Option<Bank<'_>>,
+        player: u8,
+        r: EnvRef,
+        idx: u8,
+    ) -> (i16, i16) {
         match r {
             EnvRef::Default => DEFAULT_ENVELOPE
                 .get(idx as usize)
@@ -468,7 +476,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 .unwrap_or((0, 0)),
             EnvRef::Song(off) => {
                 let at = off as usize + 4 * idx as usize;
-                let code = &self.codes[player as usize];
+                let code = &codes[player as usize];
                 match code.get(at..at + 4) {
                     Some(b) => (
                         i16::from_be_bytes([b[0], b[1]]),
@@ -477,8 +485,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     None => (0, 0),
                 }
             }
-            EnvRef::Bank(w) => self
-                .bank
+            EnvRef::Bank(w) => bank
                 .and_then(|b| b.envelope_point(w as u32 + idx as u32))
                 .unwrap_or((0, 0)),
         }
@@ -488,7 +495,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
     /// amplitude domain.
     #[optimize(size)]
     fn adsr_update(&mut self, n: usize) -> i32 {
-        let mut a = self.notes[n].adsr;
+        let a = &mut self.notes[n].adsr;
         match a.state {
             EnvState::Disabled => return 0,
             EnvState::Initial | EnvState::Loop | EnvState::Fade => {
@@ -498,7 +505,8 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 }
                 if a.state == EnvState::Loop {
                     loop {
-                        let (d, arg) = self.env_point(a.player, a.env, a.index);
+                        let (d, arg) =
+                            Self::env_point(&self.codes, self.bank, a.player, a.env, a.index);
                         a.delay = d;
                         match d {
                             0 => a.state = EnvState::Disabled,
@@ -556,9 +564,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             a.state = EnvState::Release;
             a.want_release = false;
         }
-        let level = a.current.clamp(0, ONE_Q24);
-        self.notes[n].adsr = a;
-        level
+        a.current.clamp(0, ONE_Q24)
     }
 
     // ---- players' sound --------------------------------------------------
@@ -589,27 +595,27 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             pl.applied_fade_q15 =
                 (((pl.fade_q24 >> 9) as u32 * pl.fade_scale_q15 as u32) >> 15) as u16;
         }
-        let apply_bend = false;
         for c in 0..CHANNELS {
             if self.players[p].channels[c].enabled {
-                self.channel_sound(p, c, recalc, apply_bend);
+                self.channel_sound(p, c, recalc);
             }
         }
         self.players[p].recalc_volume = false;
     }
 
     #[optimize(size)]
-    fn channel_sound(&mut self, p: usize, c: usize, recalc: bool, apply_bend: bool) {
+    fn channel_sound(&mut self, p: usize, c: usize, recalc: bool) {
         let fade = self.players[p].applied_fade_q15 as u32;
         let muted = self.players[p].muted;
         let mute_scale = self.players[p].mute_scale_q15 as u32;
-        let pbend = self.players[p].bend_q16;
         let ch = &mut self.players[p].channels[c];
-        if !(ch.dirty || recalc || apply_bend || ch.changes.any()) {
+        if !(recalc || ch.changes.any()) {
             return;
         }
-        ch.dirty = false;
-        if ch.changes.volume || recalc {
+        if recalc {
+            ch.changes.insert(Changes::VOLUME);
+        }
+        if ch.changes.has(Changes::VOLUME) {
             let mut v = mul_q15(
                 mul_q15(ch.volume_q15 as u32, ch.volume_scale_q15 as u32),
                 fade,
@@ -619,36 +625,29 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             }
             ch.applied_volume_q15 = mul_q15(v, v) as u16;
         }
-        if ch.changes.pan {
+        if ch.changes.has(Changes::PAN) {
             ch.pan = ch.new_pan as u16 * ch.pan_weight as u16;
         }
-        let mut chan_freq = ch.freq_q16;
-        if apply_bend {
-            chan_freq = mul_q16(chan_freq, pbend);
-            ch.changes.freq = true;
-        }
-        let changes = ch.changes;
+        let chan_freq = ch.freq_q16;
         let (pan, weight, applied) = (ch.pan, ch.pan_weight as u16, ch.applied_volume_q15 as u32);
         for ly in ch.layers.iter_mut() {
             if !(ly.alloc && ly.enabled && ly.note != NONE8) {
                 continue;
             }
-            let note_pan = ((pan + ly.pan as u16 * (0x80 - weight)) >> 7).min(127) as u8;
-            if ly.props_need_init {
-                ly.note_freq_q16 = mul_q16(ly.freq_q16, chan_freq);
-                ly.note_vel_q15 = mul_q15(ly.vel_sq2_q15 as u32, applied) as u16;
-                ly.note_pan = note_pan;
+            let changes = if ly.props_need_init {
                 ly.props_need_init = false;
+                Changes::ALL
             } else {
-                if changes.freq {
-                    ly.note_freq_q16 = mul_q16(ly.freq_q16, chan_freq);
-                }
-                if changes.volume || recalc {
-                    ly.note_vel_q15 = mul_q15(ly.vel_sq2_q15 as u32, applied) as u16;
-                }
-                if changes.pan {
-                    ly.note_pan = note_pan;
-                }
+                ch.changes
+            };
+            if changes.has(Changes::FREQ) {
+                ly.note_freq_q16 = mul_q16(ly.freq_q16, chan_freq);
+            }
+            if changes.has(Changes::VOLUME) {
+                ly.note_vel_q15 = mul_q15(ly.vel_sq2_q15 as u32, applied) as u16;
+            }
+            if changes.has(Changes::PAN) {
+                ly.note_pan = ((pan + ly.pan as u16 * (0x80 - weight)) >> 7).min(127) as u8;
             }
         }
         ch.changes = Changes::NONE;
@@ -684,7 +683,6 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 let nt = &self.notes[n];
                 (nt.parent, nt.phase, nt.priority, nt.live)
             };
-            let mut run = true;
             if parent != NO_OWNER {
                 let (p, c, l) = unpack(parent);
                 let pl = &self.players[p];
@@ -707,10 +705,10 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     self.notes[n].priority = 1;
                     self.notes[n].phase = 2;
                 }
-            } else if phase == 0 && priority >= 1 && !live {
-                run = false;
+            } else if phase == 0 && !live {
+                continue;
             }
-            if !run || self.notes[n].priority == 0 {
+            if self.notes[n].priority == 0 {
                 continue;
             }
             let (parent, phase, finished, disabled, wanted) = {
@@ -723,44 +721,33 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                     nt.wanted,
                 )
             };
-            if phase >= 1 || finished {
-                if disabled || finished {
-                    if wanted != NO_OWNER {
-                        let w = wanted;
-                        self.note_disable(n, hw);
-                        let (wp, wc, wl) = unpack(w);
-                        let _ = (wc, wl);
-                        if self.players[wp].channels[wc].layers[wl].alloc {
-                            self.init_for_layer(n, w);
-                            self.vibrato_init(n);
-                            self.notes[n].porta = self.players[wp].channels[wc].layers[wl].porta;
-                            self.notes[n].porta_freq_q16 = 1 << 16;
-                            self.notes[n].list = NoteList::Active;
-                            self.move_back(n);
-                            self.notes[n].wanted = NO_OWNER;
-                        } else {
-                            self.notes[n].list = NoteList::Disabled;
-                            self.notes[n].wanted = NO_OWNER;
-                            continue;
-                        }
-                    } else {
-                        if parent != NO_OWNER {
-                            let (p, c, l) = unpack(parent);
-                            self.players[p].channels[c].layers[l].bit1 = true;
-                        }
-                        self.note_disable(n, hw);
-                        self.notes[n].list = NoteList::Disabled;
-                        continue;
-                    }
-                }
-            } else if disabled {
-                if parent != NO_OWNER {
+            if disabled || finished {
+                // A disabled attack still belongs to its parent. Only a
+                // release or a finished sample can transfer to a new layer.
+                let transfer = wanted != NO_OWNER && (phase >= 1 || finished);
+                if !transfer && parent != NO_OWNER {
                     let (p, c, l) = unpack(parent);
                     self.players[p].channels[c].layers[l].bit1 = true;
                 }
                 self.note_disable(n, hw);
-                self.notes[n].list = NoteList::Disabled;
-                continue;
+                if !transfer {
+                    self.notes[n].list = NoteList::Disabled;
+                    continue;
+                }
+                let (wp, wc, wl) = unpack(wanted);
+                if !self.players[wp].channels[wc].layers[wl].alloc {
+                    self.notes[n].list = NoteList::Disabled;
+                    self.notes[n].wanted = NO_OWNER;
+                    continue;
+                }
+                self.init_for_layer(n, wanted);
+                self.vibrato_init(n);
+                self.notes[n].porta = self.players[wp].channels[wc].layers[wl].porta;
+                self.notes[n].porta_cur = 0;
+                self.notes[n].porta_freq_q16 = 1 << 16;
+                self.notes[n].list = NoteList::Active;
+                self.move_back(n);
+                self.notes[n].wanted = NO_OWNER;
             }
             self.drive_voice(n, hw);
         }
@@ -784,7 +771,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 nt.phase,
                 nt.live,
                 nt.parent,
-                nt.tuned.sample,
+                nt.sample,
                 nt.needs_key_on,
                 nt.vib_freq_q16,
                 nt.porta_freq_q16,
@@ -803,11 +790,26 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 (ly.note_freq_q16, ly.note_vel_q15 as u32, ly.note_pan)
             }
         };
-        freq = mul_q16(mul_q16(freq, vib_freq), porta_freq);
+        // Unity is exact in Q16. Skip both wide products for steady notes.
+        if vib_freq != 1 << 16 {
+            freq = mul_q16(freq, vib_freq);
+        }
+        if porta_freq != 1 << 16 {
+            freq = mul_q16(freq, porta_freq);
+        }
         vel = mul_q15(vel, (env >> 9).min(32768));
-        let pan = pan.min(127) as usize;
-        let l15 = mul_q15(vel, PAN_Q15[pan] as u32);
-        let r15 = mul_q15(vel, PAN_Q15[127 - pan] as u32);
+        // Use the source sequencer's mono gain (0.707 rounded to Q15).
+        // Folding the channels after pan would attenuate hard-panned notes.
+        let (l15, r15) = if hw.mono_output() {
+            let center = mul_q15(vel, 23_167);
+            (center, center)
+        } else {
+            let pan = pan.min(127) as usize;
+            (
+                mul_q15(vel, PAN_Q15[pan] as u32),
+                mul_q15(vel, PAN_Q15[127 - pan] as u32),
+            )
+        };
         let to_spu = |v: u32| -> i16 {
             let s = (v * SPU_FULL) >> 15;
             ((s * self.master_q12 as u32) >> 12).min(SPU_FULL) as i16
