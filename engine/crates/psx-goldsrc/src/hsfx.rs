@@ -250,9 +250,9 @@ impl SpeechVoices {
             .ok()?
             .checked_add(SAMPLE_TAIL.len() as u32)?;
         let mut next = *self;
-        let extra = self.uploads.iter().any(|&(_, end)| end != 0);
-        let limit = if extra { lent } else { lent.min(1) };
-        let mut voice = next.claim_with_limit(owner, ended, lent, limit);
+        // Voice occupancy and upload occupancy are independent. Even the
+        // first streamed line can follow several resident speakers.
+        let mut voice = next.claim(owner, ended, lent);
         let mut region = usize::from(voice != DIALOGUE_VOICE);
         loop {
             let index = usize::from(slots[region]);
@@ -1798,6 +1798,18 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_line_after_two_residents_keeps_both_speakers() {
+        let mut s = SpeechVoices::new();
+        assert_eq!(s.claim(1, 0, 13), 15);
+        assert_eq!(s.claim(2, 0, 13), 13);
+        let a = [0x2000, 0x2080, 0x2100];
+        assert_eq!(s.stage(3, 0, 13, [0, 1], &a, a[0], 32), Some((12, a[1])));
+        assert_eq!(s.owner[..3], [1, 2, 3]);
+        assert_eq!(s.release(3, 13), 1 << 12);
+        assert_eq!(s.mask(None, 13), (1 << 15) | (1 << 13));
+    }
+
+    #[test]
     fn active_effects_keep_their_voice_and_staged_replacement_is_atomic() {
         let mut s = SpeechVoices::new();
         assert_eq!(s.take_effect(13, 14, 0), 13);
@@ -1806,8 +1818,9 @@ mod tests {
         assert_eq!(s.claim(3, 0, 13), 11);
         assert_eq!(s.claim(2, 0, 13), 12);
         let old = s.owner;
-        assert_eq!(s.stage(3, 0, 13, [0, 1], &[16, 32, 96], 16, 32), None);
+        assert_eq!(s.stage(3, 0, 13, [0, 1], &[16, 32, 96], 16, 64), None);
         assert_eq!(s.owner, old);
+        assert_eq!(s.release(3, 13), 1 << 11);
         assert_eq!(
             s.stage(3, 1 << 13, 13, [0, 1], &[16, 32, 96], 16, 32),
             Some((13, 32))
