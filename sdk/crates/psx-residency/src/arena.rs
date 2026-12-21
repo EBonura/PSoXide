@@ -180,16 +180,17 @@ impl<'a> VeneerImport<'a> {
 /// Every veneered call of one installed module, checked once by [`Registry::bind_calls`]
 /// and then leased by selector ([`Registry::invoke_bound`]) for as long as the module stays
 /// installed. A module that is unloaded makes its table stale, never wrong: the handle's
-/// generation is checked again by every lease.
-pub struct BoundCalls {
+/// generation is checked again by every lease. `CALLS` (at most 255) bounds the module's calls.
+pub struct BoundCalls<const CALLS: usize> {
     module: Handle,
-    count: u16,
+    /// The table entry of each selector: the packer writes the entries in export order.
+    entry: [u8; CALLS],
     /// Run-time address of the module's first word.
     base: u32,
     records: NonNull<PackedCall>,
     veneers: NonNull<PackedVeneer>,
 }
-impl BoundCalls {
+impl<const CALLS: usize> BoundCalls<CALLS> {
     /// The installed module these calls enter.
     #[must_use]
     pub const fn module(&self) -> Handle {
@@ -566,9 +567,10 @@ impl<const SLOTS: usize> Registry<SLOTS> {
         })
     }
     /// Check every published call of the installed `module` once, so the leases that follow
-    /// ([`Registry::invoke_bound`]) only name a call by its selector: record `i` must be
-    /// selector `i`, its export inside the module's executable prefix, veneer `i` exactly the
-    /// published code for its address, and trapped. `address` is the address of `veneers[0]`.
+    /// ([`Registry::invoke_bound`]) only name a call by its selector: the records must hold the
+    /// selectors `0..count` once each, every export must be inside the module's executable
+    /// prefix, and veneer `i` (record `i`'s) exactly the published code for its address, and
+    /// trapped. `address` is the address of `veneers[0]`.
     ///
     /// # Safety
     /// `records` and `veneers` must each hold `count` valid entries for as long as the returned
@@ -578,7 +580,7 @@ impl<const SLOTS: usize> Registry<SLOTS> {
     /// # Errors
     /// A module that is not installed, an empty or oversized table, or any entry that is not
     /// the published one.
-    pub unsafe fn bind_calls(
+    pub unsafe fn bind_calls<const CALLS: usize>(
         &self,
         module: Handle,
         records: *const PackedCall,
@@ -586,7 +588,7 @@ impl<const SLOTS: usize> Registry<SLOTS> {
         address: u32,
         count: usize,
         trap: u32,
-    ) -> Result<BoundCalls, Error> {
+    ) -> Result<BoundCalls<CALLS>, Error> {
         let run = self.pool.try_run(module).ok_or(Error::Stale)?;
         let info = self.installed[module.slot() as usize];
         if !info.ready {
@@ -598,9 +600,16 @@ impl<const SLOTS: usize> Registry<SLOTS> {
         else {
             return Err(Error::Integrity);
         };
-        if count == 0 || count > usize::from(u16::MAX) || trap & 3 != 0 || address & 3 != 0 {
+        let free = u8::MAX;
+        if count == 0
+            || count > CALLS
+            || CALLS > usize::from(free)
+            || trap & 3 != 0
+            || address & 3 != 0
+        {
             return Err(Error::Integrity);
         }
+        let mut entry = [free; CALLS];
         for index in 0..count {
             // SAFETY: the caller vouches for `count` entries in both tables. Volatile: the
             // final-link packer rewrites both after compilation.
@@ -610,7 +619,9 @@ impl<const SLOTS: usize> Registry<SLOTS> {
                     first_veneer.add(index).read_volatile(),
                 )
             };
-            if record.selector as usize != index
+            let selector = record.selector as usize;
+            if selector >= count
+                || entry[selector] != free
                 || record.offset & 3 != 0
                 || record.offset >= info.code_end
                 || veneer.code
@@ -619,10 +630,11 @@ impl<const SLOTS: usize> Registry<SLOTS> {
             {
                 return Err(Error::Integrity);
             }
+            entry[selector] = index as u8;
         }
         Ok(BoundCalls {
             module,
-            count: count as u16,
+            entry,
             base,
             records: first_record,
             veneers: first_veneer,
@@ -645,10 +657,10 @@ impl<const SLOTS: usize> Registry<SLOTS> {
     /// An arena that is not this registry's, a missing table, a stale module, a selector out of range, a veneer that is not trapped,
     /// or more than `MAX` calls.
     #[inline(always)]
-    pub unsafe fn invoke_bound<'t, R, const MAX: usize>(
+    pub unsafe fn invoke_bound<'t, R, const MAX: usize, const CALLS: usize>(
         &self,
         arena: &mut CallerArena<'_>,
-        calls: impl IntoIterator<Item = Option<(&'t BoundCalls, u32)>>,
+        calls: impl IntoIterator<Item = Option<(&'t BoundCalls<CALLS>, u32)>>,
         trap: u32,
         caller: impl FnOnce() -> R,
     ) -> Result<R, Error> {
@@ -658,7 +670,7 @@ impl<const SLOTS: usize> Registry<SLOTS> {
             bound: 0,
             trap,
         };
-        let mut current: *const BoundCalls = core::ptr::null();
+        let mut current: *const BoundCalls<CALLS> = core::ptr::null();
         for call in calls {
             let (table, selector) = call.ok_or(Error::NotReady)?;
             if !core::ptr::eq(current, table) {
@@ -667,20 +679,21 @@ impl<const SLOTS: usize> Registry<SLOTS> {
                 }
                 current = table;
             }
-            if selector >= u32::from(table.count) {
-                return Err(Error::Integrity);
-            }
+            let entry = match table.entry.get(selector as usize) {
+                Some(&entry) if entry != u8::MAX => usize::from(entry),
+                _ => return Err(Error::Integrity),
+            };
             let slot = scope.targets.get_mut(scope.bound).ok_or(Error::Space)?;
-            // SAFETY: `bind_calls` checked `count` entries of both tables, and only leases of
+            // SAFETY: `bind_calls` checked this entry of both tables, and only leases of
             // this registry write the targets. Volatile: the packer writes the record after
             // compilation, and the veneer's own load must observe the store.
             unsafe {
-                let target = &raw mut (*table.veneers.as_ptr().add(selector as usize)).target;
+                let target = &raw mut (*table.veneers.as_ptr().add(entry)).target;
                 if target.read_volatile() != trap {
                     return Err(Error::Integrity);
                 }
-                let offset = (&raw const (*table.records.as_ptr().add(selector as usize)).offset)
-                    .read_volatile();
+                let offset =
+                    (&raw const (*table.records.as_ptr().add(entry)).offset).read_volatile();
                 target.write_volatile(table.base + offset);
                 slot.write(target);
             }
@@ -1643,6 +1656,9 @@ mod tests {
             .install(&mut arena, &second, descriptor(&second))
             .unwrap();
         let records = call_table(2);
+        // The packer writes the entries in export order, whatever their selectors.
+        let mut shuffled = call_table(2);
+        shuffled.reverse();
         let mut veneers = [veneer_table(VENEER_AT, 2), veneer_table(VENEER_AT + 64, 2)];
         let [a, b] = &mut veneers;
         let (a, b) = (a.as_mut_ptr(), b.as_mut_ptr());
@@ -1654,7 +1670,7 @@ mod tests {
         let (one, two) = unsafe {
             (
                 registry.bind_calls(first, records.as_ptr(), a, VENEER_AT, 2, TRAP),
-                registry.bind_calls(second, records.as_ptr(), b, VENEER_AT + 64, 2, TRAP),
+                registry.bind_calls(second, shuffled.as_ptr(), b, VENEER_AT + 64, 2, TRAP),
             )
         };
         let (one, two) = (one.unwrap(), two.unwrap());
@@ -1662,19 +1678,21 @@ mod tests {
         let flushed = flush_count();
         // SAFETY: the closures only read model veneers.
         unsafe {
-            let seen = registry.invoke_bound::<_, 3>(
+            let seen = registry.invoke_bound::<_, 3, 4>(
                 &mut arena,
                 [Some((&two, 1)), Some((&one, 0)), Some((&one, 1))],
                 TRAP,
                 || (target(a, 0), target(a, 1), target(b, 0), target(b, 1)),
             );
-            assert_eq!(seen, Ok((0x801d8000, 0x801d8004, TRAP, 0x801d800c)));
+            assert_eq!(seen, Ok((0x801d8000, 0x801d8004, 0x801d800c, TRAP)));
             assert!(trapped());
-            let mut refused = |calls: &[Option<(&BoundCalls, u32)>]| {
-                let result =
-                    registry.invoke_bound::<(), 3>(&mut arena, calls.iter().copied(), TRAP, || {
-                        panic!("called")
-                    });
+            let mut refused = |calls: &[Option<(&BoundCalls<4>, u32)>]| {
+                let result = registry.invoke_bound::<(), 3, 4>(
+                    &mut arena,
+                    calls.iter().copied(),
+                    TRAP,
+                    || panic!("called"),
+                );
                 assert!(trapped(), "a refused lease leaves nothing bound");
                 result.unwrap_err()
             };
@@ -1698,8 +1716,9 @@ mod tests {
             );
             // An unwind traps too.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                registry
-                    .invoke_bound::<(), 1>(&mut arena, [Some((&one, 0))], TRAP, || panic!("unwind"))
+                registry.invoke_bound::<(), 1, 4>(&mut arena, [Some((&one, 0))], TRAP, || {
+                    panic!("unwind")
+                })
             }));
             assert!(result.is_err());
             assert!(trapped());
@@ -1713,12 +1732,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             // SAFETY: refused before anything runs.
-            unsafe { registry.invoke_bound::<_, 1>(&mut arena, [Some((&one, 0))], TRAP, || ()) },
+            unsafe { registry.invoke_bound::<_, 1, 4>(&mut arena, [Some((&one, 0))], TRAP, || ()) },
             Err(Error::Stale)
         );
         assert_eq!(
             // SAFETY: as above, for a table made from a stale handle.
-            unsafe { registry.bind_calls(first, records.as_ptr(), a, VENEER_AT, 2, TRAP) }.err(),
+            unsafe { registry.bind_calls::<4>(first, records.as_ptr(), a, VENEER_AT, 2, TRAP) }
+                .err(),
             Some(Error::Stale)
         );
     }
@@ -1735,7 +1755,7 @@ mod tests {
         let bind = |records: &[PackedCall], veneers: &mut [PackedVeneer], address| {
             // SAFETY: both model tables hold `records.len()` entries for the call.
             unsafe {
-                registry.bind_calls(
+                registry.bind_calls::<2>(
                     handle,
                     records.as_ptr(),
                     veneers.as_mut_ptr(),
@@ -1751,7 +1771,7 @@ mod tests {
         let refused = Some(Error::Integrity);
         assert_eq!(bind(&[], &mut veneers.clone(), VENEER_AT), refused);
         assert_eq!(bind(&records, &mut veneers.clone(), VENEER_AT + 4), refused);
-        for (selector, offset) in [(0, 4), (1, 8), (1, 2)] {
+        for (selector, offset) in [(0, 4), (2, 4), (1, 8), (1, 2)] {
             let mut records = records.clone();
             records[1].selector = selector;
             records[1].offset = offset;
