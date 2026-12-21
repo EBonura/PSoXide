@@ -29,7 +29,17 @@ test:
 # #[cfg_attr(miri, ignore)] and run natively in `make test`. Needs
 # `rustup component add miri`.
 MIRI_FLAGS := -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-.PHONY: miri-stacked miri-tree
+.PHONY: miri-stacked miri-tree miri-fast
+miri-fast:
+	@set -e; for model in '' '-Zmiri-tree-borrows'; do \
+		export MIRIFLAGS="$(MIRI_FLAGS) $$model"; \
+		cargo miri test --locked -p psx-hw; \
+		cargo miri test --locked --manifest-path sdk/Cargo.toml -p psx-rt --lib -- --exact \
+			present::model::a_frame_is_shown_without_waiting_for_its_successor \
+			present::model::a_part_waits_for_the_flip_before_it \
+			present::model::the_cap_holds_a_finished_frame \
+			present::model::cancel_flip_takes_the_word_whole; \
+	done
 miri: miri-stacked miri-tree
 miri-stacked:
 	MIRIFLAGS="$(MIRI_FLAGS)" cargo miri test --locked -p psx-hw

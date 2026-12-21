@@ -1,5 +1,8 @@
 name: SDK
 on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
   push:
     paths-ignore: ['website/**', '.github/workflows/website.yml', '.github/actions/verify/**', '.github/workflows/project-checks.yml']
   pull_request:
@@ -13,6 +16,7 @@ permissions:
   contents: read
 jobs:
   sdk:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -24,7 +28,41 @@ jobs:
       - run: make fmt-check check test lint
       - name: Build a PS1 executable without editor or emulator sources
         run: make hello-tri
+      - name: Check hardware and presentation under both Miri models
+        if: github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
+        run: |
+          rustup component add miri
+          make miri-fast
+
+  plan:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      full: ${{ steps.select.outputs.full }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only a successful scheduled run can suppress another night.
+          # Manual and tag runs are unconditional. API errors mean run both.
+          previous=''
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // empty') || previous=''
+          fi
+          if [[ "$previous" == "$GITHUB_SHA" ]]; then
+            echo 'full=false' >> "$GITHUB_OUTPUT"
+            echo 'Already covered by a successful nightly run.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'full=true' >> "$GITHUB_OUTPUT"
+          fi
+
   miri:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     # Preserve both interpreters while leaving a runner available to other projects.
     strategy:
       fail-fast: false

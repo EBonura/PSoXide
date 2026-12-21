@@ -2,10 +2,20 @@
 
 `make miri` runs every SDK crate's host tests, and psx-hw's, under Miri with
 Stacked Borrows and again with Tree Borrows, on the nightly pinned in
-`rust-toolchain.toml`. It needs `rustup component add miri`. CI runs
-`make miri-stacked` and `make miri-tree` one at a time. A newer push to the
-same branch or update to the same pull request supersedes that revision’s
-native and Miri jobs together. Tagged releases run independently. A Miri report is a bug.
+`rust-toolchain.toml`. It needs `rustup component add miri`.
+
+Pushes and pull requests run the native suite and `make miri-fast`. Both
+models check psx-hw and four focused frame presentation cases. These
+checks do not certify the full SDK under Miri.
+
+At 02:23 UTC the SDK workflow runs both full models in sequence if the
+default branch differs from the last successful scheduled run. Failures
+retry on the next night. A new push only cancels stale push checks.
+
+Before publishing, use **Actions → SDK → Run workflow** on the release
+candidate. Verify the exact commit passed the native job and both full
+models. Tag pushes also run all three jobs unconditionally. Publishing
+is manual. A Miri report is a bug.
 
 The presentation model checks all single-event positions under both interpreters.
 For event pairs Miri checks simultaneous and adjacent positions at every boundary,
