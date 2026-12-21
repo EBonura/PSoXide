@@ -162,6 +162,23 @@ impl<const N: usize> OrderingTable<N> {
     }
 }
 
+impl OtFrame<'_, 1> {
+    /// Prepend packets from a single draw list, in increasing address order.
+    ///
+    /// Use this when every tag holds only its payload word count in the top
+    /// byte. The final packet becomes the head and the first links to the
+    /// previous head. For sentinels or depth keys use the tagged stream.
+    ///
+    /// # Safety
+    /// The range must meet [`Self::add_tagged_packet_stream_unchecked`].
+    /// Every tag's low 24 bits must be zero. Clear old links before reuse.
+    #[inline(always)]
+    pub unsafe fn add_counted_stream_unchecked(&mut self, first: *mut u32, end: *mut u32) {
+        // SAFETY: forwarded contract.
+        unsafe { self.ot.link_counted_stream_unchecked(first, end) };
+    }
+}
+
 impl<'f, const N: usize> OtFrame<'f, N> {
     /// Clear `ot` and begin a frame in it: [`OrderingTable::frame`], by the name the engine's
     /// callers use.
@@ -291,7 +308,8 @@ impl<'f, const N: usize> OtFrame<'f, N> {
     /// Add a contiguous stream of packets whose tags carry their own slot.
     ///
     /// Before this call each tag holds the packet's payload word count in
-    /// bits 24..=31 and its slot in bits 0..=15. Packets are prepended from
+    /// bits 24..=31 and its slot in bits 0..=15. Bits 16..=23 are ignored.
+    /// Packets are prepended from
     /// `first` to `end`, as repeated `addPrim` calls would; slot `0xFFFF`
     /// skips a packet, so separately ordered HUD packets can share the
     /// arena. Renderers stage depth keys in the tags as they build packets
@@ -844,6 +862,31 @@ mod tests {
             )
         };
         assert_eq!(heads, (b.as_ptr(), d.as_ptr()));
+    }
+
+    #[test]
+    fn counted_stream_keeps_prior_head_across_empty_and_mixed_runs() {
+        let mut ot = OrderingTable::<1>::new();
+        let mut stream = [1u32 << 24, 42, 2 << 24, 11, 12, 1 << 24, 7];
+        let mut frame = ot.frame();
+        let p = stream.as_mut_ptr();
+        // SAFETY: Disjoint runs of complete packets with clear link bits.
+        // The empty range is one past the last packet.
+        unsafe {
+            frame.add_counted_stream_unchecked(p, p.add(2));
+            frame.add_counted_stream_unchecked(p.add(2), p.add(7));
+            frame.add_counted_stream_unchecked(p.add(7), p.add(7));
+        }
+        drop(frame);
+        // SAFETY: All three nodes remain alive and exclusively linked here.
+        unsafe {
+            let mut it = ot.packets();
+            for offset in [5, 2, 0] {
+                assert_eq!(it.next().unwrap().0, p.add(offset).cast_const());
+            }
+            assert!(it.next().is_none());
+        }
+        assert_eq!([stream[1], stream[3], stream[4], stream[6]], [42, 11, 12, 7]);
     }
 
     #[test]

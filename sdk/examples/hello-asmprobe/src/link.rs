@@ -85,8 +85,8 @@ unsafe extern "C" fn rust_link(first: *mut u32, end: *mut u32, entries: *mut u32
 }
 
 /// Fill `arena` with a deterministic packet stream and return its end.
-/// `mode` selects the slot distribution; every mode keeps bits 16..23 of a tag
-/// clear, as the staged format requires.
+/// `mode` selects the slot distribution; mode 11 also varies the ignored byte
+/// on both ordinary and sentinel tags without changing the RNG stream.
 unsafe fn make_stream(
     arena: *mut u32,
     rng: &mut Rng,
@@ -152,7 +152,8 @@ unsafe fn make_stream(
             12 => 5,
             _ => (s >> 4) % slots,
         };
-        p.write((words << 24) | slot);
+        let ignored = if mode == 11 { r & 0x00ff_0000 } else { 0 };
+        p.write((words << 24) | ignored | slot);
         for w in 0..words as usize {
             p.add(1 + w).write(rng.next());
         }

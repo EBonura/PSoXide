@@ -214,67 +214,72 @@ const fn mul32(a: u32, b: u32) -> u64 {
     (a as u64) * (b as u64)
 }
 
-/// Exact `floor(sqrt(value))` across the complete unsigned 64-bit domain,
-/// with 32-bit operations and native `multu` only (no divide).
-///
-/// The value is shifted left by an even amount until its top word `t` lies
-/// in `[2^30, 2^32)`. A chord between two of 193 knots seeds
-/// `y = 1 / sqrt(t / 2^32)` (Q2.30) and one Newton step `y = y (3 - t y^2) / 2`
-/// brings it to about 29 bits.
-/// `t * y` is then the root of the shifted value, so shifting it back gives
-/// the root within a couple of units, and `multu` checks of `r^2 <= value <
-/// (r + 1)^2` settle it exactly. Six products in all. In a boot-time bench in
-/// Hollow Knight (512 squared lengths of random 3D vectors, Timer2) a call
-/// took 226 cycles against 300 for the table-seeded nibble root it replaced,
-/// loop and call overhead included, with identical results.
-///
-/// Left `#[inline]`: forcing it out of line cost 0.6% on Quake's E1M1 route
-/// (26.879 to 26.715 fps) for a size gain that was never measured.
+/// Exact floor square root using 32-bit shifts and native MULT/MULTU.
+/// Interpolate the reciprocal root, then refine the root itself. Only the
+/// high word of each product is needed until the final integer correction.
 #[inline]
-// psx-numeric-allow-next-line: HL/CS/HK squared-distance roots require full u64 input; the body splits it into two words.
+// psx-numeric-allow-next-line: full unsigned input, split into two words for normalization.
 pub const fn isqrt_u64(value: u64) -> u32 {
     if value == 0 {
         return 0;
     }
-    // Normalize by halving steps (the R3000 has no count-leading-zeros):
-    // shift left by an even amount until the top word reaches 2^30.
+    // Normalize the first nonzero word in pairs of bits. Bring the lower
+    // word in once, after the shift count is known.
     let high = (value >> 32) as u32;
-    let (mut top, mut low, mut shift) = if high != 0 {
-        (high, value as u32, 0)
-    } else {
-        (value as u32, 0, 32)
-    };
-    let mut step = 16;
-    while step >= 2 {
-        if top >> (32 - step) == 0 {
-            top = (top << step) | (low >> (32 - step));
-            low <<= step;
-            shift += step;
-        }
-        step /= 2;
+    let (mut top, offset) = if high == 0 { (value as u32, 32) } else { (high, 0) };
+    let mut n = 0;
+    if top < 1 << 16 {
+        top <<= 16;
+        n = 16;
     }
-    // The seed: the chord between the two knots around t's top byte, good
-    // to about 15 bits, so one Newton step reaches about 29.
+    if top < 1 << 24 {
+        top <<= 8;
+        n += 8;
+    }
+    if top < 1 << 28 {
+        top <<= 4;
+        n += 4;
+    }
+    if top < 1 << 30 {
+        top <<= 2;
+        n += 2;
+    }
+    if n != 0 && high != 0 {
+        top |= (value as u32) >> (32 - n);
+    }
+    let shift = n + offset;
+    // t = top / 2^32 is in [1/4, 1). Interpolate all 24 fraction
+    // bits between the two Q2.30 knots. The chord error is at most
+    // max(f'') * h^2 / 8 = 24 / (8 * 256^2) for f(t) = 1/sqrt(t).
     let knot = (top >> 24) as usize - 64;
     let (left, right) = (RSQRT_KNOTS[knot], RSQRT_KNOTS[knot + 1]);
-    let mut y = left - (((left - right) >> 8) * ((top >> 16) & 0xff));
-    // y^2 in Q2.30 (y < 2, so below 4); t y^2 in Q2.30; y (3 - t y^2) / 2.
-    let square = (mul32(y, y) >> 30) as u32;
-    let scaled = (mul32(top, square) >> 32) as u32;
-    y = (mul32(y, (3u32 << 30).wrapping_sub(scaled)) >> 31) as u32;
-    let mut root = (mul32(top, y) >> (30 + shift / 2)) as u32;
-    // Within a few units (a few more near the top of the domain): one
-    // product, then neighbouring squares by adds, (r +- 1)^2 = r^2 +- 2r + 1.
-    let mut square = mul32(root, root);
-    while square > value {
-        root -= 1;
-        // psx-numeric-allow-next-line: correction steps on the u64 square, add/sub only
-        square -= 2 * root as u64 + 1;
+    let y = left - (mul32(left - right, top << 8) >> 32) as u32;
+    // a = t*y in Q1.31. Its error d and the reciprocal error are
+    // both below 0.000046 including knot and product truncation.
+    // t-a^2 is small and signed even if the square wraps at 1.
+    let approx = ((mul32(top, y) >> 32) as u32) << 1;
+    let square = ((mul32(approx, approx) >> 32) as u32) << 2;
+    let err = top.wrapping_sub(square) as i32;
+    let delta = crate::Wide::mul(err, y as i32).high();
+    let corrected = approx.wrapping_add(delta as u32);
+    let mut root = if shift != 0 { corrected >> (shift / 2 - 1) } else { corrected.saturating_mul(2) };
+
+    if shift >= 16 {
+        // a + (t-a^2)*y/2 has error d*(1-sqrt(t)*y) - d^2*y/2.
+        // Bound it by 2*(0.000046)^2 + 2^-29 including truncation of
+        // t, the square and the correction. At scale <= 2^24 that
+        // is < 0.11 before flooring. The candidate is off by at most
+        // one and the signed square residual fits comfortably in i32.
+        let residual = (value as u32).wrapping_sub(root.wrapping_mul(root)) as i32;
+        if residual < 0 {
+            return root - 1;
+        }
+        return root + (residual as u32 > root * 2) as u32;
     }
-    // psx-numeric-allow-next-line: correction steps on the u64 square, add/sub only
-    while root != u32::MAX && square + 2 * (root as u64) < value {
-        // psx-numeric-allow-next-line: correction steps on the u64 square, add/sub only
-        square += 2 * root as u64 + 1;
+    while mul32(root, root) > value {
+        root -= 1;
+    }
+    while root != u32::MAX && mul32(root + 1, root + 1) <= value {
         root += 1;
     }
     root
@@ -901,8 +906,16 @@ mod tests {
         ignore = "exhaustive sweep, minutes under Miri; make test runs it natively"
     )]
     fn isqrt_u64_is_exact_at_every_path_boundary() {
-        // Squares either side of the table seed, the 2^48 fast-path limit,
-        // the clamped Newton start (seed 2^24 - 1) and the top of the domain.
+        // Exercise both sides of each normalized interpolation interval.
+        for even in (0..=62).step_by(2) {
+            for k in 64u64..256 {
+                let boundary = (k << 56) >> even;
+                assert_floor_root(boundary.saturating_sub(1));
+                assert_floor_root(boundary);
+                assert_floor_root(boundary + 1);
+            }
+        }
+        // Squares either side of the single-word correction limit and the top of the domain.
         let roots = (0u64..300)
             .chain((1 << 16) - 300..(1 << 16) + 300)
             .chain((1 << 24) - 300..(1 << 24) + 300)
