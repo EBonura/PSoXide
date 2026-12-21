@@ -226,7 +226,11 @@ pub const fn isqrt_u64(value: u64) -> u32 {
     // Normalize the first nonzero word in pairs of bits. Bring the lower
     // word in once, after the shift count is known.
     let high = (value >> 32) as u32;
-    let (mut top, offset) = if high == 0 { (value as u32, 32) } else { (high, 0) };
+    let (mut top, offset) = if high == 0 {
+        (value as u32, 32)
+    } else {
+        (high, 0)
+    };
     let mut n = 0;
     if top < 1 << 16 {
         top <<= 16;
@@ -262,7 +266,11 @@ pub const fn isqrt_u64(value: u64) -> u32 {
     let err = top.wrapping_sub(square) as i32;
     let delta = crate::Wide::mul(err, y as i32).high();
     let corrected = approx.wrapping_add(delta as u32);
-    let mut root = if shift != 0 { corrected >> (shift / 2 - 1) } else { corrected.saturating_mul(2) };
+    let mut root = if shift != 0 {
+        corrected >> (shift / 2 - 1)
+    } else {
+        corrected.saturating_mul(2)
+    };
 
     if shift >= 16 {
         // a + (t-a^2)*y/2 has error d*(1-sqrt(t)*y) - d^2*y/2.

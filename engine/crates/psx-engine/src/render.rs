@@ -1158,7 +1158,10 @@ impl<'a> PrimitivePacketArena<'a> {
             // Move the by-value argument exactly once. Its temporary
             // cannot alias this fresh slot. Preserve ptr.write for
             // unaligned types, including byte arrays of the same size.
-            if cfg!(target_arch = "mips") && core::mem::align_of::<T>() == 4 && matches!(size, 44 | 56) {
+            if cfg!(target_arch = "mips")
+                && core::mem::align_of::<T>() == 4
+                && matches!(size, 44 | 56)
+            {
                 let src = core::ptr::addr_of!(prim).cast();
                 if size == 44 {
                     copy_packet_words::<11>(ptr.cast(), src);

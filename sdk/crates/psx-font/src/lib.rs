@@ -98,9 +98,9 @@ use psx_vram::{
 };
 
 pub mod buttons;
-pub mod sticks;
 pub mod fonts;
 pub mod hex;
+pub mod sticks;
 
 pub use hex::{format_u16, HexU16};
 

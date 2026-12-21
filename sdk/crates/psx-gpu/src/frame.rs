@@ -886,7 +886,10 @@ mod tests {
             }
             assert!(it.next().is_none());
         }
-        assert_eq!([stream[1], stream[3], stream[4], stream[6]], [42, 11, 12, 7]);
+        assert_eq!(
+            [stream[1], stream[3], stream[4], stream[6]],
+            [42, 11, 12, 7]
+        );
     }
 
     #[test]
