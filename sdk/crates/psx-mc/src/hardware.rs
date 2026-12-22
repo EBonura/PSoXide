@@ -215,6 +215,7 @@ struct Link<'a, T> {
 }
 
 impl<T: Transport> Link<'_, T> {
+    #[optimize(size)]
     fn select(&mut self) {
         if !self.bus.begin_card(self.slot, self.timing.link()) {
             // The previous transaction left `/ACK` asserted and it never
@@ -223,6 +224,7 @@ impl<T: Transport> Link<'_, T> {
         }
     }
 
+    #[optimize(size)]
     fn record_fault(&mut self, fault: TransportFault, exchange: u16) {
         if self.trace.fault == TransportFault::None {
             self.trace.fault = fault;
@@ -230,6 +232,7 @@ impl<T: Transport> Link<'_, T> {
         }
     }
 
+    #[optimize(size)]
     fn note_reply(&mut self, exchange: u16, reply: u8) {
         if (exchange as usize) < self.trace.response_prefix.len() {
             self.trace.response_prefix[exchange as usize] = reply;
@@ -240,6 +243,7 @@ impl<T: Transport> Link<'_, T> {
     /// Clock one byte and, when `wait_ack`, wait for the card's `/ACK` pulse so
     /// the next byte is not clocked early. Returns the received byte, or
     /// `0xff` once the transaction has failed.
+    #[optimize(size)]
     fn xfer(&mut self, tx: u8, wait_ack: bool) -> u8 {
         if self.trace.fault != TransportFault::None {
             return 0xff;
@@ -278,11 +282,13 @@ impl<T: Transport> Link<'_, T> {
         }
     }
 
+    #[optimize(size)]
     fn end(&mut self) {
         let clean = self.trace.fault == TransportFault::None;
         self.bus.finish(clean);
     }
 
+    #[optimize(size)]
     fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Result<()> {
         let msb = (frame >> 8) as u8;
         let lsb = frame as u8;
@@ -329,6 +335,7 @@ impl<T: Transport> Link<'_, T> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn write_frame(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Result<()> {
         let msb = (frame >> 8) as u8;
         let lsb = frame as u8;
@@ -369,6 +376,7 @@ impl<T: Transport> Link<'_, T> {
 }
 
 /// Run one frame transaction on `bus`, leaving its trace in `trace`.
+#[optimize(size)]
 fn transact<T: Transport, R>(
     bus: &mut T,
     slot: Slot,
@@ -387,6 +395,7 @@ fn transact<T: Transport, R>(
     result
 }
 
+#[optimize(size)]
 fn check_range(frame: u16) -> Result<()> {
     if (frame as usize) < FRAME_COUNT {
         Ok(())
@@ -401,6 +410,7 @@ fn check_range(frame: u16) -> Result<()> {
 /// across a power cycle. Without it, the wait is the caller's to keep (see
 /// [`Block::write_frame_unsettled`]). A frame refused before the port was
 /// touched owes no wait.
+#[optimize(size)]
 fn write_transaction<T: Transport>(
     bus: &mut T,
     slot: Slot,
@@ -421,6 +431,7 @@ fn write_transaction<T: Transport>(
 }
 
 impl<P: BorrowMut<ControllerPort>> Block for HardwareCard<P> {
+    #[optimize(size)]
     fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Result<()> {
         check_range(frame)?;
         let (slot, timing) = (self.slot, self.timing);
@@ -433,6 +444,7 @@ impl<P: BorrowMut<ControllerPort>> Block for HardwareCard<P> {
         )
     }
 
+    #[optimize(size)]
     fn write_frame(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Result<()> {
         let (slot, timing) = (self.slot, self.timing);
         write_transaction(
@@ -446,6 +458,7 @@ impl<P: BorrowMut<ControllerPort>> Block for HardwareCard<P> {
         )
     }
 
+    #[optimize(size)]
     fn write_frame_unsettled(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Result<()> {
         let (slot, timing) = (self.slot, self.timing);
         write_transaction(
