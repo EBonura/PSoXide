@@ -116,6 +116,22 @@ impl Owner {
         Some(at as u8)
     }
 
+    /// Whether a channel is free: [`Owner::play`] then takes it rather than
+    /// cutting a sound that is still playing.
+    ///
+    /// ```
+    /// # use psx_sfx::retail::Owner;
+    /// let mut o = Owner::new();
+    /// for _ in 1..24 {
+    ///     assert!(o.has_free());
+    ///     o.play(7, 1, 20);
+    /// }
+    /// assert!(!o.has_free());
+    /// ```
+    pub fn has_free(&self) -> bool {
+        (1..24).any(|i| self.channels[i].duration == 0)
+    }
+
     /// Native KillNote follows the program's last channel, even when its
     /// prior note ended or was replaced. It releases after eight updates.
     ///
