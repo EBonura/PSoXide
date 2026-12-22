@@ -71,6 +71,7 @@ pub mod dir {
 
     /// XOR of a frame's first 127 bytes (the directory checksum).
     #[must_use]
+    #[optimize(size)]
     pub fn checksum(frame: &[u8; FRAME_SIZE]) -> u8 {
         frame[..E_CHK].iter().fold(0u8, |a, &b| a ^ b)
     }
@@ -87,6 +88,7 @@ pub mod dir {
     ///
     /// [`Error::NotFormatted`] when frame 0 does not start with `MC`, [`Error::Corrupt`] on a
     /// checksum mismatch that is not accepted, or what the device reports.
+    #[optimize(size)]
     pub fn read_into<B: Block>(
         dev: &mut B,
         options: DirOptions,
@@ -111,6 +113,7 @@ pub mod dir {
     /// already read. Only `wildcards` is consulted (`?` any one character, `*` the rest);
     /// checksums are [`read_into`]'s concern.
     #[must_use]
+    #[optimize(size)]
     pub fn find_in(dir: &Directory, name: &[u8], options: DirOptions) -> Option<usize> {
         (0..DATA_BLOCKS).find(|&i| {
             dir[i][E_STATE] == ST_FIRST && entry_matches(name, &dir[i], options.wildcards)
@@ -126,6 +129,7 @@ pub mod dir {
     ///
     /// If `first` is not below fifteen.
     #[must_use]
+    #[optimize(size)]
     pub fn chain_in(dir: &Directory, first: usize) -> Chain {
         let (mut blocks, mut len, mut i) = ([0u8; DATA_BLOCKS], 0, first);
         while len < DATA_BLOCKS {
@@ -143,6 +147,7 @@ pub mod dir {
     /// Does `pattern` match the NUL-terminated name in `entry`: exactly, or with `wildcards`
     /// where `?` is any one character and `*` is the rest of the name (even an empty rest)?
     /// A name with no NUL in its twenty bytes is twenty long.
+    #[optimize(size)]
     pub(super) fn entry_matches(pattern: &[u8], entry: &[u8; FRAME_SIZE], wildcards: bool) -> bool {
         let name = &entry[E_NAME..E_NAME + MAX_NAME_LEN + 1];
         let len = name.iter().position(|&b| b == 0).unwrap_or(MAX_NAME_LEN);
@@ -243,6 +248,7 @@ pub(crate) const fn blocks_for(total: usize) -> usize {
     }
 }
 
+#[optimize(size)]
 fn write_u32(buf: &mut [u8], v: u32) {
     buf[0..4].copy_from_slice(&v.to_le_bytes());
 }
@@ -295,6 +301,7 @@ impl<'a> DataCursor<'a> {
         }
     }
 
+    #[optimize(size)]
     fn next_byte<B: Block>(&mut self, dev: &mut B) -> Result<u8> {
         if self.li >= self.blocks.len() {
             return Err(Error::Corrupt);
@@ -318,6 +325,7 @@ impl<'a> DataCursor<'a> {
         Ok(b)
     }
 
+    #[optimize(size)]
     fn read_exact<B: Block>(&mut self, dev: &mut B, out: &mut [u8]) -> Result<()> {
         for b in out.iter_mut() {
             *b = self.next_byte(dev)?;
@@ -349,6 +357,7 @@ impl<'a> DataWriter<'a> {
         }
     }
 
+    #[optimize(size)]
     fn push<B: Block>(&mut self, dev: &mut B, byte: u8) -> Result<()> {
         self.frame[self.off] = byte;
         self.off += 1;
@@ -358,6 +367,7 @@ impl<'a> DataWriter<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn flush_frame<B: Block>(&mut self, dev: &mut B) -> Result<()> {
         if self.li >= self.blocks.len() {
             return Err(Error::NoSpace);
@@ -375,6 +385,7 @@ impl<'a> DataWriter<'a> {
     }
 
     /// Flush a final partial frame (zero-padded).
+    #[optimize(size)]
     fn finish<B: Block>(&mut self, dev: &mut B) -> Result<()> {
         if self.off > 0 {
             self.flush_frame(dev)?;
@@ -403,6 +414,7 @@ impl<B: Block> Card<B> {
     ///
     /// [`Error::Corrupt`] on a checksum mismatch, or whatever the device reports.
     #[inline(never)]
+    #[optimize(size)]
     pub fn read_dir(&mut self, index: usize) -> Result<[u8; FRAME_SIZE]> {
         let mut f = [0u8; FRAME_SIZE];
         self.dev.read_frame(1 + index as u16, &mut f)?;
@@ -413,12 +425,14 @@ impl<B: Block> Card<B> {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn write_dir(&mut self, index: usize, frame: &mut [u8; FRAME_SIZE]) -> Result<()> {
         frame[E_CHK] = checksum(frame);
         self.dev.write_frame(1 + index as u16, frame)
     }
 
     /// True if the card carries the `MC` directory header.
+    #[optimize(size)]
     pub fn is_formatted(&mut self) -> Result<bool> {
         let mut f = [0u8; FRAME_SIZE];
         self.dev.read_frame(0, &mut f)?;
@@ -427,6 +441,7 @@ impl<B: Block> Card<B> {
 
     /// Validate the directory structure shared by strict validation and the
     /// narrowly-scoped legacy-size repair path.
+    #[optimize(size)]
     fn validate_structure(&mut self) -> Result<()> {
         let mut header = [0u8; FRAME_SIZE];
         self.dev.read_frame(0, &mut header)?;
@@ -505,6 +520,7 @@ impl<B: Block> Card<B> {
     /// continuation blocks, and requires each first entry's file size to
     /// equal its allocated chain in 8 KiB units as required by the Sony BIOS.
     /// It performs no writes.
+    #[optimize(size)]
     pub fn validate_filesystem(&mut self) -> Result<()> {
         self.validate_structure()?;
         for first in 0..block_count() {
@@ -523,6 +539,7 @@ impl<B: Block> Card<B> {
 
     /// Lay down a fresh, empty directory (byte-identical to a BIOS format's
     /// system area). Data blocks are left as-is; the directory marks them free.
+    #[optimize(size)]
     pub fn format(&mut self) -> Result<()> {
         // Frame 0: "MC" header.
         let mut hdr = [0u8; FRAME_SIZE];
@@ -560,6 +577,7 @@ impl<B: Block> Card<B> {
     }
 
     /// Number of free 8 KiB blocks.
+    #[optimize(size)]
     pub fn free_blocks(&mut self) -> Result<usize> {
         let mut n = 0;
         for i in 0..block_count() {
@@ -575,6 +593,7 @@ impl<B: Block> Card<B> {
     /// # Errors
     ///
     /// As [`read_dir`](Self::read_dir), for any entry it walks.
+    #[optimize(size)]
     pub fn find(&mut self, name: &[u8]) -> Result<Option<usize>> {
         for i in 0..block_count() {
             let e = self.read_dir(i)?;
@@ -592,6 +611,7 @@ impl<B: Block> Card<B> {
     /// [`Error::Corrupt`] on a loop, an overrun, a link out of range or a state that is not a
     /// file block, or as [`read_dir`](Self::read_dir).
     #[inline(never)]
+    #[optimize(size)]
     pub fn chain(&mut self, first: usize) -> Result<Chain> {
         let mut blocks = [0u8; DATA_BLOCKS];
         let mut len = 0;
@@ -627,6 +647,7 @@ impl<B: Block> Card<B> {
     /// # Errors
     ///
     /// [`Error::Corrupt`] on a checksum mismatch unless it is accepted, or what the device reports.
+    #[optimize(size)]
     pub fn read_dir_with(&mut self, index: usize, options: DirOptions) -> Result<[u8; FRAME_SIZE]> {
         if options.accept_bad_checksum {
             let mut f = [0u8; FRAME_SIZE];
@@ -643,6 +664,7 @@ impl<B: Block> Card<B> {
     /// # Errors
     ///
     /// As [`read_dir_with`](Self::read_dir_with), for any entry it walks.
+    #[optimize(size)]
     pub fn find_with(&mut self, name: &[u8], options: DirOptions) -> Result<Option<usize>> {
         for i in 0..block_count() {
             let e = self.read_dir_with(i, options)?;
@@ -663,6 +685,7 @@ impl<B: Block> Card<B> {
     /// # Errors
     ///
     /// As [`chain`](Self::chain) unless `stop_at_bad_link` turns the fault into an end.
+    #[optimize(size)]
     pub fn chain_with(&mut self, first: usize, options: DirOptions) -> Result<Chain> {
         if !options.stop_at_bad_link {
             if !options.accept_bad_checksum {
@@ -673,6 +696,7 @@ impl<B: Block> Card<B> {
         self.chain_walk(first, options, false)
     }
 
+    #[optimize(size)]
     fn chain_walk(
         &mut self,
         first: usize,
@@ -712,6 +736,7 @@ impl<B: Block> Card<B> {
     }
 
     /// List all files. Returns the number written to `out` (capped at its len).
+    #[optimize(size)]
     pub fn list(&mut self, out: &mut [Entry]) -> Result<usize> {
         let mut n = 0;
         for i in 0..block_count() {
@@ -736,6 +761,7 @@ impl<B: Block> Card<B> {
     }
 
     /// Delete `name`, freeing its blocks. `Ok(())` even if it did not exist.
+    #[optimize(size)]
     pub fn delete(&mut self, name: &str) -> Result<()> {
         let name = name.as_bytes();
         let Some(first) = self.find(name)? else {
@@ -760,11 +786,13 @@ impl<B: Block> Card<B> {
     /// returns [`Error::NoSpace`] without touching the card. `name` is the BIOS file name (product code + label, <= 20 ASCII);
     /// `title` is the human-readable label shown by the card manager (<= 32
     /// ASCII).
+    #[optimize(size)]
     pub fn write(&mut self, name: &str, title: &str, data: &[u8]) -> Result<()> {
         self.write_inner(name, title, data, false, data.len() as u32, None)
     }
 
     /// Write an uncompressed save with a caller-supplied native 16×16 icon.
+    #[optimize(size)]
     pub fn write_with_icon(
         &mut self,
         name: &str,
@@ -779,6 +807,7 @@ impl<B: Block> Card<B> {
     /// receives the compressor output and must be at least `data.len()` bytes;
     /// if compression does not shrink the data, it is stored as-is.
     #[cfg(feature = "compress")]
+    #[optimize(size)]
     pub fn write_compressed(
         &mut self,
         name: &str,
@@ -794,6 +823,7 @@ impl<B: Block> Card<B> {
         }
     }
 
+    #[optimize(size)]
     fn write_inner(
         &mut self,
         name: &str,
@@ -899,6 +929,7 @@ impl<B: Block> Card<B> {
     /// Directory indices of every file called `name`, as bit masks: the first
     /// entries and every entry of the chains they own. Normally one file, but a
     /// card pulled during a replacement can leave the old and new copies both.
+    #[optimize(size)]
     fn same_name_blocks(&mut self, name: &[u8]) -> Result<Replaced> {
         let mut found = Replaced {
             first_entries: 0,
@@ -919,6 +950,7 @@ impl<B: Block> Card<B> {
     }
 
     /// Mark every directory entry in `mask` free, lowest index first.
+    #[optimize(size)]
     fn free_blocks_in(&mut self, mask: u16) -> Result<()> {
         for i in 0..block_count() {
             if mask & (1 << i) != 0 {
@@ -933,6 +965,7 @@ impl<B: Block> Card<B> {
     }
 
     /// Write the `SC` title header + default icon into a file's first block.
+    #[optimize(size)]
     fn write_title(
         &mut self,
         phys_block: u8,
@@ -971,6 +1004,7 @@ impl<B: Block> Card<B> {
     /// Read a save into `buf`. Returns the payload length. Transparently
     /// decompresses if the save was written with [`Card::write_compressed`]
     /// (requires the `compress` feature).
+    #[optimize(size)]
     pub fn read(&mut self, name: &str, buf: &mut [u8]) -> Result<usize> {
         let name = name.as_bytes();
         let first = self.find(name)?.ok_or(Error::NotFound)?;
@@ -1047,6 +1081,7 @@ impl<B: Block> Card<B> {
 // Name / title helpers.
 // --------------------------------------------------------------------------
 
+#[optimize(size)]
 fn validate_name(name: &[u8]) -> Result<()> {
     if name.is_empty() || name.len() > MAX_NAME_LEN {
         return Err(Error::BadName);
@@ -1057,6 +1092,7 @@ fn validate_name(name: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[optimize(size)]
 fn validate_title(title: &str) -> Result<()> {
     if title.is_empty() || title.len() > 32 {
         return Err(Error::BadName);
@@ -1064,12 +1100,14 @@ fn validate_title(title: &str) -> Result<()> {
     Ok(())
 }
 
+#[optimize(size)]
 fn entry_name_eq(entry: &[u8; FRAME_SIZE], name: &[u8]) -> bool {
     let mut buf = [0u8; MAX_NAME_LEN + 1];
     let len = copy_entry_name(entry, &mut buf) as usize;
     &buf[..len] == name
 }
 
+#[optimize(size)]
 fn copy_entry_name(entry: &[u8; FRAME_SIZE], out: &mut [u8; MAX_NAME_LEN + 1]) -> u8 {
     let mut len = 0;
     while len < MAX_NAME_LEN {
@@ -1088,6 +1126,7 @@ fn copy_entry_name(entry: &[u8; FRAME_SIZE], out: &mut [u8; MAX_NAME_LEN + 1]) -
 // --------------------------------------------------------------------------
 
 /// 16-entry BGR555 palette: transparent, frame, fill, accent.
+#[optimize(size)]
 fn default_clut() -> [u16; 16] {
     let mut c = [0u16; 16];
     c[0] = 0x0000; // background
@@ -1098,6 +1137,7 @@ fn default_clut() -> [u16; 16] {
 }
 
 /// Draw a 16x16 4bpp icon: a bordered blue square with an accent corner.
+#[optimize(size)]
 fn default_icon(out: &mut [u8; FRAME_SIZE]) {
     for y in 0..16usize {
         for x in 0..16usize {

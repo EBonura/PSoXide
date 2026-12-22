@@ -54,6 +54,10 @@
 
 #![no_std]
 #![allow(clippy::result_unit_err)]
+// The filesystem and the frame transfers are `#[optimize(size)]`: a byte on the card's serial link
+// takes about 1,000 CPU cycles, so their speed never shows, and a game keeps them resident. The
+// compressor stays at full speed: it runs between frames, with no link to wait for.
+#![feature(optimize_attribute)]
 
 mod fs;
 pub use fs::{dir, Chain, DirOptions};
