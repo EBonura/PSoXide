@@ -1,4 +1,4 @@
-//! Integrated loudness after ITU-R BS.1770 / EBU R128 for one channel: the
+//! Integrated loudness after ITU-R BS.1770 / EBU R128 for one or two channels: the
 //! K-weighting filters (a high shelf, then a high-pass), 400 ms blocks every
 //! 100 ms, the absolute gate at -70 LUFS and the relative gate 10 LU below
 //! the ungated mean. Filter coefficients are derived for the stream's own
@@ -58,19 +58,44 @@ fn high_pass(fs: f64) -> Biquad {
 /// `fs` Hz, or `None` when the signal is too short or too quiet to gate.
 #[must_use]
 pub fn integrated(samples: &[f64], fs: f64) -> Option<f64> {
+    integrated_channels(&[samples], fs)
+}
+
+/// [`integrated`] for left and right channels of one length: a block's energy is the sum of the
+/// channels', each at weight 1.0 (the surround weights are not modelled).
+///
+/// # Panics
+///
+/// Panics if the channels differ in length.
+#[must_use]
+pub fn integrated_channels(channels: &[&[f64]], fs: f64) -> Option<f64> {
+    let len = channels.first().map_or(0, |channel| channel.len());
+    assert!(
+        channels.iter().all(|channel| channel.len() == len),
+        "channels differ in length"
+    );
     let block = (0.4 * fs).round() as usize;
     let step = (0.1 * fs).round() as usize;
-    if step == 0 || samples.len() < block {
+    if step == 0 || len < block {
         return None;
     }
-    let mut weighted = samples.to_vec();
-    shelf(fs).run(&mut weighted);
-    high_pass(fs).run(&mut weighted);
+    let weighted: Vec<Vec<f64>> = channels
+        .iter()
+        .map(|channel| {
+            let mut weighted = channel.to_vec();
+            shelf(fs).run(&mut weighted);
+            high_pass(fs).run(&mut weighted);
+            weighted
+        })
+        .collect();
     let mut energies = Vec::new();
     let mut start = 0;
-    while start + block <= weighted.len() {
-        let sum: f64 = weighted[start..start + block].iter().map(|v| v * v).sum();
-        energies.push(sum / block as f64);
+    while start + block <= len {
+        let energy = |w: &Vec<f64>| {
+            let sum: f64 = w[start..start + block].iter().map(|v| v * v).sum();
+            sum / block as f64
+        };
+        energies.push(weighted.iter().map(energy).sum());
         start += step;
     }
     let lufs = |z: f64| -0.691 + 10.0 * z.log10();
@@ -105,6 +130,14 @@ mod tests {
             let l = integrated(&sine(fs, 997.0, 1.0, 5.0), fs).unwrap();
             assert!((l + 3.01).abs() < 0.1, "{fs}: {l}");
         }
+    }
+
+    #[test]
+    fn two_equal_channels_read_three_lu_above_one() {
+        let one = sine(37_800.0, 997.0, 0.5, 4.0);
+        let mono = integrated(&one, 37_800.0).unwrap();
+        let stereo = integrated_channels(&[&one, &one], 37_800.0).unwrap();
+        assert!((stereo - mono - 3.01).abs() < 0.01, "{mono} {stereo}");
     }
 
     #[test]
