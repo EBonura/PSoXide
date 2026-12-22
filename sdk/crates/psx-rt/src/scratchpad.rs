@@ -357,8 +357,8 @@ impl<const START: usize, const END: usize> ScratchpadStack<START, END> {
     /// Run `f` with `$sp` in this region and return its result.
     ///
     /// The switch is a 10-instruction trampoline after a 4-instruction `$sp`
-    /// test. Already on a scratchpad stack, it calls `f` in place. On the host there is no scratchpad and
-    /// it only calls `f`.
+    /// test. Already on a scratchpad stack, it calls the same entry in place, so `f`'s body is linked once.
+    /// On the host there is no scratchpad and it only calls `f`.
     ///
     /// # Safety
     ///
@@ -380,13 +380,18 @@ impl<const START: usize, const END: usize> ScratchpadStack<START, END> {
         let in_window = crate::scratchpad_window::is_active();
         #[cfg(not(feature = "scratchpad-window"))]
         let in_window = false;
-        if is_on_scratchpad_stack() || in_window {
-            return f();
-        }
         let mut frame = Frame::<F, R> {
             f: ManuallyDrop::new(f),
             result: MaybeUninit::uninit(),
         };
+        if is_on_scratchpad_stack() || in_window {
+            // The entry, not `f` itself: calling `f` here would link its whole inlined body a second time.
+            // SAFETY: the entry reads `frame` exactly once and writes the result before returning.
+            unsafe {
+                Self::stack_entry::<R, F>((&raw mut frame).cast::<u8>());
+                return frame.result.assume_init();
+            }
+        }
         #[cfg(feature = "scratchpad-stack-check")]
         check::before(region);
         // SAFETY: the stack top is 8-byte aligned and inside the scratchpad
