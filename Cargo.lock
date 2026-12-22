@@ -904,6 +904,7 @@ dependencies = [
 name = "psxed-audio"
 version = "0.1.0"
 dependencies = [
+ "psx-audio-cook",
  "psx-hw",
  "psxed-format",
  "serde",
