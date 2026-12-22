@@ -17,6 +17,7 @@
 
 #![no_std]
 #![warn(missing_docs)]
+#![cfg_attr(target_arch = "mips", feature(optimize_attribute))]
 
 pub mod math;
 #[cfg(not(target_arch = "mips"))]

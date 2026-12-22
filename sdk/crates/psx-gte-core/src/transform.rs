@@ -46,7 +46,39 @@ impl Mat3I16 {
     /// output stays in 1.3.12. Saturates each cell to `i16` range --
     /// rotation compositions stay well within, but callers doing
     /// scale-by-100 before compose should watch for truncation.
+    ///
+    /// Two matrices with every cell within +-16384 (4.0) take plain additions: each product is at most
+    /// 2^28, so no sum of three reaches the `i32` limits and the cells are the same.
     pub fn mul(&self, other: &Self) -> Self {
+        if !(self.sums_fit() && other.sums_fit()) {
+            return self.mul_saturating(other);
+        }
+        let mut out = [[0i16; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let sum = i32::from(self.m[i][0]) * i32::from(other.m[0][j])
+                    + i32::from(self.m[i][1]) * i32::from(other.m[1][j])
+                    + i32::from(self.m[i][2]) * i32::from(other.m[2][j]);
+                out[i][j] = clamp_i32_to_i16(sum >> 12);
+            }
+        }
+        Self { m: out }
+    }
+
+    /// Is every cell within +-16384?
+    #[inline]
+    fn sums_fit(&self) -> bool {
+        self.m
+            .iter()
+            .flatten()
+            .all(|&cell| (i32::from(cell) + 16384) as u32 <= 32768)
+    }
+
+    /// [`mul`](Self::mul) for any cells. Out of line and small: a rotation never needs it.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "mips", optimize(size))]
+    fn mul_saturating(&self, other: &Self) -> Self {
         let mut out = [[0i16; 3]; 3];
         for i in 0..3 {
             for j in 0..3 {
@@ -210,6 +242,32 @@ fn clamp_i32_to_i16(value: i32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn product_equals_the_saturating_product() {
+        let mut seed = 0x1357_9bdfu32;
+        let mut cell = |span: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as i32 % (2 * span) - span) as i16
+        };
+        for round in 0..200_000 {
+            // Rotation-sized cells, the +-16384 edge, and cells that need the saturating adds.
+            let span = [4097, 16385, 32768][round % 3];
+            let mut a = Mat3I16::ZERO;
+            let mut b = Mat3I16::ZERO;
+            for i in 0..9 {
+                a.m[i / 3][i % 3] = cell(span);
+                b.m[i / 3][i % 3] = cell(span);
+            }
+            assert_eq!(a.mul(&b), a.mul_saturating(&b), "round {round}");
+        }
+        for a in [i16::MIN, -16385, -16384, 16384, 16385, i16::MAX] {
+            for b in [i16::MIN, -16385, -16384, 16384, 16385, i16::MAX] {
+                let (a, b) = (Mat3I16 { m: [[a; 3]; 3] }, Mat3I16 { m: [[b; 3]; 3] });
+                assert_eq!(a.mul(&b), a.mul_saturating(&b));
+            }
+        }
+    }
 
     #[test]
     fn interpolated_rotations_preserve_full_angle_resolution() {
