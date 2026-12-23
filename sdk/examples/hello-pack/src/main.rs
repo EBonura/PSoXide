@@ -11,7 +11,8 @@
 //! packer LZ4/HLZC-frames. Both patterns are recomputed here and must match
 //! `tools/hello_pack_fixture.py` byte for byte.
 //!
-//! Steps, each shown as a line: prepare the reader, locate + load + FNV-check
+//! Steps, each shown as a line: prepare the reader, read six sectors with the
+//! calls that outlast a bad disc, locate + load + FNV-check
 //! + content-check the raw chunk, the same for the compressed chunk through
 //! `load_chunk_decompressed`, and a lookup of an absent id. A green screen
 //! with `ALL PASS` means table scan (straddle included), payload streaming,
@@ -28,6 +29,7 @@ use psx_font::fonts::BASIC;
 use psx_font::FontAtlas;
 use psx_gpu::display::{DisplayConfig, DoubleBuffer, Resolution, VideoMode};
 use psx_gpu::Gpu;
+use psx_io::cd::reader::disc_failures;
 use psx_pack::cd::{
     find_entry, load_chunk, load_chunk_decompressed, SectorReader, SECTOR_WORDS,
     WORLD_PACK_DEFAULT_LBA,
@@ -75,7 +77,7 @@ static mut DST: [u32; DST_WORDS] = [0; DST_WORDS];
 
 /// Up to this many result lines are recorded, then rendered every frame.
 struct Report {
-    lines: [Line; 12],
+    lines: [Line; 13],
     len: usize,
     all_ok: bool,
     failed: &'static str,
@@ -90,7 +92,7 @@ struct Line {
 impl Report {
     fn new() -> Self {
         Report {
-            lines: [Line { text: "", ok: true }; 12],
+            lines: [Line { text: "", ok: true }; 13],
             len: 0,
             all_ok: true,
             failed: "",
@@ -146,6 +148,26 @@ fn run(rd: &mut SectorReader) -> Report {
     // The reader holds VBlank-only I_MASK from here to its last stop(), which
     // matches what psx_rt::interrupts installs for wait_vblank anyway.
     if !rep.check("PREPARE", rd.prepare()) {
+        return rep;
+    }
+
+    // The pack's first six sectors by the calls that outlast a bad disc: as one stream, then one
+    // by one. The same bytes both times, and nothing counted as failing at the end.
+    let hash = |h: u32, s: &[u32; SECTOR_WORDS]| s.iter().fold(h, |h, w| h.rotate_left(1) ^ w);
+    let sectors = WORLD_PACK_DEFAULT_LBA..WORLD_PACK_DEFAULT_LBA + 6;
+    let (mut stream, mut single) = (0, 0);
+    rd.start_steady(sectors.start);
+    for lba in sectors.clone() {
+        rd.next_steady(lba, scratch);
+        stream = hash(stream, scratch);
+    }
+    rd.stop();
+    for lba in sectors {
+        rd.read_at_steady(lba, scratch);
+        single = hash(single, scratch);
+    }
+    let steady = stream == single && stream != 0 && disc_failures() == 0;
+    if !rep.check("STEADY", steady) {
         return rep;
     }
 

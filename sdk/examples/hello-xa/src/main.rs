@@ -131,6 +131,7 @@ fn main() {
         previous = pad;
         if player.poll() == Event::Looped {
             loops += 1;
+            psx_rt::tty::println("hello-xa: LOOPED");
         }
 
         let bg = if error { (34, 10, 10) } else { (10, 24, 34) };
