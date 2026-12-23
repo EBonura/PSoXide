@@ -896,6 +896,37 @@ impl SectorReader {
         crate::iso::find(sector, |lba, into| self.read_at(lba, into), from, path)
     }
 
+    /// [`iso::find_in_root_retrying`](crate::iso::find_in_root_retrying) over this reader: `names`
+    /// looked up in the root directory, each failed read tried again the way
+    /// [`read_at_steady`](Self::read_at_steady) does for as long as `keep_trying(failed)` says so.
+    /// Prepares the drive itself and leaves it quiet. [`disc_failures`] is 0 again afterwards,
+    /// found or not. For the lookup of the song files at boot, where a program can go on without
+    /// them but should not lose them to one bad read.
+    #[inline(never)]
+    pub fn find_in_root_retrying(
+        &mut self,
+        sector: &mut crate::iso::Sector,
+        names: &[&str],
+        out: &mut [Option<crate::iso::Extent>],
+        keep_trying: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
+        let mut failed = false;
+        let read = |lba, into: &mut crate::iso::Sector| {
+            if failed {
+                self.failed_again();
+            }
+            failed = !(self.prepare_for_try() && self.read_at(lba, into));
+            if !failed {
+                set_failures(0);
+            }
+            !failed
+        };
+        let found = crate::iso::find_in_root_retrying(sector, read, keep_trying, names, out);
+        self.stop();
+        set_failures(0);
+        found
+    }
+
     /// [`stop`](Self::stop), then wait until the drive has really stopped, with
     /// the protocol the console needs ([`pause::pause_until_stopped`]): wait for
     /// the second response up to [`pause::COMPLETE_WAIT`], settle by status

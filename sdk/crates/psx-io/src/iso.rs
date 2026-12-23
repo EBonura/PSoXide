@@ -232,6 +232,37 @@ pub fn find_in_root(
     true
 }
 
+/// [`find_in_root`] for a disc that may not read at the first try: a sector that fails is read
+/// again for as long as `keep_trying(failed)` says so, `failed` being the tries of that sector so
+/// far. A program that looks its songs up once at boot would otherwise lose them until it is
+/// started again. [`SectorReader::find_in_root_retrying`] is this over the polled reader.
+///
+/// `false` only when `keep_trying` gave up or the volume descriptor is not one. `true` with a
+/// `None` in `out` means the root was read and the file is not on the disc, so a caller can tell
+/// a disc without music from one it could not read. Always inlined, like [`find`].
+///
+/// [`SectorReader::find_in_root_retrying`]: crate::cd::reader::SectorReader::find_in_root_retrying
+#[inline(always)]
+pub fn find_in_root_retrying(
+    sector: &mut Sector,
+    mut read: impl FnMut(u32, &mut Sector) -> bool,
+    mut keep_trying: impl FnMut(u32) -> bool,
+    names: &[&str],
+    out: &mut [Option<Extent>],
+) -> bool {
+    let read = |lba, into: &mut Sector| {
+        let mut failed = 0u32;
+        while !read(lba, into) {
+            failed = failed.saturating_add(1);
+            if !keep_trying(failed) {
+                return false;
+            }
+        }
+        true
+    };
+    find_in_root(sector, read, names, out)
+}
+
 /// [`find_in_root`] on the HOST disc: the root directory of the whole disc the console booted
 /// (volume descriptor at absolute sector 16), not of this program's own image.
 ///
@@ -693,6 +724,51 @@ mod tests {
             calls == 1 && im.reader(&mut Vec::new())(lba, into)
         };
         assert!(!find_in_root(&mut sector, flaky, &["MUSIC.XA"], &mut out));
+    }
+
+    /// Every sector of the lookup fails `bad` times before it reads.
+    fn retrying(im: &Image, bad: u32, limit: u32, out: &mut [Option<Extent>]) -> (bool, Vec<u32>) {
+        let mut log = Vec::new();
+        let (mut last, mut tries) = (u32::MAX, 0);
+        let read = |lba: u32, into: &mut Sector| {
+            log.push(lba);
+            tries = if lba == last { tries + 1 } else { 1 };
+            last = lba;
+            tries > bad && im.reader(&mut Vec::new())(lba, into)
+        };
+        let names = ["MUSIC.XA", "ABSENT.XA"];
+        let mut sector = [0; SECTOR_WORDS];
+        let ok = find_in_root_retrying(&mut sector, read, |failed| failed < limit, &names, out);
+        (ok, log)
+    }
+
+    #[test]
+    fn a_failed_lookup_read_is_tried_again_at_the_same_sector() {
+        let im = standard();
+        let mut out = [Some((9, 9)); 2];
+        let (ok, clean) = retrying(&im, 0, 1, &mut out);
+        assert!(ok);
+        assert_eq!(out, [Some((40, 4_096_000)), None]);
+        out = [Some((9, 9)); 2];
+        let (ok, log) = retrying(&im, 3, 9, &mut out);
+        assert!(ok, "a disc that reads in the end");
+        assert_eq!(out, [Some((40, 4_096_000)), None]);
+        let each: Vec<u32> = clean.iter().flat_map(|&lba| [lba; 4]).collect();
+        assert_eq!(log, each);
+    }
+
+    #[test]
+    fn a_lookup_ends_when_the_caller_gives_up_or_the_disc_is_not_one() {
+        let mut out = [Some((9, 9)); 2];
+        let (ok, log) = retrying(&standard(), 5, 5, &mut out);
+        assert!(!ok);
+        assert_eq!((log, out), (vec![PVD_LBA; 5], [None; 2]));
+        let (ok, log) = retrying(&Image::new(), 0, 5, &mut out);
+        assert!(
+            !ok,
+            "a sector that reads and is no descriptor is not read again"
+        );
+        assert_eq!(log, [PVD_LBA]);
     }
 
     #[test]

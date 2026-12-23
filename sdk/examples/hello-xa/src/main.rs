@@ -49,10 +49,10 @@ fn find_songs(cd: Cd) -> (Option<File>, Cd) {
 }
 
 fn lookup(reader: &mut SectorReader, sector: &mut [u32; SECTOR_WORDS]) -> Option<File> {
-    if !reader.prepare() {
-        return None;
-    }
-    let (lba, size) = reader.find(sector, None, &[SONGS_FILE])?;
+    // One bad read must not cost the program its music: try each sector up to thirty times.
+    let mut found = [None];
+    reader.find_in_root_retrying(sector, &[SONGS_FILE], &mut found, &mut |failed| failed < 30);
+    let (lba, size) = found[0]?;
     Some(File::from_directory_entry(lba, size, FILE_NUMBER, SPEED))
 }
 
