@@ -263,17 +263,28 @@ impl Transport for CardBus {
 fn read(bus: &mut CardBus, frame: u16) -> (Result<()>, [u8; FRAME_SIZE], TransportTrace) {
     let mut out = [0u8; FRAME_SIZE];
     let mut trace = TransportTrace::new();
-    let result = transact(bus, Slot::One, Timing::default(), &mut trace, |link| {
-        link.read_frame(frame, &mut out)
-    });
+    let result = read_transaction(
+        bus,
+        Slot::One,
+        Timing::default(),
+        &mut trace,
+        frame,
+        &mut out,
+    );
     (result, out, trace)
 }
 
 fn write(bus: &mut CardBus, frame: u16, data: &[u8; FRAME_SIZE]) -> (Result<()>, TransportTrace) {
     let mut trace = TransportTrace::new();
-    let result = transact(bus, Slot::One, Timing::default(), &mut trace, |link| {
-        link.write_frame(frame, data)
-    });
+    let result = write_transaction(
+        bus,
+        Slot::One,
+        Timing::default(),
+        &mut trace,
+        frame,
+        data,
+        false,
+    );
     (result, trace)
 }
 

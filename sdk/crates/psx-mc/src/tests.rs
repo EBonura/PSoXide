@@ -2,6 +2,8 @@
 //! Host tests for the filesystem, run against an in-memory [`RamCard`] so the
 //! whole directory/allocation/container logic is exercised without hardware.
 
+extern crate std;
+
 use crate::{
     Block, Card, DirOptions, Entry, Error, RamCard, SaveIcon, DATA_BLOCKS, FRAMES_PER_BLOCK,
     FRAME_SIZE,
@@ -696,4 +698,217 @@ fn the_borrowed_directory_forms_equal_the_card_forms() {
         clean |= !any_bad;
     }
     assert!(unformatted && damaged && clean);
+}
+
+/// How [`FailingCard`] misbehaves at its chosen transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// Nothing answers from there on.
+    Pulled,
+    /// One transaction fails and the card then answers again.
+    Glitch,
+    /// The write is acknowledged and not kept.
+    LostWrite,
+    /// The write is acknowledged with one bit wrong.
+    BadWrite,
+}
+
+/// A card that fails at transaction `at`, reads and writes counted alike.
+struct FailingCard {
+    inner: RamCard,
+    fault: Fault,
+    at: usize,
+    count: usize,
+    hit: bool,
+}
+
+impl FailingCard {
+    fn new(image: &[u8], fault: Fault, at: usize) -> Self {
+        FailingCard {
+            inner: RamCard::from_image(image).unwrap(),
+            fault,
+            at,
+            count: 0,
+            hit: false,
+        }
+    }
+
+    fn fails_now(&mut self, write: bool) -> bool {
+        let n = self.count;
+        self.count += 1;
+        let fails = match self.fault {
+            Fault::Pulled => n >= self.at,
+            Fault::Glitch => n == self.at,
+            // The first write at or after the chosen transaction.
+            Fault::LostWrite | Fault::BadWrite => write && !self.hit && n >= self.at,
+        };
+        self.hit |= fails;
+        fails
+    }
+}
+
+impl Block for FailingCard {
+    fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> crate::Result<()> {
+        if self.fails_now(false) {
+            out.fill(0xff);
+            return Err(Error::NoCard);
+        }
+        self.inner.read_frame(frame, out)
+    }
+    fn write_frame(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> crate::Result<()> {
+        if !self.fails_now(true) {
+            return self.inner.write_frame(frame, data);
+        }
+        match self.fault {
+            Fault::Pulled | Fault::Glitch => Err(Error::NoCard),
+            Fault::LostWrite => Ok(()),
+            Fault::BadWrite => {
+                let mut data = *data;
+                data[8] ^= 0x10;
+                self.inner.write_frame(frame, &data)
+            }
+        }
+    }
+}
+
+const OTHER_BEFORE: &str = "BASLUS-99999OTHER01";
+const OTHER_AFTER: &str = "BASLUS-99999OTHER02";
+
+/// NAME holds two blocks between two other games' saves. Directory entries: OTHER_BEFORE 0 and 1,
+/// NAME 2 and 3, OTHER_AFTER 4.
+fn shared_card(old: &[u8]) -> std::vec::Vec<u8> {
+    let mut c = fresh();
+    c.write(OTHER_BEFORE, "A", &[0xa1; 9_000]).unwrap();
+    c.write(NAME, "T", old).unwrap();
+    c.write(OTHER_AFTER, "B", &[0xb2; 700]).unwrap();
+    c.into_inner().image().to_vec()
+}
+
+/// The other games' directory entries and blocks are the bytes they were.
+fn assert_others_untouched(before: &[u8], after: &[u8], what: &str) {
+    const BLOCK: usize = FRAMES_PER_BLOCK * FRAME_SIZE;
+    assert_eq!(before[..FRAME_SIZE], after[..FRAME_SIZE], "{what}: header");
+    for index in [0, 1, 4] {
+        let entry = (1 + index) * FRAME_SIZE;
+        assert_eq!(
+            before[entry..entry + FRAME_SIZE],
+            after[entry..entry + FRAME_SIZE],
+            "{what}: entry {index}"
+        );
+        let block = (1 + index) * BLOCK;
+        assert!(
+            before[block..block + BLOCK] == after[block..block + BLOCK],
+            "{what}: block {index}"
+        );
+    }
+}
+
+/// Run `operation` with the fault at every transaction until it finishes without meeting it.
+/// `check` sees the result and the card image as it is left.
+fn at_every_transaction(
+    image: &[u8],
+    fault: Fault,
+    operation: impl Fn(&mut Card<FailingCard>) -> crate::Result<()>,
+    check: impl Fn(crate::Result<()>, &[u8], &str),
+) -> usize {
+    for at in 0.. {
+        let mut card = Card::new(FailingCard::new(image, fault, at));
+        let result = operation(&mut card);
+        let device = card.into_inner();
+        let what = std::format!("{fault:?} at {at}");
+        assert_others_untouched(image, device.inner.image(), &what);
+        if !device.hit {
+            assert_eq!(result, Ok(()), "{what}");
+            return at;
+        }
+        check(result, device.inner.image(), &what);
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_card_failing_at_any_transaction_keeps_every_save() {
+    let (old, new) = ([0x11u8; 9_000], [0x22u8; 10_000]);
+    let image = shared_card(&old);
+    type Write = fn(&mut Card<FailingCard>, &[u8]) -> crate::Result<()>;
+    let writes: [Write; 2] = [
+        |c, data| c.write(NAME, "T", data),
+        |c, data| c.write_verified(NAME, "T", data, None),
+    ];
+    for write in writes {
+        for fault in [Fault::Pulled, Fault::Glitch] {
+            let runs = at_every_transaction(
+                &image,
+                fault,
+                |c| write(c, &new),
+                |result, after, what| {
+                    assert_eq!(result, Err(Error::NoCard), "{what}");
+                    let mut c = Card::new(RamCard::from_image(after).unwrap());
+                    let mut buf = [0u8; 10_000];
+                    let n = c.read(NAME, &mut buf).unwrap();
+                    assert!(buf[..n] == old || buf[..n] == new, "{what}");
+                    // The next attempt on the same card succeeds. A failure between the two
+                    // entries of a save strands its continuation block, and nothing more.
+                    c.write(NAME, "T", &new).unwrap();
+                    let free = c.free_blocks().unwrap();
+                    assert!(
+                        (DATA_BLOCKS - 6..=DATA_BLOCKS - 5).contains(&free),
+                        "{what}"
+                    );
+                },
+            );
+            assert!(runs > 80, "{runs} transactions");
+        }
+    }
+}
+
+#[test]
+fn a_verified_write_keeps_the_old_save_when_the_card_loses_a_frame() {
+    let (old, new) = ([0x11u8; 9_000], [0x22u8; 10_000]);
+    let image = shared_card(&old);
+    for fault in [Fault::LostWrite, Fault::BadWrite] {
+        at_every_transaction(
+            &image,
+            fault,
+            |c| c.write_verified(NAME, "T", &new, None),
+            |result, after, what| {
+                assert_eq!(result, Err(Error::BadChecksum), "{what}");
+                let mut c = Card::new(RamCard::from_image(after).unwrap());
+                let mut buf = [0u8; 10_000];
+                match c.read(NAME, &mut buf) {
+                    Ok(n) => assert!(buf[..n] == old || buf[..n] == new, "{what}"),
+                    // A damaged directory entry stops every walk and is reported, never guessed at.
+                    Err(e) => assert_eq!((fault, e), (Fault::BadWrite, Error::Corrupt), "{what}"),
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn a_failed_delete_or_read_never_touches_another_save() {
+    let old = [0x11u8; 9_000];
+    let image = shared_card(&old);
+    for fault in [Fault::Pulled, Fault::Glitch] {
+        at_every_transaction(
+            &image,
+            fault,
+            |c| c.delete(NAME),
+            |result, _, what| assert_eq!(result, Err(Error::NoCard), "{what}"),
+        );
+        at_every_transaction(
+            &image,
+            fault,
+            |c| {
+                let mut buf = [0u8; 9_000];
+                let n = c.read(NAME, &mut buf)?;
+                assert_eq!(buf[..n], old);
+                Ok(())
+            },
+            |result, after, what| {
+                assert_eq!(result, Err(Error::NoCard), "{what}");
+                assert!(after == image, "{what}: a read wrote");
+            },
+        );
+    }
 }
