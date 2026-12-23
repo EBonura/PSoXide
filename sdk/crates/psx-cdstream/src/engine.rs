@@ -647,6 +647,11 @@ where
         self.config = config;
     }
 
+    /// Change [`Config::double_speed`] alone. It applies from the next transfer.
+    pub fn set_double_speed(&mut self, on: bool) {
+        self.config.double_speed = on;
+    }
+
     /// The drive layer.
     pub fn hw(&self) -> &H {
         &self.hw

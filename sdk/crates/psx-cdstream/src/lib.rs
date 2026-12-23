@@ -172,6 +172,7 @@ pub use console::*;
 #[cfg(any(target_arch = "mips", doc))]
 pub mod drain;
 pub mod prefetch;
+pub mod required;
 
 pub use engine::*;
 pub use hw::CdHw;

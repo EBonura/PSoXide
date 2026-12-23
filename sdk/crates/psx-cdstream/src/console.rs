@@ -1051,6 +1051,14 @@ pub mod counted {
     use super::Counted;
     lean_front!(Counted);
 
+    /// Read at double speed or not, from the next transfer on. See
+    /// [`Engine::set_double_speed`](crate::Engine::set_double_speed).
+    #[inline(never)]
+    #[optimize(size)]
+    pub fn set_double_speed(on: bool) {
+        with_engine(|engine| engine.set_double_speed(on));
+    }
+
     /// Requests accepted so far, parks included (a refused submit is not counted), wrapping at
     /// 2^32; see [`submissions`](fn@crate::submissions). One volatile load, no masking: a head
     /// parked at the last park is still there while this equals its value at the park's

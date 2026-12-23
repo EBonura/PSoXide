@@ -15,6 +15,7 @@
 pub mod audio;
 pub mod pause;
 pub mod reader;
+pub mod retry;
 pub mod wait;
 pub mod xa;
 pub mod xa_clock;
