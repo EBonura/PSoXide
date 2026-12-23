@@ -298,11 +298,14 @@ fn block_count() -> usize {
 /// One operation in progress: the device, the one frame every step works on, the block chain of
 /// the file in hand and the position in it.
 ///
-/// It is not generic, and its entry points are never inlined, so a program links one copy
-/// whatever card types it uses, and that copy stays size-optimised: an inlined
-/// `#[optimize(size)]` function takes on its caller's optimisation level.
-pub(crate) struct Fs<'a> {
-    dev: &'a mut dyn Block,
+/// It calls its device directly, so a program links one copy for each card type it uses. A copy
+/// shared through function pointers is smaller for a program with two types, but the stack guard
+/// refuses a call through a register, and a trait object's table would sit in resident data and
+/// point into an overlay that is not loaded. The entry points are never inlined, so the copy
+/// stays size-optimised: an inlined `#[optimize(size)]` function takes on its caller's
+/// optimisation level.
+pub(crate) struct Fs<'a, D: Block> {
+    dev: &'a mut D,
     frame: [u8; FRAME_SIZE],
     chain: Chain,
     /// The directory entry [`Fs::seek`] found.
@@ -311,9 +314,9 @@ pub(crate) struct Fs<'a> {
     at: usize,
 }
 
-impl<'a> Fs<'a> {
+impl<'a, D: Block> Fs<'a, D> {
     #[inline(always)]
-    pub(crate) fn new(dev: &'a mut dyn Block) -> Self {
+    pub(crate) fn new(dev: &'a mut D) -> Self {
         Fs {
             dev,
             frame: [0; FRAME_SIZE],
@@ -507,7 +510,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn is_formatted(dev: &mut dyn Block) -> Result<bool> {
+    fn is_formatted(dev: &mut D) -> Result<bool> {
         // "Not formatted" can lead to an offer to erase the card, so one odd read is not enough.
         let mut fs = Fs::new(dev);
         Ok(fs.load_header()? || fs.load_header()?)
@@ -515,7 +518,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn read_dir(dev: &mut dyn Block, index: usize, checked: bool) -> Result<[u8; FRAME_SIZE]> {
+    fn read_dir(dev: &mut D, index: usize, checked: bool) -> Result<[u8; FRAME_SIZE]> {
         let mut fs = Fs::new(dev);
         if checked {
             fs.load_dir(index)?;
@@ -527,7 +530,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn find(dev: &mut dyn Block, name: &[u8]) -> Result<Option<usize>> {
+    fn find(dev: &mut D, name: &[u8]) -> Result<Option<usize>> {
         let mut fs = Fs::new(dev);
         match fs.seek(name) {
             Ok(()) => Ok(Some(fs.entry)),
@@ -538,7 +541,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn chain(dev: &mut dyn Block, first: usize) -> Result<Chain> {
+    fn chain(dev: &mut D, first: usize) -> Result<Chain> {
         let mut fs = Fs::new(dev);
         fs.load_chain(first)?;
         Ok(fs.chain)
@@ -546,7 +549,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn free_blocks(dev: &mut dyn Block) -> Result<usize> {
+    fn free_blocks(dev: &mut D) -> Result<usize> {
         let mut fs = Fs::new(dev);
         let mut n = 0;
         for i in 0..block_count() {
@@ -558,7 +561,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn list(dev: &mut dyn Block, out: &mut [Entry]) -> Result<usize> {
+    fn list(dev: &mut D, out: &mut [Entry]) -> Result<usize> {
         let mut fs = Fs::new(dev);
         let mut n = 0;
         for i in 0..block_count() {
@@ -584,7 +587,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn format(dev: &mut dyn Block) -> Result<()> {
+    fn format(dev: &mut D) -> Result<()> {
         let mut fs = Fs::new(dev);
         // Frame 0: "MC" header.
         fs.frame[0] = b'M';
@@ -612,7 +615,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn delete(dev: &mut dyn Block, name: &[u8]) -> Result<()> {
+    fn delete(dev: &mut D, name: &[u8]) -> Result<()> {
         let mut fs = Fs::new(dev);
         let owned = fs.entries_of(name)?;
         fs.free_blocks_in(owned.first_entries)?;
@@ -715,7 +718,7 @@ impl<'a> Fs<'a> {
     #[inline(never)]
     #[optimize(size)]
     fn write(
-        dev: &mut dyn Block,
+        dev: &mut D,
         name: &[u8],
         title: &[u8],
         stored: &[u8],
@@ -822,7 +825,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn read(dev: &mut dyn Block, name: &[u8], buf: &mut [u8]) -> Result<usize> {
+    fn read(dev: &mut D, name: &[u8], buf: &mut [u8]) -> Result<usize> {
         let mut fs = Fs::new(dev);
         fs.seek_chain(name)?;
 
@@ -886,7 +889,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn validate_filesystem(dev: &mut dyn Block) -> Result<()> {
+    fn validate_filesystem(dev: &mut D) -> Result<()> {
         let mut fs = Fs::new(dev);
         if !fs.load_header()? {
             return Err(Error::NotFormatted);
@@ -980,7 +983,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn find_with(dev: &mut dyn Block, name: &[u8], options: DirOptions) -> Result<Option<usize>> {
+    fn find_with(dev: &mut D, name: &[u8], options: DirOptions) -> Result<Option<usize>> {
         let mut fs = Fs::new(dev);
         for i in 0..block_count() {
             fs.load_dir_with(i, options)?;
@@ -995,7 +998,7 @@ impl<'a> Fs<'a> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn chain_with(dev: &mut dyn Block, first: usize, options: DirOptions) -> Result<Chain> {
+    fn chain_with(dev: &mut D, first: usize, options: DirOptions) -> Result<Chain> {
         let mut fs = Fs::new(dev);
         let strict_links = !options.stop_at_bad_link;
         let mut index = first;
