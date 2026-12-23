@@ -391,6 +391,11 @@ impl<const PAGE_COUNT: usize> TextureWindowAtlas<PAGE_COUNT> {
         for page_index in 0..PAGE_COUNT {
             let mut y = 0usize;
             while y <= max_y {
+                // No column fits where a whole row is taken, as it is on a filled page.
+                if self.rows[page_index][y] == u32::MAX {
+                    y += height_units;
+                    continue;
+                }
                 let mut x = 0usize;
                 while x <= max_x {
                     if texture_region_free(&self.rows[page_index], x, y, width_units, height_units)
@@ -855,7 +860,12 @@ impl<const ROWS: usize> ClutRowAllocator<ROWS> {
             return None;
         }
         let want = Mask64::first(slots);
+        let full = Mask64::first(cap.min(64));
         for (r, row) in self.rows.iter_mut().enumerate() {
+            // A load fills the band from the top, so most rows it looks at are full.
+            if full.and_not(*row).is_empty() {
+                continue;
+            }
             let mut s = 0usize;
             while s + slots <= cap.min(64) {
                 let mask = want.shl_by(s as u32);
@@ -2116,5 +2126,79 @@ mod tests {
         // A single rect, and none at all, are trivially disjoint.
         assert!(vram_layout_is_disjoint(&[VramRect::new(0, 0, 1, 1)]));
         assert!(vram_layout_is_disjoint(&[]));
+    }
+
+    /// Skipping full rows must hand out exactly what the search over every place does.
+    #[test]
+    fn allocators_skip_full_rows_without_moving_anything() {
+        extern crate std;
+        let mut seed = 0x1f12_3bb5u32;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        for round in 0..40 {
+            let cap = [64usize, 40, 20, 33][round % 4];
+            let mut cluts = ClutRowAllocator::<6>::with_width(480, cap as u16 * 16);
+            let mut taken = [[false; 64]; 6];
+            let mut held = std::vec::Vec::new();
+            for _ in 0..600 {
+                if next(4) == 0 && !held.is_empty() {
+                    let (clut, entries, y, x, slots): (Clut, u16, usize, usize, usize) =
+                        held.swap_remove(next(held.len()));
+                    cluts.free(clut, entries);
+                    taken[y][x..x + slots].fill(false);
+                    continue;
+                }
+                let (entries, slots) = if next(5) == 0 { (256, 16) } else { (16, 1) };
+                let place = (0..6)
+                    .flat_map(|y| (0..=cap - slots).map(move |x| (y, x)))
+                    .find(|&(y, x)| taken[y][x..x + slots].iter().all(|t| !t));
+                let got = cluts.alloc(entries);
+                assert_eq!(
+                    got.map(|c| (c.y() as usize - 480, c.x() as usize / 16)),
+                    place
+                );
+                if let (Some(clut), Some((y, x))) = (got, place) {
+                    taken[y][x..x + slots].fill(true);
+                    held.push((clut, entries, y, x, slots));
+                }
+            }
+
+            let mut atlas = TextureWindowAtlas::<3>::new();
+            let mut taken = [[[false; 32]; 32]; 3];
+            let mut held = std::vec::Vec::new();
+            for _ in 0..600 {
+                if next(4) == 0 && !held.is_empty() {
+                    let (window, p, y, x, w, h): (TextureWindowPlacement, usize, _, _, _, _) =
+                        held.swap_remove(next(held.len()));
+                    atlas.release(window);
+                    (y..y + h).for_each(|r: usize| taken[p][r][x..x + w].fill(false));
+                    continue;
+                }
+                let (w, h) = (1usize << next(5), 1usize << next(5));
+                let place = (0..3)
+                    .flat_map(|p| (0..=32 - h).step_by(h).map(move |y| (p, y)))
+                    .flat_map(|(p, y)| (0..=32 - w).step_by(w).map(move |x| (p, y, x)))
+                    .find(|&(p, y, x)| {
+                        (y..y + h).all(|r| taken[p][r][x..x + w].iter().all(|t| !t))
+                    });
+                let got = atlas.allocate(w as u16 * 8, h as u16 * 8);
+                assert_eq!(
+                    got.map(|g| (
+                        g.page_index() as usize,
+                        g.origin_v() as usize / 8,
+                        g.origin_u() as usize / 8
+                    )),
+                    place
+                );
+                if let (Some(window), Some((p, y, x))) = (got, place) {
+                    (y..y + h).for_each(|r| taken[p][r][x..x + w].fill(true));
+                    held.push((window, p, y, x, w, h));
+                }
+            }
+        }
     }
 }
