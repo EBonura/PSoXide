@@ -31,7 +31,8 @@
 //! // `port` is the `ControllerPort` token (or a `&mut` of it, to keep polling
 //! // pads between saves).
 //! let mut card = Card::new(HardwareCard::on_port(&mut port, Slot::One));
-//! if !card.is_formatted()? {
+//! // A player's card is formatted only after they agree: see the `ask` module.
+//! if !card.is_formatted()? && player_agreed {
 //!     card.format()?;
 //! }
 //! card.write("BESLES-00000MYGAME01", "MY GAME", &save_bytes)?;
@@ -59,7 +60,9 @@
 // compressor stays at full speed: it runs between frames, with no link to wait for.
 #![feature(optimize_attribute)]
 
+pub mod ask;
 mod fs;
+pub use ask::FormatQuestion;
 pub use fs::{dir, Chain, DirOptions};
 pub mod job;
 mod ram;
