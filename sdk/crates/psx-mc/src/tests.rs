@@ -830,43 +830,36 @@ fn at_every_transaction(
 fn a_card_failing_at_any_transaction_keeps_every_save() {
     let (old, new) = ([0x11u8; 9_000], [0x22u8; 10_000]);
     let image = shared_card(&old);
-    type Write = fn(&mut Card<FailingCard>, &[u8]) -> crate::Result<()>;
-    let writes: [Write; 2] = [
-        |c, data| c.write(NAME, "T", data),
-        |c, data| c.write_verified(NAME, "T", data, None),
-    ];
-    for write in writes {
-        for fault in [Fault::Pulled, Fault::Glitch] {
-            let runs = at_every_transaction(
-                &image,
-                fault,
-                |c| write(c, &new),
-                |result, after, what| {
-                    assert_eq!(result, Err(Error::NoCard), "{what}");
-                    let mut c = Card::new(RamCard::from_image(after).unwrap());
-                    let mut buf = [0u8; 10_000];
-                    let n = c.read(NAME, &mut buf).unwrap();
-                    assert!(buf[..n] == old || buf[..n] == new, "{what}");
-                    // The next attempt on the same card succeeds and leaves no block behind.
-                    c.write(NAME, "T", &new).unwrap();
-                    assert_eq!(c.free_blocks(), Ok(DATA_BLOCKS - 5), "{what}");
-                    assert_eq!(c.validate_filesystem(), Ok(()), "{what}");
-                },
-            );
-            assert!(runs > 80, "{runs} transactions");
-        }
+    for fault in [Fault::Pulled, Fault::Glitch] {
+        let runs = at_every_transaction(
+            &image,
+            fault,
+            |c| c.write(NAME, "T", &new),
+            |result, after, what| {
+                assert_eq!(result, Err(Error::NoCard), "{what}");
+                let mut c = Card::new(RamCard::from_image(after).unwrap());
+                let mut buf = [0u8; 10_000];
+                let n = c.read(NAME, &mut buf).unwrap();
+                assert!(buf[..n] == old || buf[..n] == new, "{what}");
+                // The next attempt on the same card succeeds and leaves no block behind.
+                c.write(NAME, "T", &new).unwrap();
+                assert_eq!(c.free_blocks(), Ok(DATA_BLOCKS - 5), "{what}");
+                assert_eq!(c.validate_filesystem(), Ok(()), "{what}");
+            },
+        );
+        assert!(runs > 80, "{runs} transactions");
     }
 }
 
 #[test]
-fn a_verified_write_keeps_the_old_save_when_the_card_loses_a_frame() {
+fn a_write_keeps_the_old_save_when_the_card_loses_a_frame() {
     let (old, new) = ([0x11u8; 9_000], [0x22u8; 10_000]);
     let image = shared_card(&old);
     for fault in [Fault::LostWrite, Fault::BadWrite] {
         at_every_transaction(
             &image,
             fault,
-            |c| c.write_verified(NAME, "T", &new, None),
+            |c| c.write(NAME, "T", &new),
             |result, after, what| {
                 assert_eq!(result, Err(Error::BadChecksum), "{what}");
                 let mut c = Card::new(RamCard::from_image(after).unwrap());
@@ -990,7 +983,7 @@ fn blocks_stranded_at_any_cut_are_taken_back_even_when_the_recovery_is_cut_too()
         seen = seen.max(stranded(card).len());
         // A second save cut anywhere, a delete cut anywhere, then a save or delete that finishes.
         // Only the directory matters to what is taken back, so repeats of one are skipped.
-        let mut again = cut_saves(card, |c| c.write_verified(NAME, "T", &old, None));
+        let mut again = cut_saves(card, |c| c.write(NAME, "T", &old));
         again.extend(cut_saves(card, |c| c.delete(NAME)));
         again.dedup_by(|a, b| a[..16 * FRAME_SIZE] == b[..16 * FRAME_SIZE]);
         for (then, card) in again.iter().enumerate() {
@@ -1065,7 +1058,7 @@ fn save_by_job<const N: usize>(card: &[u8], new: &[u8]) -> (usize, std::vec::Vec
     job.begin();
     loop {
         now += 100;
-        match job.step_verified(&mut device, now).unwrap() {
+        match job.step(&mut device, now).unwrap() {
             Step::NeedsPlan => {
                 job.plan(|c| c.write(NAME, "T", new)).unwrap();
                 queued = job.queued();

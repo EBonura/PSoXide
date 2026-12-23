@@ -19,7 +19,8 @@
 //! 3. **Write**: the queued frames are sent in the order the filesystem code
 //!    wrote them, one per step. After each, the card is left alone for
 //!    [`SETTLE_VBLANKS`] while it commits to flash; steps that land inside the
-//!    wait return [`Step::Waiting`] without touching the port.
+//!    wait return [`Step::Waiting`] without touching the port. The frame is then
+//!    read back, and the next is sent only if it is what was written.
 //!
 //! The queue keeps the filesystem's write order, so the guarantees of
 //! [`Card::write`] hold at every point: the old save stays whole until the new
@@ -154,6 +155,8 @@ enum Phase {
     Idle = 0,
     /// Reading the directory frame at `cursor`.
     Probe,
+    /// Reading a header that was not one a second time.
+    Reprobe,
     NeedsPlan,
     /// Sending the queued frame at `cursor`.
     Write,
@@ -240,7 +243,7 @@ impl<const N: usize> CardJob<N> {
     pub fn progress_q8(&self) -> u32 {
         match self.phase {
             Phase::Idle => 0,
-            Phase::Probe => self.cursor * 16 / DIR_FRAMES as u32,
+            Phase::Probe | Phase::Reprobe => self.cursor * 16 / DIR_FRAMES as u32,
             Phase::NeedsPlan => 16,
             Phase::Write | Phase::Verify => 16 + self.cursor * 240 / self.stage.len.max(1),
             Phase::Drain => 256,
@@ -255,24 +258,14 @@ impl<const N: usize> CardJob<N> {
     /// (`psx_rt::interrupts::vblank_count()`), which times the commit wait;
     /// `dev` is the card for this call only.
     ///
-    /// A card error ends the operation (the job is idle again) and is
-    /// returned.
-    pub fn step<B: Block>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
-        self.advance::<B, false>(dev, now)
-    }
-
-    /// Like [`Self::step`], with one read-back after each commit wait.
-    /// Use this for every step of the operation. A mismatch aborts the job
-    /// before later frames (including directory updates) can be sent.
+    /// Each frame is read back after its commit wait. A card error or a
+    /// mismatch ends the operation (the job is idle again) before any later
+    /// frame, directory updates included, is sent.
     ///
     /// # Errors
-    /// Propagates device errors and returns [`Error::BadChecksum`] when a
-    /// committed frame differs from the staged bytes.
-    pub fn step_verified<B: Block>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
-        self.advance::<B, true>(dev, now)
-    }
-
-    fn advance<B: Block, const VERIFY: bool>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
+    /// What the device reports, or [`Error::BadChecksum`] when a committed
+    /// frame differs from the staged bytes.
+    pub fn step<B: Block>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
         match self.phase {
             Phase::Idle => return Ok(Step::Idle),
             Phase::NeedsPlan => return Ok(Step::NeedsPlan),
@@ -280,13 +273,18 @@ impl<const N: usize> CardJob<N> {
             _ => {}
         }
         match self.phase {
-            Phase::Probe => {
+            Phase::Probe | Phase::Reprobe => {
                 let n = self.cursor as usize;
                 if let Err(e) = dev.read_frame(n as u16, &mut self.stage.dir[n]) {
                     self.abort();
                     return Err(e);
                 }
-                if n + 1 < DIR_FRAMES {
+                let headed = self.stage.dir[0].starts_with(b"MC");
+                if n == 0 && !headed && self.phase == Phase::Probe {
+                    // The plan may offer to format such a card: read the header again first.
+                    self.phase = Phase::Reprobe;
+                } else if n + 1 < DIR_FRAMES {
+                    self.phase = Phase::Probe;
                     self.cursor += 1;
                 } else {
                     self.phase = Phase::NeedsPlan;
@@ -302,13 +300,7 @@ impl<const N: usize> CardJob<N> {
                     return Err(e);
                 }
                 self.ready_at = now.wrapping_add(self.settle_vblanks());
-                if VERIFY {
-                    self.phase = Phase::Verify;
-                } else if i + 1 < self.stage.len as usize {
-                    self.cursor += 1;
-                } else {
-                    self.phase = Phase::Drain;
-                }
+                self.phase = Phase::Verify;
                 Ok(Step::Writing)
             }
             Phase::Verify => {
@@ -338,6 +330,15 @@ impl<const N: usize> CardJob<N> {
                 Ok(Step::Done)
             }
         }
+    }
+
+    /// [`step`](Self::step), which verifies every write. The name is kept for callers of the time
+    /// when only this one did.
+    ///
+    /// # Errors
+    /// As [`step`](Self::step).
+    pub fn step_verified<B: Block>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
+        self.step(dev, now)
     }
 
     /// Run the filesystem operations for this job on a [`Staged`] card, after

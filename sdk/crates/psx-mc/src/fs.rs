@@ -309,8 +309,6 @@ pub(crate) struct Fs<'a> {
     entry: usize,
     /// Byte position in the file's blocks, counted along the chain.
     at: usize,
-    /// Read every written frame back and compare it before going on.
-    verify: bool,
 }
 
 impl<'a> Fs<'a> {
@@ -325,22 +323,19 @@ impl<'a> Fs<'a> {
             },
             entry: 0,
             at: 2 * FRAME_SIZE, // a file's title and icon frames come first
-            verify: false,
         }
     }
 
-    /// Write the frame in hand to card frame `at`. When verifying, a read-back that differs is
+    /// Write the frame in hand to card frame `at` and read it back. A difference is
     /// [`Error::BadChecksum`], so nothing later is written.
     #[inline(never)]
     #[optimize(size)]
     fn store(&mut self, at: u16) -> Result<()> {
         self.dev.write_frame(at, &self.frame)?;
-        if self.verify {
-            let mut back = [0u8; FRAME_SIZE];
-            self.dev.read_frame(at, &mut back)?;
-            if back != self.frame {
-                return Err(Error::BadChecksum);
-            }
+        let mut back = [0u8; FRAME_SIZE];
+        self.dev.read_frame(at, &mut back)?;
+        if back != self.frame {
+            return Err(Error::BadChecksum);
         }
         Ok(())
     }
@@ -513,7 +508,9 @@ impl<'a> Fs<'a> {
     #[inline(never)]
     #[optimize(size)]
     fn is_formatted(dev: &mut dyn Block) -> Result<bool> {
-        Fs::new(dev).load_header()
+        // "Not formatted" can lead to an offer to erase the card, so one odd read is not enough.
+        let mut fs = Fs::new(dev);
+        Ok(fs.load_header()? || fs.load_header()?)
     }
 
     #[inline(never)]
@@ -725,7 +722,6 @@ impl<'a> Fs<'a> {
         // The payload's length before compression, when `stored` is compressed.
         compressed_from: Option<u32>,
         icon: &SaveIcon,
-        verify: bool,
     ) -> Result<()> {
         validate_name(name)?;
         validate_title(title)?;
@@ -738,7 +734,6 @@ impl<'a> Fs<'a> {
         // An existing same-name file stays on the card, untouched, until the
         // new one is complete. Remember its blocks so they can be released last.
         let mut fs = Fs::new(dev);
-        fs.verify = verify;
         let mut old = fs.entries_of(name)?;
 
         // Allocate `need` blocks: first the ones a cut-off save of this name
@@ -1048,7 +1043,8 @@ impl<B: Block> Card<B> {
         Fs::read_dir(&mut self.dev, index, true)
     }
 
-    /// True if the card carries the `MC` directory header.
+    /// True if the card carries the `MC` directory header. A card that seems to lack it is read a
+    /// second time before the answer is false.
     #[inline]
     pub fn is_formatted(&mut self) -> Result<bool> {
         Fs::is_formatted(&mut self.dev)
@@ -1150,7 +1146,10 @@ impl<B: Block> Card<B> {
 
     /// Write a save (uncompressed), replacing any existing file of the same
     /// name. The old save stays on the card until the new one is complete, so a
-    /// failed or interrupted write leaves it readable; the price is that the
+    /// failed or interrupted write leaves it readable. Every frame is read back
+    /// before the next is sent, so a card that accepts a frame and does not keep
+    /// it ends the write with [`Error::BadChecksum`] while the old save is still
+    /// whole. The price is that the
     /// card needs room for both copies at once, and a write that does not fit
     /// returns [`Error::NoSpace`] without touching the card. Blocks that a cut-off
     /// save of the same name left behind are taken back. `name` is the BIOS file name (product code + label, <= 20 ASCII);
@@ -1177,18 +1176,15 @@ impl<B: Block> Card<B> {
             data,
             None,
             icon,
-            false,
         )
     }
 
-    /// [`write_with_icon`](Self::write_with_icon), reading every frame back before the next is
-    /// written. A card that accepts a write and does not keep it is caught while the old save of
-    /// the same name is still whole: the old one is released only after the new one has been read
-    /// back, directory entries included. `None` is the default icon.
+    /// [`write_with_icon`](Self::write_with_icon) with an optional icon. Every write is verified;
+    /// this name is kept for callers of the time when only this one was.
     ///
     /// # Errors
     ///
-    /// [`Error::BadChecksum`] when a frame reads back differently, or as [`write`](Self::write).
+    /// As [`write`](Self::write).
     #[inline]
     pub fn write_verified(
         &mut self,
@@ -1197,15 +1193,7 @@ impl<B: Block> Card<B> {
         data: &[u8],
         icon: Option<&SaveIcon>,
     ) -> Result<()> {
-        Fs::write(
-            &mut self.dev,
-            name.as_bytes(),
-            title.as_bytes(),
-            data,
-            None,
-            icon.unwrap_or(&DEFAULT_ICON),
-            true,
-        )
+        self.write_with_icon(name, title, data, icon.unwrap_or(&DEFAULT_ICON))
     }
 
     /// Write a save, compressing the payload with LZSS when it helps. `scratch`
@@ -1231,7 +1219,6 @@ impl<B: Block> Card<B> {
             stored,
             compressed_from,
             &DEFAULT_ICON,
-            false,
         )
     }
 

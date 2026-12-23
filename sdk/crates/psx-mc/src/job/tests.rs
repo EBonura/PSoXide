@@ -216,7 +216,7 @@ fn a_job_leaves_the_card_byte_identical_to_the_blocking_call() {
 }
 
 #[test]
-fn it_reads_the_directory_then_only_writes() {
+fn it_reads_the_directory_then_writes_and_reads_back_each_frame() {
     let base = formatted_with(&[(NAME, b"old")]);
     let mut dev = Logged::on(&base);
     let mut job = CardJob::<{ queue_frames(3) }>::new();
@@ -227,10 +227,14 @@ fn it_reads_the_directory_then_only_writes() {
         assert_eq!(*op, Op::Read(i as u16));
     }
     // The plan reads only the cached directory: no card read follows the
-    // probe, and the replacement queues exactly what `queue_frames` allows.
-    assert!(ops[DIR_FRAMES..]
-        .iter()
-        .all(|(_, op)| matches!(op, Op::Write(_))));
+    // probe but the check of each write, and the replacement queues exactly
+    // what `queue_frames` allows.
+    for pair in ops[DIR_FRAMES..].chunks(2) {
+        let Op::Write(frame) = pair[0].1 else {
+            panic!("{:?}", pair[0]);
+        };
+        assert_eq!(pair[1].1, Op::Read(frame));
+    }
     assert_eq!(dev.writes(), queue_frames(3));
 }
 
@@ -260,9 +264,9 @@ fn a_step_makes_at_most_one_transaction_and_a_write_is_followed_by_the_commit_wa
             );
         }
     }
-    // The job reports done only once the last commit has had its time.
-    let last = ops.last().unwrap().0;
-    assert_eq!(end - last, SETTLE_VBLANKS);
+    // The job reports done only once the last commit has been read back.
+    assert!(matches!(ops.last().unwrap().1, Op::Read(_)));
+    assert_eq!(end - ops.last().unwrap().0, 1);
 }
 
 #[test]
@@ -435,7 +439,7 @@ fn a_plan_error_ends_the_job_with_the_card_untouched() {
     assert_eq!(result, Err(Error::NotFormatted));
     assert!(!job.is_busy());
     assert_eq!(dev.writes(), 0);
-    assert_eq!(dev.count, DIR_FRAMES);
+    assert_eq!(dev.count, DIR_FRAMES + 1, "the header is read twice");
 }
 
 #[test]
@@ -557,4 +561,36 @@ fn the_idle_job_is_all_zero_bytes_so_a_static_one_lives_in_bss() {
     let bytes =
         unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&job).cast::<u8>(), SIZE) };
     assert!(bytes.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a_header_misread_once_is_read_again_before_the_plan_sees_it() {
+    struct Misread(Heap, usize);
+    impl Block for Misread {
+        fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Result<()> {
+            self.0.read_frame(frame, out)?;
+            if frame == 0 && self.1 > 0 {
+                self.1 -= 1;
+                out.fill(0xff);
+            }
+            Ok(())
+        }
+        fn write_frame(&mut self, _: u16, _: &[u8; FRAME_SIZE]) -> Result<()> {
+            panic!("nothing is written")
+        }
+    }
+    let base = formatted_with(&[(NAME, b"keep")]);
+    for (misreads, formatted) in [(0, true), (1, true), (2, false)] {
+        let mut card = Card::new(Misread(Heap::from_image(&base), misreads));
+        assert_eq!(card.is_formatted(), Ok(formatted), "{misreads}");
+        let mut dev = Misread(Heap::from_image(&base), misreads);
+        let mut job = CardJob::<4>::new();
+        job.begin();
+        let mut now = 0;
+        while job.step(&mut dev, now) != Ok(Step::NeedsPlan) {
+            now += 1;
+            assert!(now < 100);
+        }
+        assert_eq!(job.plan(|c| c.is_formatted()), Ok(formatted), "{misreads}");
+    }
 }
