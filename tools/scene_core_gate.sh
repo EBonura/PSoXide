@@ -10,7 +10,7 @@
 # full (before landing): the same on four hardware profiles by four entry states, a long soak, and
 # PCSX-Redux with OpenBIOS when PCSX_REDUX names its app's Contents directory.
 #
-# The cases (each expects a TTY verdict or a fatal screen's stage code):
+# The cases (each expects a TTY verdict, a fatal screen's stage code, or that the core keeps trying):
 # - hello-scene: the walk (program, in-program and overlay scenes, a program switch), a row of
 #   another core (refused 0x23) and a window of another core (fatal 0x01); the launcher (the walk
 #   with its program B at row 8) is the outer disc every nested case below starts from;
@@ -26,9 +26,9 @@
 # - hello-called: a program that calls another (psx-rt `called-program`) twice and keeps its VRAM
 #   and display (Hollow Knight's intro blob);
 # - faults, every one the emulators can produce: the launcher's table broken (fatal 0x21), a program
-#   image's byte (fatal 0x14, the switch's load), a needed overlay's byte on an in-program switch
-#   (fatal 0x14) and on a program's start (refused 0x14), a disc cut short inside a program (fatal
-#   0x13), a scene needing an image the table lacks (refused 0x22), a row of another core (0x23).
+#   image's byte (the switch's load keeps trying: nothing is left to return to), a needed overlay's
+#   byte on an in-program switch (the same) and on a program's start (refused 0x14), a disc cut
+#   short inside a program (keeps trying), a scene needing an image the table lacks (refused 0x22), a row of another core (0x23).
 #
 # Needs: cargo, the PSoXide emulator; HOST_TARGET (default target), GUEST_TARGET (default
 # build/examples), GATE_JOBS (runs at once, default 4). Writes OUT_DIR/results.tsv and exits 1 on
@@ -216,9 +216,9 @@ job n-soak "$D/n-soak.cue" 40000000000 'tty:hello-modular: SOAK PASS' pads
 job film "$OUT/boot/film.cue" 3500000000 'tty:hello-boot: PASS'
 job n-film "$D/n-film.cue" 3500000000 'tty:hello-boot: PASS'
 job f-table "$D/f-table-magic.cue" 900000000 'fatal:21'
-job f-prog "$D/f-prog-nested.cue" 1500000000 'fatal:14'
-job f-short "$D/f-short.cue" 2500000000 'fatal:13'
-job f-tailed "$D/f-tailed.cue" 1200000000 'fatal:14'
+job f-prog "$D/f-prog-nested.cue" 1500000000 retry
+job f-short "$D/f-short.cue" 2500000000 retry
+job f-tailed "$D/f-tailed.cue" 1200000000 retry
 job f-svc "$D/f-svc.cue" 1200000000 'tty:hello-modular: FAIL require 00000014'
 job f-needs "$D/f-needs.cue" 1200000000 'fatal:22'
 job called "$OUT/called/caller.exe" 600000000 'tty:hello-called: PASS'

@@ -42,6 +42,7 @@ const DPCR: u32 = psx_hw::dma::DPCR;
 const DICR: u32 = psx_hw::dma::DICR;
 /// Channel 0's CHCR; the other channels follow every `CHANNEL_STRIDE` bytes.
 const DMA_CHCR0: u32 = psx_hw::dma::CHANNEL_BASE + psx_hw::dma::CHCR;
+const GP1: u32 = psx_hw::gpu::GP1;
 const SPU_KEY_OFF: u32 = psx_hw::spu::mask::KEY_OFF_LO;
 
 const CDROM_IRQ_BIT: u32 = 1 << 2;
@@ -62,7 +63,7 @@ const CMD_PAUSE: u8 = 0x09;
 const CMD_SETMODE: u8 = 0x0e;
 const CMD_SEEKL: u8 = 0x15;
 
-/// Double speed, 2048-byte user data.
+/// Double speed, 2048-byte user data. Without this bit the drive reads at single speed.
 const MODE_DATA: u8 = 0x80;
 /// Status bits of a drive that is doing something.
 const STAT_ACTIVE: u8 = 0x80 | 0x40 | 0x20;
@@ -156,10 +157,6 @@ struct State {
     saved_mask: u32,
     /// First response byte of the last command that matched.
     last_status: u32,
-    /// The running read has not delivered a sector yet.
-    first_sector: u32,
-    /// `I_MASK` is saved in `saved_mask` (a read or a stream is open).
-    mask_saved: u32,
     /// The program's idle hook, called from every spin of every wait.
     idle: Option<extern "C" fn()>,
     /// The scene row's first four words (id, image and flags; entry PC; credit and block version;
@@ -174,6 +171,13 @@ struct State {
     /// A cold boot has not yet added the overlays the boot program's exe carries to `mask`
     /// (the first table the program passes has them).
     carry_pending: u32,
+    /// SetMode's byte for the read in flight: [`MODE_DATA`], or 0 (single speed) after a
+    /// chunk failed at double speed.
+    mode: u8,
+    /// The running read has not delivered a sector yet.
+    first_sector: u8,
+    /// `I_MASK` is saved in `saved_mask` (a read or a stream is open).
+    mask_saved: u8,
 }
 
 static mut ST: State = State {
@@ -198,6 +202,7 @@ static mut ST: State = State {
     img: 0,
     mask: 0,
     carry_pending: 0,
+    mode: 0,
 };
 
 #[inline(always)]
@@ -338,15 +343,10 @@ mod cmd {
     }
 
     /// Send `command` with `params`, controller IRQs masked and every FIFO in a known state, and
-    /// wait for `expected`. The mask and acknowledge order is the one proven on silicon.
+    /// wait for its acknowledge. The mask and acknowledge order is the one proven on silicon.
     #[inline(never)]
-    pub fn send(command: u8, params: &[u8], expected: u8, limit: u32) -> u32 {
-        send_with(command, params, expected, limit, core::ptr::null_mut()) & 0xff
-    }
-
-    /// [`send`] for a raw command: waits for the acknowledge and copies its response.
-    pub fn send_collect(command: u8, params: &[u8], resp: *mut u8) -> u32 {
-        send_with(command, params, INT_ACK, ACK_WAIT, resp)
+    pub fn send(command: u8, params: &[u8]) -> u32 {
+        send_collect(command, params, core::ptr::null_mut()) & 0xff
     }
 
     /// Empty the parameter FIFO, push the parameters and write the command byte; no wait (also
@@ -388,8 +388,9 @@ mod cmd {
         len
     }
 
+    /// [`send`] for a raw command: its response is copied to `resp` too.
     #[inline(never)]
-    fn send_with(command: u8, params: &[u8], expected: u8, limit: u32, resp: *mut u8) -> u32 {
+    pub fn send_collect(command: u8, params: &[u8], resp: *mut u8) -> u32 {
         let saved = irq_enable();
         set_irq_enable(0);
         ack_all();
@@ -398,19 +399,16 @@ mod cmd {
             set_irq_enable(saved);
             return TIMEOUT;
         }
-        let r = wait(expected, limit);
+        let r = wait(INT_ACK, ACK_WAIT);
         match r {
             MATCHED => {
                 let len = collect(resp);
                 drain();
-                ack(expected);
+                ack(INT_ACK);
                 set_irq_enable(saved);
                 return MATCHED | (len << 8);
             }
-            CD_ERROR => {
-                drain();
-                ack_all();
-            }
+            CD_ERROR => drive::ack_unexpected(INT_ERROR),
             _ => {}
         }
         set_irq_enable(saved);
@@ -498,7 +496,7 @@ mod drive {
     }
 
     /// Clear an IRQ nobody waited for. A stale DataReady has its sector drained first, or the
-    /// FIFO stays occupied and later reads misalign.
+    /// FIFO stays occupied and later reads misalign. For [`INT_ERROR`] everything is cleared.
     #[inline(never)]
     pub fn ack_unexpected(f: u8) {
         if f == INT_DATA_READY {
@@ -512,9 +510,20 @@ mod drive {
         }
     }
 
+    /// SetMode with the speed of the read in flight, or a GetStat.
+    #[inline(never)]
+    pub fn ask(set_mode: bool) -> u32 {
+        let command = if set_mode { CMD_SETMODE } else { CMD_GETSTAT };
+        // GetStat takes no parameter byte.
+        cmd::send(
+            command,
+            &core::slice::from_ref(&st().mode)[..usize::from(set_mode)],
+        )
+    }
+
     #[inline(never)]
     pub fn status() -> Option<u8> {
-        if cmd::send(CMD_GETSTAT, &[], INT_ACK, ACK_WAIT) == cmd::MATCHED {
+        if ask(false) == cmd::MATCHED {
             Some(st().last_status as u8)
         } else {
             None
@@ -522,13 +531,10 @@ mod drive {
     }
 
     /// After a refused Pause: wait for the read's first sector, which ends its seek.
-    fn wait_seek_end() {
+    pub fn wait_seek_end() {
         match cmd::wait(INT_DATA_READY, SEEK_END_WAIT) {
             cmd::MATCHED => ack_unexpected(INT_DATA_READY),
-            cmd::CD_ERROR => {
-                cmd::drain();
-                cmd::ack_all();
-            }
+            cmd::CD_ERROR => ack_unexpected(INT_ERROR),
             _ => {}
         }
     }
@@ -539,7 +545,7 @@ mod drive {
     pub fn pause_proved() -> u32 {
         let mut attempt = 0;
         while attempt < PAUSE_ATTEMPTS {
-            match cmd::send(CMD_PAUSE, &[], INT_ACK, ACK_WAIT) {
+            match cmd::send(CMD_PAUSE, &[]) {
                 cmd::MATCHED => match cmd::wait(INT_COMPLETE, PAUSE_COMPLETE_WAIT) {
                     cmd::MATCHED => {
                         cmd::drain();
@@ -547,8 +553,7 @@ mod drive {
                         return code::OK;
                     }
                     cmd::CD_ERROR => {
-                        cmd::drain();
-                        cmd::ack_all();
+                        ack_unexpected(INT_ERROR);
                     }
                     _ => {
                         let mut polls = 0;
@@ -577,10 +582,10 @@ mod drive {
     /// finishes stopping while the program works on what it read. `MATCHED` once acknowledged.
     #[inline(never)]
     pub fn stop() -> u32 {
-        let mut r = cmd::send(CMD_PAUSE, &[], INT_ACK, ACK_WAIT);
+        let mut r = cmd::send(CMD_PAUSE, &[]);
         if r == cmd::CD_ERROR {
             wait_seek_end();
-            r = cmd::send(CMD_PAUSE, &[], INT_ACK, ACK_WAIT);
+            r = cmd::send(CMD_PAUSE, &[]);
         }
         cmd::ack_all();
         st().prepared = OWED;
@@ -642,17 +647,12 @@ mod drive {
             cmd::clear_data_request();
         }
         if read || !proven {
-            let (command, params): (u8, &[u8]) = if read {
-                (CMD_SETMODE, &[MODE_DATA])
-            } else {
-                (CMD_GETSTAT, &[])
-            };
-            let mut r = cmd::send(command, params, INT_ACK, ACK_WAIT);
+            let mut r = ask(read);
             if r != cmd::MATCHED {
                 // Refused (a drive mid-seek answers INT5) or unanswered: wait the seek out and ask
                 // once more, as `pause_proved` does for its Pause.
                 wait_seek_end();
-                r = cmd::send(command, params, INT_ACK, ACK_WAIT);
+                r = ask(read);
             }
             if r != cmd::MATCHED {
                 // A read cannot start. A status probe proves nothing: the state stays as it was
@@ -678,6 +678,7 @@ mod drive {
     /// mode set.
     #[inline(always)]
     pub fn prepare() -> u32 {
+        st().mode = MODE_DATA;
         settle(Probe::ReadMode)
     }
 
@@ -731,28 +732,27 @@ mod drive {
             take_bcd(&mut abs, 75),
             take_bcd(&mut abs, 1),
         ];
-        if cmd::send(CMD_SETLOC, &msf, INT_ACK, ACK_WAIT) != cmd::MATCHED {
+        if cmd::send(CMD_SETLOC, &msf) != cmd::MATCHED {
             return false;
         }
         if !implicit_seek {
-            if cmd::send(CMD_SEEKL, &[], INT_ACK, ACK_WAIT) != cmd::MATCHED {
+            if cmd::send(CMD_SEEKL, &[]) != cmd::MATCHED {
                 return false;
             }
             match cmd::wait(INT_COMPLETE, FIRST_SECTOR_WAIT) {
                 cmd::MATCHED => cmd::ack(INT_COMPLETE),
                 cmd::CD_ERROR => {
-                    cmd::drain();
-                    cmd::ack_all();
+                    ack_unexpected(INT_ERROR);
                     return false;
                 }
                 _ => return false,
             }
             // The BIOS re-sends SetMode between the seek and ReadN; so does this.
-            if cmd::send(CMD_SETMODE, &[MODE_DATA], INT_ACK, ACK_WAIT) != cmd::MATCHED {
+            if ask(true) != cmd::MATCHED {
                 return false;
             }
         }
-        if cmd::send(CMD_READN, &[], INT_ACK, ACK_WAIT) != cmd::MATCHED {
+        if cmd::send(CMD_READN, &[]) != cmd::MATCHED {
             return false;
         }
         cmd::set_irq_enable(0x1f);
@@ -772,8 +772,7 @@ mod drive {
         };
         s.first_sector = 0;
         if cmd::wait(INT_DATA_READY, limit) != cmd::MATCHED || !pop(dst, hash) {
-            cmd::drain();
-            cmd::ack_all();
+            ack_unexpected(INT_ERROR);
             return code::READ;
         }
         cmd::drain();
@@ -802,48 +801,48 @@ mod read {
             return r;
         }
         let mut done = 0;
+        let mut to = dst;
         let mut h = fnv::BASIS;
+        let mut attempt = 0;
         while done < sectors {
-            let n = CHUNK_SECTORS.min(sectors - done);
-            let mut attempt = 0;
-            loop {
-                let mut ch = h;
-                let mut k = 0;
-                let mut ok = drive::start(lba + done, false);
-                while ok && k < n {
-                    let at = if dst.is_null() {
-                        dst
-                    } else {
-                        dst.wrapping_add(((done + k) * SECTOR_WORDS) as usize)
-                    };
-                    ok = drive::sector(at, &mut ch) == code::OK;
-                    if ok {
-                        if let Some(f) = hook {
-                            f(done + k);
-                        }
-                        k += 1;
+            let end = sectors.min(done + CHUNK_SECTORS);
+            let mut k = done;
+            let mut at = to;
+            let mut ch = h;
+            let mut ok = drive::start(lba + done, false);
+            while ok && k < end {
+                ok = drive::sector(at, &mut ch) == code::OK;
+                if ok {
+                    if let Some(f) = hook {
+                        f(k);
+                    }
+                    k += 1;
+                    if !at.is_null() {
+                        at = at.wrapping_add(SECTOR_WORDS as usize);
                     }
                 }
-                if ok {
-                    h = ch;
-                    break;
-                }
-                attempt += 1;
-                // A fresh start for the retry: stop and prove it, then try the chunk again.
+            }
+            if ok {
+                done = end;
+                to = at;
+                h = ch;
+                attempt = 0;
+                // The proof of the last chunk's Pause waits for the next use of the drive. A Pause
+                // that was not acknowledged is found there too (the drive is then still active).
+                let _ = drive::stop();
+            } else {
+                // A fresh start for the retry: stop and prove it, then try the chunk again at the
+                // other speed: a worn or dirty disc often reads at single speed. The rest of the
+                // read stays at the speed that worked.
                 let _ = drive::pause_proved();
+                st().mode ^= MODE_DATA;
+                attempt += 1;
                 if attempt >= DEFAULT_ATTEMPTS {
                     drive::release();
                     return code::READ;
                 }
             }
-            done += n;
-            if done < sectors {
-                let _ = drive::stop();
-            }
         }
-        // The data is in: the Pause's proof waits for the next use of the drive. A Pause that
-        // was not acknowledged is found there too (the drive is then still active).
-        let _ = drive::stop();
         drive::release();
         *hash = h;
         code::OK
@@ -1052,6 +1051,21 @@ mod switch {
         }
     }
 
+    /// Between two tries of a load that has no program left to return an error to, for a lid that
+    /// is open or a disc being wiped: ask for the status (which clears the mark a closed lid leaves),
+    /// send the head to the start of the disc, stop it, and wait a moment. The picture is off
+    /// meanwhile, so the last frame blinks while the disc does not read. Only the display bit is
+    /// touched: the video memory is the program's.
+    #[inline(never)]
+    fn away() {
+        w32(GP1, 0x0300_0001);
+        let _ = drive::ask(false);
+        let _ = drive::start(abi::READ_ABSOLUTE, false);
+        let _ = drive::pause_proved();
+        drive::wait_seek_end();
+        w32(GP1, 0x0300_0000);
+    }
+
     /// Let the DMA channels finish, aborting one that will not within the command wait.
     #[inline(never)]
     fn dma_settle() {
@@ -1154,15 +1168,19 @@ mod switch {
         // An in-program entry: an overlay (read first unless it is in RAM) or a scene of the
         // program that is running, then every image the scene needs. Only adds: nothing is
         // discarded but what a load's evicts word names. A failed load has overwritten RAM: no
-        // way back.
-        let mut r = load_overlay();
-        if r == code::OK {
-            r = walk(s.scene[table::S_NEEDS], table, 0);
+        // way back, so the loads keep trying and only a table that makes no sense is fatal.
+        loop {
+            // The image in the rows: the scene's own, or the needed one that failed to load.
+            let mut r = load_overlay();
+            if r == code::OK {
+                r = walk(s.scene[table::S_NEEDS], table, 0);
+            }
+            match r {
+                code::OK => enter(block::FLAG_IN_PROGRAM),
+                code::READ | code::PAUSE | code::NO_ANSWER | code::PAYLOAD_FNV => away(),
+                _ => fatal_screen(r),
+            }
         }
-        if r != code::OK {
-            fatal_screen(r);
-        }
-        enter(block::FLAG_IN_PROGRAM)
     }
 
     /// Write the block for the scene in the state's rows and jump to its entry.
@@ -1198,14 +1216,11 @@ mod switch {
     #[inline(never)]
     extern "C" fn land() -> ! {
         let s = st();
-        let mut r = load_into(1);
-        if r == code::OK {
-            // A program is entered with the drive proven stopped (CORE-ABI 3.3).
-            r = drive::settle(drive::Probe::Status);
+        while load_into(1) != code::OK {
+            away();
         }
-        if r != code::OK {
-            fatal_screen(r);
-        }
+        // A program is entered with the drive proven stopped (CORE-ABI 3.3).
+        while drive::settle(drive::Probe::Status) != code::OK {}
         flush_icache();
         // The incoming program's disc bases: its member's, relative to where the table was read.
         s.lba_offset += s.image[table::I_BASE];

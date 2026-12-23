@@ -422,6 +422,134 @@ pub unsafe fn stream_sector(dst: *mut u32) -> u32 {
     unsafe { psx_core_stream_sector(dst) }
 }
 
+/// Reads that failed in a row since the last one that worked, for the program's own message.
+static mut FAILURES: u32 = 0;
+
+/// How many reads of [`SteadyStream`], [`read_steady`] and [`load_image_steady`] have failed in a row: 0 while the
+/// disc reads. An idle hook looks here to say so on the screen; each count is a second or more.
+#[must_use]
+pub fn disc_failures() -> u32 {
+    // SAFETY: one word, written by the reads below in the same thread as the hook that asks.
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(FAILURES)) }
+}
+
+fn set_failures(n: u32) {
+    // SAFETY: as in `disc_failures`.
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(FAILURES), n) };
+}
+
+/// One more failure: ask the drive for its status (which clears the mark a closed lid leaves) and
+/// send its head to the start of the disc, so the next try comes from another place. A request that
+/// makes no sense would fail for good, so it is the fatal screen with its code.
+#[cold]
+#[inline(never)]
+fn failed_again(code: u32) {
+    if !is_disc(code) {
+        fatal(code);
+    }
+    set_failures(disc_failures().saturating_add(1));
+    let _ = pause();
+    lend_drive(|| {
+        // SAFETY: a null destination discards the sector.
+        let _ = unsafe { read(abi::READ_ABSOLUTE, 1, core::ptr::null_mut(), None) };
+    });
+}
+
+/// Run blocking reads while the program may hold the drive as a stream client: the core refuses
+/// them then, so the drive is given back for `work` and taken again.
+fn lend_drive(work: impl FnOnce()) {
+    let held = client_attach() != abi::code::OK;
+    client_detach();
+    work();
+    if held {
+        let _ = client_attach();
+    }
+}
+
+/// Ask until the answer is OK.
+#[inline]
+fn until_ok(mut ask: impl FnMut() -> u32) {
+    loop {
+        match ask() {
+            abi::code::OK => return set_failures(0),
+            code => failed_again(code),
+        }
+    }
+}
+
+/// Whether `code` is a drive or disc that did not answer, not a request that makes no sense.
+const fn is_disc(code: u32) -> bool {
+    matches!(
+        code,
+        abi::code::READ | abi::code::PAUSE | abi::code::NO_ANSWER | abi::code::PAYLOAD_FNV
+    )
+}
+
+/// [`load_image`] for a program that cannot go on without the image: a disc that does not read is
+/// tried until it does ([`disc_failures`] counts), and a refusal is the fatal screen with its code.
+pub fn load_image_steady(image: u32, table: &mut [u32]) {
+    until_ok(|| load_image(image, table));
+}
+
+/// [`read`] for a program that cannot go on without the data: a disc that does not read is tried
+/// until it does ([`disc_failures`] counts, and the idle hook runs meanwhile). A refusal is the
+/// fatal screen with its code.
+///
+/// # Safety
+/// As for [`read`].
+pub unsafe fn read_steady(lba: u32, sectors: u32, dst: *mut u32, hook: Option<extern "C" fn(u32)>) {
+    // SAFETY: as the caller vouches.
+    until_ok(|| unsafe { read(lba, sectors, dst, hook) });
+}
+
+/// A stream that outlasts a bad sector, a slow drive and an open lid. A sector that fails is read
+/// by itself with the core's blocking read (three tries, the second at single speed), the head
+/// goes to the start of the disc and back between rounds, and the stream goes on behind it. It
+/// never gives up: the idle hook runs meanwhile and [`disc_failures`] says how long it has lasted.
+/// The program attaches as the drive's client first ([`client_attach`]), as for any stream.
+///
+/// ```ignore
+/// let mut stream = SteadyStream::open(lba);
+/// for sector in out.chunks_exact_mut(512) {
+///     unsafe { stream.sector(sector.as_mut_ptr()) };
+/// }
+/// pause();
+/// ```
+pub struct SteadyStream {
+    lba: u32,
+}
+
+impl SteadyStream {
+    /// Start reading at member-relative `lba`, seek first.
+    #[must_use]
+    pub fn open(lba: u32) -> Self {
+        until_ok(|| stream_open(lba, 0));
+        SteadyStream { lba }
+    }
+
+    /// The next sector.
+    ///
+    /// # Safety
+    /// `dst` must hold 2048 writable, word-aligned bytes.
+    pub unsafe fn sector(&mut self, dst: *mut u32) {
+        // SAFETY: as the caller vouches.
+        if unsafe { stream_sector(dst) } != abi::code::OK {
+            // SAFETY: as the caller vouches.
+            unsafe { self.again(dst) };
+        }
+        self.lba += 1;
+    }
+
+    /// Read the sector the stream broke at, and stream on from the one behind it.
+    #[cold]
+    #[inline(never)]
+    unsafe fn again(&mut self, dst: *mut u32) {
+        // SAFETY: as the caller vouches.
+        lend_drive(|| unsafe { read_steady(self.lba, 1, dst, None) });
+        let _ = Self::open(self.lba + 1);
+    }
+}
+
 /// The register-level CD slot ([`abi::cd_op`]).
 ///
 /// # Safety
