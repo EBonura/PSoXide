@@ -440,17 +440,36 @@ struct Engine {
     head_serial: u32,
     /// The last position the drive gave, inside the song or not.
     seen_lba: u32,
-    /// Polls in a row that saw the head stand still or not answer: see [`STALLED_POLLS`].
-    still: u8,
+    /// The last poll saw the head stand still or not answer, for the first time at VBlank
+    /// `still_since`: see [`STALLED_VBLANKS`].
+    still: bool,
+    still_since: u32,
 }
 
-/// A song whose head has not moved for this many polls has stopped for good: a sector the drive
-/// could not read ends the read, and an opened lid does too, with no word to a player that only
-/// asks for the position. At a poll a frame it is about four seconds.
-const STALLED_POLLS: u8 = 240;
+/// A song whose head has not moved for this many VBlanks (about four seconds) has stopped for
+/// good: a sector the drive could not read ends the read, and an opened lid does too, with no word
+/// to a player that only asks for the position. Time and not polls, since every position is a
+/// drive command and a program may ask once a second.
+const STALLED_VBLANKS: u32 = 240;
 /// How far past the last position the song goes on, so that it does not stop at the same sector:
 /// a fifth of a second of sound at single speed.
 const STALL_SKIP: u32 = 16;
+
+/// The runtime's VBlank count.
+#[cfg(target_arch = "mips")]
+#[inline(always)]
+fn vblank_now() -> u32 {
+    extern "C" {
+        static __psx_rt_vblank_count: u32;
+    }
+    // SAFETY: an aligned word of psx-rt's, written only by its VBlank handler; the load cannot tear.
+    unsafe { core::ptr::read_volatile(&raw const __psx_rt_vblank_count) }
+}
+/// Host: no VBlank, so no song ever counts as stopped.
+#[cfg(not(target_arch = "mips"))]
+fn vblank_now() -> u32 {
+    0
+}
 
 impl Engine {
     const fn new() -> Self {
@@ -471,7 +490,8 @@ impl Engine {
             epoch: 0,
             head_serial: 0,
             seen_lba: 0,
-            still: 0,
+            still: false,
+            still_since: 0,
         }
     }
 
@@ -543,7 +563,7 @@ impl Engine {
         self.target_lba = at;
         self.head_lba = at;
         self.pause_pending = false;
-        self.still = 0;
+        self.still = false;
         self.state = State::Seeking;
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
@@ -633,7 +653,7 @@ impl Engine {
         }
         self.suspend_pending = true;
         self.pause_pending = true;
-        self.poll(drive);
+        self.poll(drive, vblank_now());
         self.suspended
     }
 
@@ -665,7 +685,7 @@ impl Engine {
     }
 
     #[inline(never)]
-    fn poll(&mut self, drive: &mut impl Drive) -> Event {
+    fn poll(&mut self, drive: &mut impl Drive, now: u32) -> Event {
         if !self.poll_stopping(drive) {
             return Event::Idle;
         }
@@ -688,11 +708,11 @@ impl Engine {
             return Event::Playing;
         }
         let end = self.end_lba;
-        self.still = self.still.saturating_add(1);
+        let mut still = true;
         if let Some(head) = drive.head_lba() {
             if head != self.seen_lba {
                 self.seen_lba = head;
-                self.still = 0;
+                still = false;
             }
             let inside = head < end;
             if self.state == State::Seeking && inside && head >= self.target_lba {
@@ -707,18 +727,23 @@ impl Engine {
                 }
             }
         }
-        if self.still >= STALLED_POLLS && !self.suspended {
-            return self.restart_stalled(drive);
+        if still && self.still {
+            if now.wrapping_sub(self.still_since) >= STALLED_VBLANKS && !self.suspended {
+                return self.restart_stalled(drive);
+            }
+        } else {
+            self.still = still;
+            self.still_since = now;
         }
         Event::Playing
     }
 
     /// Start the read again a little past where it stopped. A drive that refuses (the lid is
-    /// open) is asked again after as many polls.
+    /// open) is asked again after as long.
     #[cold]
     #[inline(never)]
     fn restart_stalled(&mut self, drive: &mut impl Drive) -> Event {
-        self.still = 0;
+        self.still = false;
         let at = self.head_lba + STALL_SKIP;
         if at >= self.end_lba {
             return self.reach_end(drive);
@@ -927,7 +952,7 @@ impl Player {
     /// [`Event::Idle`] until the drive confirms it. A suspended song returns
     /// `Event::Playing` without querying or advancing the head.
     pub fn poll(&mut self) -> Event {
-        self.engine.poll(&mut self.cd)
+        self.engine.poll(&mut self.cd, vblank_now())
     }
 
     /// Whether a song is started and has not finished (a song queued behind a pending
@@ -1150,13 +1175,13 @@ mod tests {
         let original = song(DriveSpeed::Single);
         engine.start(&mut drive, original, true).unwrap();
         drive.heads = vec![Some(1040)];
-        engine.poll(&mut drive);
+        engine.poll(&mut drive, 0);
         let elapsed = engine.elapsed_millis();
         drive.log.clear();
         assert!(engine.suspend(&mut drive));
         assert!(!engine.is_streaming());
         drive.heads = vec![Some(1105)];
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert_eq!(engine.elapsed_millis(), elapsed);
         assert_eq!(
             drive.heads.len(),
@@ -1183,9 +1208,9 @@ mod tests {
         assert_eq!(engine.elapsed_millis(), elapsed);
         assert_eq!(engine.state, State::Seeking);
         drive.heads = vec![Some(1050), Some(1100)];
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(engine.is_streaming());
-        assert_eq!(engine.poll(&mut drive), Event::Looped);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Looped);
     }
 
     #[test]
@@ -1200,17 +1225,17 @@ mod tests {
             .unwrap();
         drive.log.clear();
         assert!(!engine.suspend(&mut drive));
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(!engine.suspended);
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(engine.suspended);
         assert_eq!(drive.log, ["pause", "pause", "pause"]);
         engine.resume(&mut drive).unwrap();
         assert_eq!(engine.state, State::Seeking);
         drive.heads = vec![Some(2000), Some(1010)];
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(!engine.is_streaming());
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(engine.is_streaming());
     }
 
@@ -1227,7 +1252,7 @@ mod tests {
         drive.log.clear();
         assert!(!engine.suspend(&mut drive));
         engine.resume(&mut drive).unwrap();
-        engine.poll(&mut drive);
+        engine.poll(&mut drive, 0);
         assert_eq!(drive.log, ["pause"]);
         assert!(!engine.suspend_pending);
     }
@@ -1244,7 +1269,7 @@ mod tests {
         assert_eq!(engine.resume(&mut drive), Err(Error::Read));
         assert!(engine.suspended);
         drive.log.clear();
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(drive.log.is_empty());
         drive.fail_at = None;
         engine.resume(&mut drive).unwrap();
@@ -1272,7 +1297,7 @@ mod tests {
             engine.stop(&mut drive);
             drive.log.clear();
             engine.resume(&mut drive).unwrap();
-            assert_eq!(engine.poll(&mut drive), Event::Idle);
+            assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
             assert!(engine.song.is_none());
             assert!(drive.log.is_empty());
         }
@@ -1312,7 +1337,7 @@ mod tests {
             let mut engine = Engine::new();
             let result = engine.start(&mut drive, song(DriveSpeed::Single), false);
             assert_eq!(result, Err(error));
-            assert_eq!(engine.poll(&mut drive), Event::Idle);
+            assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         }
     }
 
@@ -1326,13 +1351,13 @@ mod tests {
         drive.log.clear();
         // Past the end (where the previous run stopped), then inside the file.
         drive.heads = vec![Some(1105), None, Some(1003), Some(1050)];
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(!engine.is_streaming());
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(engine.is_streaming());
         assert_eq!(engine.elapsed_millis(), 3 * 1000 / 150);
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert_eq!(engine.elapsed_millis(), 50 * 1000 / 150);
         assert!(
             drive.log.is_empty(),
@@ -1350,13 +1375,13 @@ mod tests {
             .unwrap();
         drive.log.clear();
         drive.heads = vec![Some(1010), Some(1100), Some(1103), Some(1020)];
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
-        assert_eq!(engine.poll(&mut drive), Event::Looped);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Looped);
         assert_eq!(drive.log, ["target 1000", "read"]);
         // The drive still reports the guard region until the seek lands.
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert_eq!(drive.log.len(), 2);
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(engine.is_streaming());
     }
 
@@ -1369,13 +1394,13 @@ mod tests {
             .unwrap();
         drive.log.clear();
         drive.heads = vec![Some(1099), Some(1101)];
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
-        assert_eq!(engine.poll(&mut drive), Event::Finished);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Finished);
         // The Pause is sent and not waited for.
         assert_eq!(drive.log, ["begin_stop"]);
         assert_ne!(engine.stopping, 0);
         drive.log.clear();
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(drive.log, ["look", "end_stop 0x1f 128 128"]);
         assert_eq!(engine.stopping, 0);
     }
@@ -1392,7 +1417,7 @@ mod tests {
         drive.log.clear();
         engine.stop(&mut drive);
         assert_eq!(drive.log, ["begin_stop", "look", "end_stop 0x1f 128 128"]);
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(drive.log.len(), 3);
     }
 
@@ -1410,13 +1435,13 @@ mod tests {
             .unwrap();
         engine.stop_without_waiting(&mut drive);
         for _ in 0..STOP_POLLS {
-            engine.poll(&mut drive);
+            engine.poll(&mut drive, 0);
         }
         assert!(engine.pause_pending, "the fallback Pause was refused");
         engine.stop_without_waiting(&mut drive);
         assert!(engine.pause_pending, "the retry of the refused Pause stays");
         drive.log.clear();
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(drive.log, ["pause"]);
     }
 
@@ -1447,7 +1472,7 @@ mod tests {
         );
         assert_eq!(engine.stopping, 0);
         assert!(!engine.pause_pending);
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(drive.log.len(), 8);
     }
 
@@ -1466,47 +1491,83 @@ mod tests {
             .start(&mut drive, song(DriveSpeed::Single), false)
             .unwrap();
         drive.log.clear();
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(drive.log.is_empty());
     }
 
+    /// Poll every `step` VBlanks from `from` until the drive is asked to read again, for at most
+    /// a minute: the VBlank of that poll.
+    fn restarted_at(engine: &mut Engine, drive: &mut Fake, from: u32, step: u32) -> Option<u32> {
+        drive.log.clear();
+        let mut now = from;
+        while now.wrapping_sub(from) < 3600 {
+            let _ = engine.poll(drive, now);
+            if drive.log.iter().any(|l| l.starts_with("target")) {
+                return Some(now.wrapping_sub(from));
+            }
+            now = now.wrapping_add(step);
+        }
+        None
+    }
+
     #[test]
-    fn a_song_that_stands_still_goes_on_past_the_bad_sector() {
+    fn a_song_that_stands_still_goes_on_past_the_bad_sector_however_seldom_it_is_polled() {
+        // The last start is a counter about to wrap.
+        for (step, from) in [
+            (1, 500),
+            (2, 500),
+            (6, 500),
+            (60, 500),
+            (60, u32::MAX - 100),
+        ] {
+            let mut engine = Engine::new();
+            let mut drive = Fake::default();
+            engine
+                .start(&mut drive, song(DriveSpeed::Single), false)
+                .unwrap();
+            let top = engine.start_lba;
+            drive.heads = vec![Some(top + 5)];
+            engine.poll(&mut drive, from.wrapping_sub(step));
+            assert!(engine.is_streaming());
+            // The read has ended: the same position, then no answer at all.
+            drive.heads = vec![Some(top + 5); 3];
+            let epoch = engine.epoch;
+            let took = restarted_at(&mut engine, &mut drive, from, step);
+            assert_eq!(took, Some(STALLED_VBLANKS), "a poll every {step}");
+            let target = format!("target {}", top + 5 + STALL_SKIP);
+            assert!(drive.log.contains(&target));
+            assert_eq!(drive.log.last().unwrap(), "read");
+            assert_ne!(engine.epoch, epoch);
+            // An open lid refuses the start: the player asks again, no sooner than before.
+            drive.fail_at = Some("target");
+            let from = from.wrapping_add(1000);
+            let took = restarted_at(&mut engine, &mut drive, from, step);
+            assert_eq!(took, Some(STALLED_VBLANKS));
+            let from = from.wrapping_add(1000);
+            drive.fail_at = None;
+            assert!(restarted_at(&mut engine, &mut drive, from, step).is_some());
+            assert_eq!(drive.log.last().unwrap(), "read");
+        }
+    }
+
+    #[test]
+    fn a_head_that_moves_between_rare_polls_is_no_stall() {
         let mut engine = Engine::new();
         let mut drive = Fake::default();
         engine
             .start(&mut drive, song(DriveSpeed::Single), false)
             .unwrap();
         let top = engine.start_lba;
-        drive.heads = vec![Some(top + 5)];
-        engine.poll(&mut drive);
-        assert!(engine.is_streaming());
-        // The read has ended: the same position, then no answer at all.
-        drive.log.clear();
-        drive.heads = vec![Some(top + 5); 100];
-        for _ in 0..usize::from(STALLED_POLLS) - 1 {
-            assert_eq!(engine.poll(&mut drive), Event::Playing);
+        // Ten seconds between polls, one of them without an answer.
+        for (i, head) in [Some(top), Some(top + 9), None, Some(top + 20)]
+            .into_iter()
+            .enumerate()
+        {
+            drive.heads = vec![head];
+            drive.log.clear();
+            assert_eq!(engine.poll(&mut drive, 600 * i as u32), Event::Playing);
+            assert!(!drive.log.iter().any(|l| l.starts_with("target")));
         }
-        assert!(drive.log.is_empty());
-        let epoch = engine.epoch;
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
-        let target = format!("target {}", top + 5 + STALL_SKIP);
-        assert!(drive.log.contains(&target));
-        assert_eq!(drive.log.last().unwrap(), "read");
-        assert_ne!(engine.epoch, epoch);
-        // An open lid refuses the start: the player asks again, no sooner than before.
-        drive.log.clear();
-        drive.fail_at = Some("target");
-        for _ in 0..3 * usize::from(STALLED_POLLS) {
-            assert_eq!(engine.poll(&mut drive), Event::Playing);
-        }
-        let asked = drive.log.iter().filter(|l| l.starts_with("target"));
-        assert_eq!(asked.count(), 3);
-        drive.fail_at = None;
-        for _ in 0..STALLED_POLLS {
-            engine.poll(&mut drive);
-        }
-        assert_eq!(drive.log.last().unwrap(), "read");
     }
 
     #[test]
@@ -1517,9 +1578,10 @@ mod tests {
             .start(&mut drive, song(DriveSpeed::Single), false)
             .unwrap();
         drive.heads = vec![Some(engine.end_lba - 2)];
-        engine.poll(&mut drive);
-        let last = (0..STALLED_POLLS).map(|_| engine.poll(&mut drive)).last();
-        assert_eq!(last, Some(Event::Finished));
+        engine.poll(&mut drive, 0);
+        assert_eq!(engine.poll(&mut drive, 1), Event::Playing);
+        let last = engine.poll(&mut drive, 1 + STALLED_VBLANKS);
+        assert_eq!(last, Event::Finished);
     }
 
     #[test]
@@ -1531,8 +1593,8 @@ mod tests {
             .unwrap();
         assert!(engine.suspend(&mut drive));
         drive.log.clear();
-        for _ in 0..1000 {
-            engine.poll(&mut drive);
+        for now in 0..1000 {
+            engine.poll(&mut drive, now);
         }
         assert!(drive.log.is_empty());
     }
@@ -1546,8 +1608,8 @@ mod tests {
             .unwrap();
         drive.heads = vec![Some(1010), Some(1100)];
         drive.fail_at = Some("target");
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
-        assert_eq!(engine.poll(&mut drive), Event::Finished);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Finished);
         assert_eq!(drive.log.last().unwrap(), "begin_stop");
     }
 
@@ -1568,12 +1630,12 @@ mod tests {
         assert_ne!(engine.stopping, 0);
         assert!(!engine.is_streaming());
         // Two looks show nothing final: the player reports idle, no command is sent.
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(drive.log, ["begin_stop", "look", "look"]);
         assert_ne!(engine.stopping, 0);
         // The third shows the second answer: the controller is handed back, the mixer too.
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(&drive.log[3..], ["look", "end_stop 0x1f 128 128"]);
         assert_eq!(engine.stopping, 0);
     }
@@ -1608,10 +1670,10 @@ mod tests {
             .unwrap();
         assert!(drive.log.is_empty(), "queued, nothing sent");
         assert_eq!(engine.state, State::Queued);
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert!(drive.log.len() == 1 && drive.log[0] == "look");
         // The Pause completes: the song starts in the same poll.
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert_eq!(
             &drive.log[1..],
             [
@@ -1645,8 +1707,8 @@ mod tests {
         engine.stop_without_waiting(&mut drive);
         assert_ne!(engine.state, State::Queued);
         drive.log.clear();
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(drive.log.last().unwrap(), "end_stop 0x1f 128 128");
         assert_eq!(engine.state, State::Idle);
     }
@@ -1663,11 +1725,11 @@ mod tests {
             .unwrap();
         engine.stop_without_waiting(&mut drive);
         drive.log.clear();
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         // Sent again with the controller's enable kept, not handed back and taken again.
         assert_eq!(drive.log, ["look", "begin_stop"]);
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(engine.stopping, 0);
     }
 
@@ -1683,11 +1745,11 @@ mod tests {
             .unwrap();
         engine.stop_without_waiting(&mut drive);
         for _ in 1..STOP_POLLS {
-            assert_eq!(engine.poll(&mut drive), Event::Idle);
+            assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
             assert_ne!(engine.stopping, 0);
         }
         drive.log.clear();
-        assert_eq!(engine.poll(&mut drive), Event::Idle);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Idle);
         assert_eq!(engine.stopping, 0);
         // One look per poll, then exactly the final spin budget before
         // returning the controller and issuing a blocking Pause.
@@ -1758,7 +1820,7 @@ mod tests {
             .start(&mut drive, song(DriveSpeed::Single), false)
             .unwrap();
         drive.heads = vec![Some(1010)];
-        engine.poll(&mut drive);
+        engine.poll(&mut drive, 0);
         drive.heads = vec![Some(1070)];
         assert!(engine.suspend(&mut drive));
         drive.log.clear();
@@ -1774,7 +1836,7 @@ mod tests {
             .start(&mut drive, song(DriveSpeed::Single), false)
             .unwrap();
         drive.heads = vec![Some(1010)];
-        engine.poll(&mut drive);
+        engine.poll(&mut drive, 0);
         assert!(engine.suspend(&mut drive));
         drive.log.clear();
         engine.resume(&mut drive).unwrap();
@@ -1807,7 +1869,7 @@ mod tests {
             .start(&mut drive, song(DriveSpeed::Double), true)
             .unwrap();
         drive.heads = vec![Some(1030)];
-        engine.poll(&mut drive);
+        engine.poll(&mut drive, 0);
         assert!(engine.suspend(&mut drive));
         // ... a data read happens here; the fake does not model it ...
         drive.log.clear();
@@ -1818,9 +1880,9 @@ mod tests {
         );
         // The head is still at the data (LBA 300), then lands on the song.
         drive.heads = vec![Some(300), Some(1031)];
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(!engine.is_streaming());
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         assert!(engine.is_streaming());
         assert_eq!(engine.elapsed_millis(), 31 * 1000 / 150);
     }
@@ -1858,9 +1920,9 @@ mod tests {
         assert!(engine.head_sample().is_none(), "not streaming yet");
         let first = engine.epoch;
         drive.heads = vec![Some(1010), Some(1020)];
-        engine.poll(&mut drive);
+        engine.poll(&mut drive, 0);
         let a = engine.head_sample().unwrap();
-        engine.poll(&mut drive);
+        engine.poll(&mut drive, 0);
         let b = engine.head_sample().unwrap();
         assert_eq!((a.epoch, b.epoch), (first, first));
         assert_ne!(a.serial, b.serial);
@@ -1869,7 +1931,7 @@ mod tests {
         // A loop, a resume and a restart each start a new epoch, and a
         // suspended song has no sample.
         drive.heads = vec![Some(1100)];
-        assert_eq!(engine.poll(&mut drive), Event::Looped);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Looped);
         assert_ne!(engine.epoch, first);
         let looped_epoch = engine.epoch;
         assert!(engine.suspend(&mut drive));
@@ -1897,17 +1959,17 @@ mod tests {
             File::new(1000, 100 + END_GUARD_SECTORS, 3, DriveSpeed::Single).song_with_span(2, 40);
         engine.start(&mut drive, short, true).unwrap();
         drive.heads = vec![Some(1010), Some(1039), Some(1040)];
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
-        assert_eq!(engine.poll(&mut drive), Event::Playing);
-        assert_eq!(engine.poll(&mut drive), Event::Looped);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Looped);
         // The same song through `song` runs to the file's end instead.
         let whole = File::new(1000, 100 + END_GUARD_SECTORS, 3, DriveSpeed::Single).song(2);
         engine.start(&mut drive, whole, true).unwrap();
         drive.heads = vec![Some(1010), Some(1040), Some(1099), Some(1100)];
         for _ in 0..3 {
-            assert_eq!(engine.poll(&mut drive), Event::Playing);
+            assert_eq!(engine.poll(&mut drive, 0), Event::Playing);
         }
-        assert_eq!(engine.poll(&mut drive), Event::Looped);
+        assert_eq!(engine.poll(&mut drive, 0), Event::Looped);
     }
 
     #[test]
