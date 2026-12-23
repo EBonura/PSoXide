@@ -9,7 +9,8 @@
 # `name<TAB>PASS|FAIL<TAB>what it saw`, to OUT/results.tsv. `expect` is either `tty:<prefix>` (the
 # last `hello-` TTY line starts with it; the run stops at the first verdict line) or `fatal:<hex>`
 # (the run goes to `steps` and the core's fatal screen in VRAM shows that stage code: red, eight
-# bars, a tall white bar for a set bit, most significant first).
+# bars, a tall white bar for a set bit, most significant first), or `retry` (the run goes to `steps`
+# with neither a verdict line nor a fatal screen: the core is still trying to read the disc).
 set -u
 OUT=$1
 IFS='|' read -r name disc hw es steps pads expect <<EOF
@@ -29,7 +30,7 @@ tty:*)
         set -- "$@" --stop-on-tty "$stop"
     done
     ;;
-fatal:*) set -- "$@" --dump-vram "$OUT/runs/$name.vram.ppm" ;;
+fatal:* | retry) set -- "$@" --dump-vram "$OUT/runs/$name.vram.ppm" ;;
 esac
 "$PSOXIDE_EMULATOR" "$@" >"$log" 2>&1
 last=$(grep -a '^hello-' "$log" | tail -1)
@@ -48,7 +49,7 @@ tty:*)
     seen=$last
     case $last in "${expect#tty:}"*) verdict=PASS ;; esac
     ;;
-fatal:*)
+fatal:* | retry)
     set -- $(pixel 8 8)
     if [ "${1:-0}" -gt 128 ] && [ "${2:-255}" -lt 64 ] && [ "${3:-255}" -lt 64 ]; then
         code=0
@@ -63,6 +64,10 @@ fatal:*)
         [ "$(printf 'fatal:%02x' $code)" = "$(printf 'fatal:%02x' "0x${expect#fatal:}")" ] && verdict=PASS
     else
         seen="no fatal screen (last TTY: $last)"
+        case $expect:$last in
+        retry: | retry:*PASS* | retry:*FAIL* | retry:*refused* | retry:*STALE*) ;;
+        retry:*) [ -s "$ppm" ] && verdict=PASS ;;
+        esac
     fi
     ;;
 esac

@@ -299,12 +299,8 @@ mod scene {
                 );
                 // Load the first overlay and call it (the load that returns), then load it again
                 // (in RAM: no read).
-                check(
-                    &mut ok,
-                    "load-image",
-                    core_::load_image(1, base::table()),
-                    code::OK,
-                );
+                // A disc that does not read is tried until it does.
+                core_::load_image_steady(1, base::table());
                 // SAFETY: the overlay's call entry, loaded and checked just now.
                 let call: extern "C" fn(u32) -> u32 =
                     unsafe { core::mem::transmute(0x8010_0008usize) };
@@ -409,7 +405,28 @@ mod scene {
         check(&mut ok, "stream-pause", core_::pause(), code::OK);
         // A second Pause right away: the first one's stop is proven before it is sent.
         check(&mut ok, "pause-again", core_::pause(), code::OK);
+        // The stream that outlasts a bad disc: nine sectors (this disc's table and what lies behind
+        // it), the same words as blocking reads bring. On a good disc nothing failed on the way.
+        let mut steady = 0u32;
+        let mut stream = core_::SteadyStream::open(psx_core::abi::table::LBA);
+        for _ in 0..9 {
+            // SAFETY: one sector's worth of words.
+            unsafe { stream.sector(sector.as_mut_ptr()) };
+            steady = sector.iter().fold(steady, |h, w| h.rotate_left(1) ^ w);
+        }
+        check(&mut ok, "steady-pause", core_::pause(), code::OK);
+        // The drive is still the client's, whatever the stream did to get past a bad sector.
+        check(&mut ok, "steady-held", core_::client_attach(), code::CLIENT);
+        check(&mut ok, "steady-failures", core_::disc_failures(), 0);
         core_::client_detach();
+        let mut plain = 0u32;
+        for i in 0..9 {
+            let lba = psx_core::abi::table::LBA + i;
+            // SAFETY: one sector's worth of words.
+            unsafe { core_::read_steady(lba, 1, sector.as_mut_ptr(), None) };
+            plain = sector.iter().fold(plain, |h, w| h.rotate_left(1) ^ w);
+        }
+        check(&mut ok, "steady-words", steady, plain);
         // A raw command after a Pause the core only saw acknowledged: the core proves the drive
         // stopped before it sends the command, so the status it returns shows nothing active.
         let mut resp = [0u8; 16];

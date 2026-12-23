@@ -167,16 +167,16 @@ pub mod slot {
 /// The switch runs its load on a stack of its own at `STACK_INIT` (see `SWITCH_STACK`), so
 /// [`stack::SWITCH`] is only what it uses on the caller's stack before that.
 ///
-/// The figures were measured on the core image of CORE_HASH 2dd28a19 (11-24).
+/// The figures were measured on the core image of CORE_HASH 38131495 (12-23).
 pub mod stack {
     /// `__psx_core_attach` (called by `__core_boot` only).
     pub const ATTACH: u32 = 24;
     /// `psx_core_switch`, on the caller's stack, before it moves to the switch stack.
-    pub const SWITCH: u32 = 392;
+    pub const SWITCH: u32 = 384;
     /// The switch's load, on the switch stack at `STACK_INIT`; under `SWITCH_STACK`.
-    pub const SWITCH_LOAD: u32 = 344;
+    pub const SWITCH_LOAD: u32 = 336;
     /// `psx_core_read`.
-    pub const READ: u32 = 312;
+    pub const READ: u32 = 304;
     /// `psx_core_pause`.
     pub const PAUSE: u32 = 232;
     /// `psx_core_client_attach`.
@@ -184,7 +184,7 @@ pub mod stack {
     /// `psx_core_client_detach`.
     pub const CLIENT_DETACH: u32 = 0;
     /// `psx_core_fatal`.
-    pub const FATAL: u32 = 64;
+    pub const FATAL: u32 = 56;
     /// `psx_core_release`.
     pub const RELEASE: u32 = 0;
     /// `psx_core_stream_open`.
@@ -196,9 +196,9 @@ pub mod stack {
     /// `psx_core_set_idle_hook`.
     pub const SET_IDLE_HOOK: u32 = 0;
     /// `psx_core_load_image`: the rows, the load and its checks.
-    pub const LOAD_IMAGE: u32 = 384;
+    pub const LOAD_IMAGE: u32 = 376;
     /// The deepest of the slots a program calls (the switch's load runs on its own stack).
-    pub const MAX: u32 = 392;
+    pub const MAX: u32 = 384;
 
     const _: () = assert!(SWITCH_LOAD <= super::SWITCH_STACK);
 
