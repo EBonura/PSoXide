@@ -211,10 +211,30 @@ struct Link<'a, T> {
     bus: &'a mut T,
     slot: Slot,
     timing: Timing,
-    trace: TransportTrace,
+    trace: &'a mut TransportTrace,
+    /// What the replies so far amount to.
+    outcome: Result<()>,
 }
 
+impl<'a, T> Link<'a, T> {
+    /// A transaction about to start, with `trace` cleared for it.
+    #[inline(always)]
+    fn new(bus: &'a mut T, slot: Slot, timing: Timing, trace: &'a mut TransportTrace) -> Self {
+        *trace = TransportTrace::new();
+        Link {
+            bus,
+            slot,
+            timing,
+            trace,
+            outcome: Ok(()),
+        }
+    }
+}
+
+// Not inlined, so that a frame read and a frame write share one copy of each step and the copy
+// keeps `#[optimize(size)]` in a caller built for speed.
 impl<T: Transport> Link<'_, T> {
+    #[inline(never)]
     #[optimize(size)]
     fn select(&mut self) {
         if !self.bus.begin_card(self.slot, self.timing.link()) {
@@ -243,6 +263,7 @@ impl<T: Transport> Link<'_, T> {
     /// Clock one byte and, when `wait_ack`, wait for the card's `/ACK` pulse so
     /// the next byte is not clocked early. Returns the received byte, or
     /// `0xff` once the transaction has failed.
+    #[inline(never)]
     #[optimize(size)]
     fn xfer(&mut self, tx: u8, wait_ack: bool) -> u8 {
         if self.trace.fault != TransportFault::None {
@@ -282,117 +303,92 @@ impl<T: Transport> Link<'_, T> {
         }
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn end(&mut self) {
         let clean = self.trace.fault == TransportFault::None;
         self.bus.finish(clean);
     }
 
+    /// [`xfer`](Self::xfer) whose reply must be `want`, or the transaction is a protocol error.
+    #[inline(never)]
     #[optimize(size)]
-    fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Result<()> {
-        let msb = (frame >> 8) as u8;
-        let lsb = frame as u8;
+    fn expect(&mut self, tx: u8, want: u8, wait_ack: bool) {
+        if self.xfer(tx, wait_ack) != want && self.outcome.is_ok() {
+            self.outcome = Err(Error::Protocol);
+        }
+    }
 
+    /// Select the card and send `command` and the address of `frame`. Returns the flag byte.
+    #[inline(never)]
+    #[optimize(size)]
+    fn open(&mut self, command: u8, frame: u16) -> u8 {
         self.select();
         self.xfer(CARD_SELECT, true); // open bus
         self.bus.delay(FIRST_COMMAND_SETTLE_SPINS);
-        let flags = self.xfer(CMD_READ, true);
-        let id1 = self.xfer(0x00, true); // 0x5A
-        let _id2 = self.xfer(0x00, true); // 0x5D
-        let _ = self.xfer(msb, true); // 0x00
-        let _ = self.xfer(lsb, true); // MSB echo
-        let ack1 = self.xfer(0x00, true); // 0x5C
-        let _ack2 = self.xfer(0x00, true); // 0x5D
-        let emsb = self.xfer(0x00, true); // MSB
-        let elsb = self.xfer(0x00, true); // LSB
+        let flags = self.xfer(command, true);
+        let id1 = self.xfer(0x00, true);
+        if id1 != ID1 {
+            self.outcome = Err(if id1 == 0xff {
+                Error::NoCard
+            } else {
+                Error::Protocol
+            });
+        }
+        self.xfer(0x00, true); // 0x5D
+        self.xfer((frame >> 8) as u8, true); // 0x00
+        self.xfer(frame as u8, true); // MSB echo
+        flags
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Result<()> {
+        let flags = self.open(CMD_READ, frame);
+        // FLAG bit 2 reports an error from the previous write transaction.
+        if flags & 0x04 != 0 && self.outcome.is_ok() {
+            self.outcome = Err(Error::Protocol);
+        }
+        self.expect(0x00, ACK1, true);
+        self.xfer(0x00, true); // 0x5D
+        self.expect(0x00, (frame >> 8) as u8, true);
+        self.expect(0x00, frame as u8, true);
         for b in out.iter_mut() {
             *b = self.xfer(0x00, true);
         }
         let chk = self.xfer(0x00, true);
-        let end = self.xfer(0x00, false); // terminator, no ACK
+        self.expect(0x00, END_GOOD, false); // terminator, no ACK
         self.end();
-
-        if id1 == 0xff {
-            return Err(Error::NoCard);
-        }
-        // FLAG bit 2 reports an error from the previous write transaction.
-        if flags & 0x04 != 0
-            || id1 != ID1
-            || ack1 != ACK1
-            || emsb != msb
-            || elsb != lsb
-            || end != END_GOOD
-        {
-            return Err(Error::Protocol);
-        }
-        let mut want = msb ^ lsb;
-        for &b in out.iter() {
-            want ^= b;
-        }
-        if want != chk {
+        self.outcome?;
+        if frame_checksum(frame, out) != chk {
             return Err(Error::BadChecksum);
         }
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn write_frame(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Result<()> {
-        let msb = (frame >> 8) as u8;
-        let lsb = frame as u8;
-        let mut chk = msb ^ lsb;
-        for &b in data.iter() {
-            chk ^= b;
-        }
-
-        self.select();
-        self.xfer(CARD_SELECT, true); // flag
-        self.bus.delay(FIRST_COMMAND_SETTLE_SPINS);
-        self.xfer(CMD_WRITE, true);
-        let id1 = self.xfer(0x00, true); // 0x5A
-        let _id2 = self.xfer(0x00, true); // 0x5D
-        let _ = self.xfer(msb, true); // 0x00
-        let _ = self.xfer(lsb, true); // MSB echo
+        let chk = frame_checksum(frame, data); // before the transfer, so no byte waits for it
+        self.open(CMD_WRITE, frame);
         for &b in data.iter() {
             self.xfer(b, true);
         }
         self.xfer(chk, true); // commit happens here (flash write)
-        let ack1 = self.xfer(0x00, true); // 0x5C
-        let _ack2 = self.xfer(0x00, true); // 0x5D
-        let end = self.xfer(0x00, false); // terminator
+        self.expect(0x00, ACK1, true);
+        self.xfer(0x00, true); // 0x5D
+        self.expect(0x00, END_GOOD, false); // terminator; 0x4E = bad checksum / not written
         self.end();
-
-        if id1 == 0xff {
-            return Err(Error::NoCard);
-        }
-        if id1 != ID1 || ack1 != ACK1 {
-            return Err(Error::Protocol);
-        }
-        if end != END_GOOD {
-            // 0x4E = bad checksum / not written.
-            return Err(Error::Protocol);
-        }
-        Ok(())
+        self.outcome
     }
 }
 
-/// Run one frame transaction on `bus`, leaving its trace in `trace`.
+/// The checksum byte of a frame transfer: the address and the data, XORed together.
+#[inline(never)]
 #[optimize(size)]
-fn transact<T: Transport, R>(
-    bus: &mut T,
-    slot: Slot,
-    timing: Timing,
-    trace: &mut TransportTrace,
-    run: impl FnOnce(&mut Link<'_, T>) -> R,
-) -> R {
-    let mut link = Link {
-        bus,
-        slot,
-        timing,
-        trace: TransportTrace::new(),
-    };
-    let result = run(&mut link);
-    *trace = link.trace;
-    result
+fn frame_checksum(frame: u16, data: &[u8; FRAME_SIZE]) -> u8 {
+    data.iter()
+        .fold((frame >> 8) as u8 ^ frame as u8, |a, &b| a ^ b)
 }
 
 #[optimize(size)]
@@ -410,6 +406,7 @@ fn check_range(frame: u16) -> Result<()> {
 /// across a power cycle. Without it, the wait is the caller's to keep (see
 /// [`Block::write_frame_unsettled`]). A frame refused before the port was
 /// touched owes no wait.
+#[inline(never)]
 #[optimize(size)]
 fn write_transaction<T: Transport>(
     bus: &mut T,
@@ -421,26 +418,40 @@ fn write_transaction<T: Transport>(
     settle: bool,
 ) -> Result<()> {
     check_range(frame)?;
-    let result = transact(bus, slot, timing, trace, |link| {
-        link.write_frame(frame, data)
-    });
+    let mut link = Link::new(bus, slot, timing, trace);
+    let result = link.write_frame(frame, data);
     if settle {
-        bus.delay(POST_WRITE_SETTLE_SPINS);
+        link.bus.delay(POST_WRITE_SETTLE_SPINS);
     }
     result
+}
+
+/// One frame read on `bus`, leaving its trace in `trace`.
+#[inline(never)]
+#[optimize(size)]
+fn read_transaction<T: Transport>(
+    bus: &mut T,
+    slot: Slot,
+    timing: Timing,
+    trace: &mut TransportTrace,
+    frame: u16,
+    out: &mut [u8; FRAME_SIZE],
+) -> Result<()> {
+    check_range(frame)?;
+    Link::new(bus, slot, timing, trace).read_frame(frame, out)
 }
 
 impl<P: BorrowMut<ControllerPort>> Block for HardwareCard<P> {
     #[optimize(size)]
     fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Result<()> {
-        check_range(frame)?;
         let (slot, timing) = (self.slot, self.timing);
-        transact(
+        read_transaction(
             self.port.borrow_mut(),
             slot,
             timing,
             &mut self.trace,
-            |link| link.read_frame(frame, out),
+            frame,
+            out,
         )
     }
 
