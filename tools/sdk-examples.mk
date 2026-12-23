@@ -59,7 +59,7 @@ PGO_ARGS ?=
 PGO_VARIANTS ?= --variant off --variant default --variant hot=500 --variant hot=500+profi
 GATE ?=
 
-.PHONY: example disc hello-tri hello-tri-disc run-tri examples pgo-collect pgo-choose hello-xa-disc hello-xa-gate hello-xa-stop-gate hello-xa-resume-disc hello-xa-resume-gate hello-cdstream-disc hello-cdstream-gate hello-cdsingle-disc hello-cdsingle-gate hello-cdchunk-disc hello-cdchunk-gate hello-cdlean-disc hello-cdlean-gate hello-cdcount-disc hello-cdcount-gate hello-cddrain-disc hello-cddrain-gate hello-gteirq-disc hello-gteirq-gate hello-cdpause-disc hello-cdpause-gate hello-present-queue-disc hello-present-queue-gate hello-present-cd-disc hello-present-cd-gate hello-wide-gate
+.PHONY: example disc hello-tri hello-tri-disc run-tri examples pgo-collect pgo-choose hello-xa-disc hello-xa-gate hello-xa-stop-gate hello-xa-resume-disc hello-xa-resume-gate hello-cdstream-disc hello-cdstream-gate hello-cdsingle-disc hello-cdsingle-gate hello-cdchunk-disc hello-cdchunk-gate hello-cdlean-disc hello-cdlean-gate hello-cdcount-disc hello-cdcount-gate hello-cddrain-disc hello-cddrain-gate hello-gteirq-disc hello-gteirq-gate hello-spu-upload-disc hello-spu-upload-gate hello-cdpause-disc hello-cdpause-gate hello-present-queue-disc hello-present-queue-gate hello-present-cd-disc hello-present-cd-gate hello-wide-gate
 examples:
 	@set -e; for example in hello-tri hello-input hello-ot hello-gte hello-tex hello-memcard hello-spstack hello-gteirq hello-present hello-present-queue hello-asmprobe; do $(MAKE) -f tools/sdk-examples.mk disc EXAMPLE=$$example; done
 
@@ -126,6 +126,12 @@ hello-gteirq-disc:
 hello-gteirq-gate: hello-gteirq-disc
 	@test -n "$(FRONTEND)" || (echo "Set FRONTEND to the PSoXide-emulator executable"; exit 1)
 	sh tools/gteirq_gate.sh "$(FRONTEND)" "$(BUILD)/$(TARGET)/release/hello-gteirq.cue"
+hello-spu-upload-disc:
+	$(MAKE) disc EXAMPLE=hello-spu-upload
+# Runs hello-spu-upload headless and checks its verdict: make hello-spu-upload-gate FRONTEND=/path/to/frontend
+hello-spu-upload-gate: hello-spu-upload-disc
+	@test -n "$(FRONTEND)" || (echo "Set FRONTEND to the PSoXide-emulator executable"; exit 1)
+	sh tools/spu_upload_gate.sh "$(FRONTEND)" "$(BUILD)/$(TARGET)/release/hello-spu-upload.cue"
 # hello-cdstream streams CDTEST.BIN, the deterministic file mkisopsx writes with
 # --cdtest-sectors, through psx-cdstream and checks every byte. 960 sectors is
 # nearly all the boot area has room for after the executable.
