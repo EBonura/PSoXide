@@ -100,14 +100,13 @@ impl Owner {
     /// assert_eq!(o.play(7, 1, 20), None); // equal priority cannot steal
     /// assert_eq!(o.play(7, 0, 20), Some(1)); // a more important note can
     /// ```
+    // Out of line, as `free` is: the compiler unrolls the walks, and inlined
+    // they cost a program over a KiB at every call.
+    #[inline(never)]
     pub fn play(&mut self, program: u8, priority: i16, duration: i16) -> Option<u8> {
-        let at = (1..24)
-            .find(|&i| self.channels[i].duration == 0)
-            .or_else(|| {
-                (1..24).find(|&i| {
-                    self.channels[i].duration > 0 && priority < self.channels[i].priority
-                })
-            })?;
+        let at = self.free().or_else(|| {
+            (1..24).find(|&i| self.channels[i].duration > 0 && priority < self.channels[i].priority)
+        })?;
         self.channels[at] = Channel {
             duration: duration as i32,
             priority,
@@ -129,7 +128,13 @@ impl Owner {
     /// assert!(!o.has_free());
     /// ```
     pub fn has_free(&self) -> bool {
-        (1..24).any(|i| self.channels[i].duration == 0)
+        self.free().is_some()
+    }
+
+    /// The first free channel.
+    #[inline(never)]
+    fn free(&self) -> Option<usize> {
+        (1..24).find(|&i| self.channels[i].duration == 0)
     }
 
     /// Native KillNote follows the program's last channel, even when its
