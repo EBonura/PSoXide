@@ -438,7 +438,19 @@ struct Engine {
     /// Counts head readings taken while streaming, so a clock can tell a
     /// fresh reading from the one it already used.
     head_serial: u32,
+    /// The last position the drive gave, inside the song or not.
+    seen_lba: u32,
+    /// Polls in a row that saw the head stand still or not answer: see [`STALLED_POLLS`].
+    still: u8,
 }
+
+/// A song whose head has not moved for this many polls has stopped for good: a sector the drive
+/// could not read ends the read, and an opened lid does too, with no word to a player that only
+/// asks for the position. At a poll a frame it is about four seconds.
+const STALLED_POLLS: u8 = 240;
+/// How far past the last position the song goes on, so that it does not stop at the same sector:
+/// a fifth of a second of sound at single speed.
+const STALL_SKIP: u32 = 16;
 
 impl Engine {
     const fn new() -> Self {
@@ -458,6 +470,8 @@ impl Engine {
             head_lba: 0,
             epoch: 0,
             head_serial: 0,
+            seen_lba: 0,
+            still: 0,
         }
     }
 
@@ -529,6 +543,7 @@ impl Engine {
         self.target_lba = at;
         self.head_lba = at;
         self.pause_pending = false;
+        self.still = 0;
         self.state = State::Seeking;
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
@@ -673,7 +688,12 @@ impl Engine {
             return Event::Playing;
         }
         let end = self.end_lba;
+        self.still = self.still.saturating_add(1);
         if let Some(head) = drive.head_lba() {
+            if head != self.seen_lba {
+                self.seen_lba = head;
+                self.still = 0;
+            }
             let inside = head < end;
             if self.state == State::Seeking && inside && head >= self.target_lba {
                 self.state = State::Streaming;
@@ -686,6 +706,26 @@ impl Engine {
                     return self.reach_end(drive);
                 }
             }
+        }
+        if self.still >= STALLED_POLLS && !self.suspended {
+            return self.restart_stalled(drive);
+        }
+        Event::Playing
+    }
+
+    /// Start the read again a little past where it stopped. A drive that refuses (the lid is
+    /// open) is asked again after as many polls.
+    #[cold]
+    #[inline(never)]
+    fn restart_stalled(&mut self, drive: &mut impl Drive) -> Event {
+        self.still = 0;
+        let at = self.head_lba + STALL_SKIP;
+        if at >= self.end_lba {
+            return self.reach_end(drive);
+        }
+        if let Some(song) = self.song {
+            let _ = Self::setup(drive, song)
+                .and_then(|()| self.begin_read_at(drive, self.start_lba, at, self.end_lba));
         }
         Event::Playing
     }
@@ -1427,6 +1467,73 @@ mod tests {
             .unwrap();
         drive.log.clear();
         assert_eq!(engine.poll(&mut drive), Event::Playing);
+        assert!(drive.log.is_empty());
+    }
+
+    #[test]
+    fn a_song_that_stands_still_goes_on_past_the_bad_sector() {
+        let mut engine = Engine::new();
+        let mut drive = Fake::default();
+        engine
+            .start(&mut drive, song(DriveSpeed::Single), false)
+            .unwrap();
+        let top = engine.start_lba;
+        drive.heads = vec![Some(top + 5)];
+        engine.poll(&mut drive);
+        assert!(engine.is_streaming());
+        // The read has ended: the same position, then no answer at all.
+        drive.log.clear();
+        drive.heads = vec![Some(top + 5); 100];
+        for _ in 0..usize::from(STALLED_POLLS) - 1 {
+            assert_eq!(engine.poll(&mut drive), Event::Playing);
+        }
+        assert!(drive.log.is_empty());
+        let epoch = engine.epoch;
+        assert_eq!(engine.poll(&mut drive), Event::Playing);
+        let target = format!("target {}", top + 5 + STALL_SKIP);
+        assert!(drive.log.contains(&target));
+        assert_eq!(drive.log.last().unwrap(), "read");
+        assert_ne!(engine.epoch, epoch);
+        // An open lid refuses the start: the player asks again, no sooner than before.
+        drive.log.clear();
+        drive.fail_at = Some("target");
+        for _ in 0..3 * usize::from(STALLED_POLLS) {
+            assert_eq!(engine.poll(&mut drive), Event::Playing);
+        }
+        let asked = drive.log.iter().filter(|l| l.starts_with("target"));
+        assert_eq!(asked.count(), 3);
+        drive.fail_at = None;
+        for _ in 0..STALLED_POLLS {
+            engine.poll(&mut drive);
+        }
+        assert_eq!(drive.log.last().unwrap(), "read");
+    }
+
+    #[test]
+    fn a_stall_at_the_end_of_a_song_ends_it() {
+        let mut engine = Engine::new();
+        let mut drive = Fake::default();
+        engine
+            .start(&mut drive, song(DriveSpeed::Single), false)
+            .unwrap();
+        drive.heads = vec![Some(engine.end_lba - 2)];
+        engine.poll(&mut drive);
+        let last = (0..STALLED_POLLS).map(|_| engine.poll(&mut drive)).last();
+        assert_eq!(last, Some(Event::Finished));
+    }
+
+    #[test]
+    fn a_suspended_song_never_counts_as_stalled() {
+        let mut engine = Engine::new();
+        let mut drive = Fake::default();
+        engine
+            .start(&mut drive, song(DriveSpeed::Single), true)
+            .unwrap();
+        assert!(engine.suspend(&mut drive));
+        drive.log.clear();
+        for _ in 0..1000 {
+            engine.poll(&mut drive);
+        }
         assert!(drive.log.is_empty());
     }
 

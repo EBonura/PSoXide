@@ -107,6 +107,22 @@ pub const DIAG_SITE_READ: u8 = 0xd0;
 /// [`DIAG_TIMEOUT`] as the cause.
 pub const DIAG_SITE_FIFO: u8 = 0xd1;
 
+/// Reads of the steady kind that failed in a row since the last one that worked.
+static mut FAILURES: u32 = 0;
+
+/// How many tries of [`SectorReader::read_at_steady`] and the steady streams have failed in a row:
+/// 0 while the disc reads. An idle hook looks here to say so on the screen.
+#[must_use]
+pub fn disc_failures() -> u32 {
+    // SAFETY: one word, written by the reads below in the same thread as the hook that asks.
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(FAILURES)) }
+}
+
+fn set_failures(n: u32) {
+    // SAFETY: as in `disc_failures`.
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(FAILURES), n) };
+}
+
 /// Called from every spin of every polled wait in this module, see [`set_idle_hook`].
 ///
 /// In `.data`, not `.bss`: a chain-loader image has no `.bss` zeroed for it.
@@ -801,6 +817,69 @@ impl SectorReader {
         let ok = self.start_read(lba) && self.read_sector(buffer);
         self.stop();
         ok
+    }
+
+    /// [`read_at`](Self::read_at) for a program that cannot go on without the sector: prepares the
+    /// drive itself and tries until the disc reads, every other time at single speed, with the
+    /// head sent away in between ([`failed_again`](Self::failed_again)). The idle hook runs
+    /// meanwhile and [`disc_failures`] counts, so a loading screen can say what is wrong.
+    pub fn read_at_steady(&mut self, lba: u32, buffer: &mut [u32; SECTOR_WORDS]) {
+        while !(self.prepare_for_try() && self.read_at(lba, buffer)) {
+            self.failed_again();
+        }
+        set_failures(0);
+    }
+
+    /// Prepare the drive and start a stream at `lba`, however long the disc takes. Its sectors
+    /// come from [`next_steady`](Self::next_steady), and [`stop`](Self::stop) ends it.
+    pub fn start_steady(&mut self, lba: u32) {
+        while !(self.prepare_for_try() && self.start_read(lba)) {
+            self.failed_again();
+        }
+        set_failures(0);
+    }
+
+    /// The next sector of a stream, which the caller knows to be `lba`: a sector that fails is
+    /// read alone until it comes, and the stream goes on behind it.
+    pub fn next_steady(&mut self, lba: u32, buffer: &mut [u32; SECTOR_WORDS]) {
+        if !self.read_sector(buffer) {
+            self.failed_again();
+            self.read_at_steady(lba, buffer);
+            self.start_steady(lba + 1);
+        }
+    }
+
+    /// Double speed first, then single and double by turns: a worn or dirty disc often reads at
+    /// single speed.
+    fn prepare_for_try(&mut self) -> bool {
+        if disc_failures() & 1 == 0 {
+            self.prepare()
+        } else {
+            self.prepare_single_speed()
+        }
+    }
+
+    /// Count one more failure in a row, end the read, and send the head to the start of the disc,
+    /// so the next try comes from another place. The next [`prepare`](Self::prepare) asks the
+    /// drive what it is doing, as the first one did. A loader with a loop of its own calls this after
+    /// each failure and [`recovered`](Self::recovered) once it has its data.
+    #[cold]
+    #[inline(never)]
+    pub fn failed_again(&mut self) {
+        set_failures(disc_failures().saturating_add(1));
+        self.stop();
+        self.prepared = false;
+        // Started and stopped: the seek is what counts, and the sector is dropped.
+        if self.prepare() && self.start_read(crate::iso::PVD_LBA) {
+            let _ = self.wait_irq(IRQ_DATA_READY, FIRST_SECTOR_WAIT);
+        }
+        self.stop();
+        self.prepared = false;
+    }
+
+    /// The disc reads again: [`disc_failures`] starts over at 0.
+    pub fn recovered(&mut self) {
+        set_failures(0);
     }
 
     /// [`iso::find`](crate::iso::find) over this reader: the file or directory `path` names, down
