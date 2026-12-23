@@ -698,13 +698,7 @@ impl<'a, D: Block> Fs<'a, D> {
         self.frame[1] = b'C';
         self.frame[T_ICON_FLAG] = 0x11; // one icon frame
         self.frame[T_BLOCKS] = self.chain.len as u8;
-        // Title as Shift-JIS: ASCII is a single-byte subset, copied verbatim.
-        for (to, &from) in self.frame[T_TITLE..T_TITLE + T_TITLE_LEN]
-            .iter_mut()
-            .zip(title)
-        {
-            *to = from;
-        }
+        encode_title(title, &mut self.frame[T_TITLE..T_TITLE + T_TITLE_LEN]);
         for (i, c) in icon.palette.iter().enumerate() {
             self.frame[T_CLUT + i * 2] = *c as u8;
             self.frame[T_CLUT + i * 2 + 1] = (*c >> 8) as u8;
@@ -1156,8 +1150,8 @@ impl<B: Block> Card<B> {
     /// card needs room for both copies at once, and a write that does not fit
     /// returns [`Error::NoSpace`] without touching the card. Blocks that a cut-off
     /// save of the same name left behind are taken back. `name` is the BIOS file name (product code + label, <= 20 ASCII);
-    /// `title` is the human-readable label shown by the card manager (<= 32
-    /// ASCII).
+    /// `title` is the label the card manager shows, 32 characters at most: letters, digits, spaces
+    /// and hyphens (see `encode_title`).
     #[inline]
     pub fn write(&mut self, name: &str, title: &str, data: &[u8]) -> Result<()> {
         self.write_with_icon(name, title, data, &DEFAULT_ICON)
@@ -1255,6 +1249,24 @@ fn validate_title(title: &[u8]) -> Result<()> {
         return Err(Error::BadName);
     }
     Ok(())
+}
+
+/// `title` as the BIOS card manager draws it: double-width Shift-JIS, two bytes a character. Its
+/// letters and digits start at 8260h, 8281h and 824Fh; a hyphen is 817Ch and anything else a
+/// double-width space. The title is encoded here, before the frame is written, and not in a game's
+/// own [`Block`]: every frame is compared with what was sent, so one changed on its way fails.
+#[optimize(size)]
+fn encode_title(title: &[u8], out: &mut [u8]) {
+    for (to, &c) in out.chunks_exact_mut(2).zip(title) {
+        let code = match c {
+            b'0'..=b'9' => 0x824f + u16::from(c - b'0'),
+            b'A'..=b'Z' => 0x8260 + u16::from(c - b'A'),
+            b'a'..=b'z' => 0x8281 + u16::from(c - b'a'),
+            b'-' => 0x817c,
+            _ => 0x8140,
+        };
+        to.copy_from_slice(&code.to_be_bytes());
+    }
 }
 
 #[optimize(size)]

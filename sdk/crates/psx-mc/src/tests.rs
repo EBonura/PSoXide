@@ -95,6 +95,54 @@ fn custom_icon_is_written_in_native_frames() {
 }
 
 #[test]
+fn the_title_on_the_card_is_double_width_shift_jis() {
+    let title_of = |title: &str| {
+        let mut c = fresh();
+        c.write("BESLES-00000TITLE", title, b"payload").unwrap();
+        let mut frame = [0; FRAME_SIZE];
+        c.device().read_frame(64, &mut frame).unwrap();
+        assert_eq!(&frame[..2], b"SC");
+        frame[4..68].to_vec()
+    };
+    let title = title_of("Az-09 !");
+    assert_eq!(
+        title[..14],
+        [0x82, 0x60, 0x82, 0x9a, 0x81, 0x7c, 0x82, 0x4f, 0x82, 0x58, 0x81, 0x40, 0x81, 0x40]
+    );
+    assert!(title[14..].iter().all(|&b| b == 0));
+    // The longest title fills the field to its last byte.
+    assert_eq!(
+        title_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")[62..],
+        [0x82, 0x54]
+    );
+}
+
+/// A device that changes a title on its way to the card, as a game's own wrapper might.
+struct Retitler(RamCard);
+impl Block for Retitler {
+    fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> crate::Result<()> {
+        self.0.read_frame(frame, out)
+    }
+    fn write_frame(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> crate::Result<()> {
+        let mut data = *data;
+        if frame == 64 {
+            data[4] ^= 1;
+        }
+        self.0.write_frame(frame, &data)
+    }
+}
+
+#[test]
+fn a_device_that_changes_a_frame_fails_the_save() {
+    let mut c = Card::new(Retitler(RamCard::new()));
+    c.format().unwrap();
+    assert_eq!(
+        c.write("BESLES-00000TITLE", "TITLE", b"x"),
+        Err(Error::BadChecksum)
+    );
+}
+
+#[test]
 fn filesystem_validation_rejects_bad_directory_checksum() {
     let mut image = *fresh().into_inner().image();
     image[FRAME_SIZE] ^= 1;
