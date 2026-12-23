@@ -20,6 +20,8 @@
 //! Directory entry (128 bytes):
 //! `[0]` alloc state, `[4..8]` size LE, `[8..10]` next-block link LE,
 //! `[10..30]` NUL-terminated name, `[127]` XOR checksum of `[0..127)`.
+//! In a continuation entry this crate also writes the file's name at `[32..52]`, bytes the format
+//! leaves unused, so a block that a cut-off save left behind can be told from another game's.
 
 use crate::{
     Block, Card, Entry, Error, Result, SaveIcon, CONTAINER_LEN, CONTAINER_MAGIC, DATA_BLOCKS,
@@ -41,6 +43,8 @@ pub mod dir {
     pub const E_LINK: usize = 8;
     /// Offset of the NUL-terminated name.
     pub const E_NAME: usize = 10;
+    /// Offset of the owning file's name in a continuation entry this crate wrote.
+    pub const E_OWNER: usize = 32;
     /// Offset of the XOR checksum of bytes `0..127`.
     pub const E_CHK: usize = 127;
 
@@ -116,7 +120,7 @@ pub mod dir {
     #[optimize(size)]
     pub fn find_in(dir: &Directory, name: &[u8], options: DirOptions) -> Option<usize> {
         (0..DATA_BLOCKS).find(|&i| {
-            dir[i][E_STATE] == ST_FIRST && entry_matches(name, &dir[i], options.wildcards)
+            dir[i][E_STATE] == ST_FIRST && entry_matches(name, &dir[i], E_NAME, options.wildcards)
         })
     }
 
@@ -144,12 +148,17 @@ pub mod dir {
         Chain { blocks, len }
     }
 
-    /// Does `pattern` match the NUL-terminated name in `entry`: exactly, or with `wildcards`
+    /// Does `pattern` match the NUL-terminated name at `at` in `entry`: exactly, or with `wildcards`
     /// where `?` is any one character and `*` is the rest of the name (even an empty rest)?
     /// A name with no NUL in its twenty bytes is twenty long.
     #[optimize(size)]
-    pub(super) fn entry_matches(pattern: &[u8], entry: &[u8; FRAME_SIZE], wildcards: bool) -> bool {
-        let name = &entry[E_NAME..E_NAME + MAX_NAME_LEN + 1];
+    pub(super) fn entry_matches(
+        pattern: &[u8],
+        entry: &[u8; FRAME_SIZE],
+        at: usize,
+        wildcards: bool,
+    ) -> bool {
+        let name = &entry[at..at + MAX_NAME_LEN + 1];
         let len = name.iter().position(|&b| b == 0).unwrap_or(MAX_NAME_LEN);
         let name = &name[..len];
         let mut i = 0;
@@ -221,8 +230,8 @@ impl DirOptions {
 }
 
 use dir::{
-    checksum, is_free, E_CHK, E_LINK, E_NAME, E_SIZE, E_STATE, LINK_NONE, ST_FIRST, ST_FREE,
-    ST_LAST, ST_MIDDLE,
+    checksum, is_free, E_CHK, E_LINK, E_NAME, E_OWNER, E_SIZE, E_STATE, LINK_NONE, ST_FIRST,
+    ST_FREE, ST_LAST, ST_MIDDLE,
 };
 
 // Title (`SC`) header offsets within a file's first frame.
@@ -266,10 +275,13 @@ pub struct Chain {
     pub len: usize,
 }
 
-/// The directory entries of the files a write replaces, one bit per entry.
-struct Replaced {
+/// The directory entries that belong to one file name, one bit per entry.
+struct Owned {
     first_entries: u16,
     all_entries: u16,
+    /// Continuation entries that carry the name and that no file reaches: a save or a delete of
+    /// this name was cut off between two entries.
+    stranded: u16,
 }
 
 // --------------------------------------------------------------------------
@@ -384,13 +396,15 @@ impl<'a> Fs<'a> {
         Ok(self.frame[0] == b'M' && self.frame[1] == b'C')
     }
 
-    /// Put the first-block entry called `name`, at or after entry `from`, in `self.entry`.
+    /// Put the first-block entry called `name` in `self.entry`.
     #[inline(never)]
     #[optimize(size)]
-    fn seek(&mut self, from: usize, name: &[u8]) -> Result<()> {
-        for i in from..block_count() {
+    fn seek(&mut self, name: &[u8]) -> Result<()> {
+        for i in 0..block_count() {
             self.load_dir(i)?;
-            if self.frame[E_STATE] == ST_FIRST && dir::entry_matches(name, &self.frame, false) {
+            if self.frame[E_STATE] == ST_FIRST
+                && dir::entry_matches(name, &self.frame, E_NAME, false)
+            {
                 self.entry = i;
                 return Ok(());
             }
@@ -401,8 +415,8 @@ impl<'a> Fs<'a> {
     /// [`seek`](Self::seek), then load the file's chain.
     #[inline(never)]
     #[optimize(size)]
-    fn seek_chain(&mut self, from: usize, name: &[u8]) -> Result<()> {
-        self.seek(from, name)?;
+    fn seek_chain(&mut self, name: &[u8]) -> Result<()> {
+        self.seek(name)?;
         self.load_chain(self.entry)
     }
 
@@ -518,7 +532,7 @@ impl<'a> Fs<'a> {
     #[optimize(size)]
     fn find(dev: &mut dyn Block, name: &[u8]) -> Result<Option<usize>> {
         let mut fs = Fs::new(dev);
-        match fs.seek(0, name) {
+        match fs.seek(name) {
             Ok(()) => Ok(Some(fs.entry)),
             Err(Error::NotFound) => Ok(None),
             Err(e) => Err(e),
@@ -603,38 +617,64 @@ impl<'a> Fs<'a> {
     #[optimize(size)]
     fn delete(dev: &mut dyn Block, name: &[u8]) -> Result<()> {
         let mut fs = Fs::new(dev);
-        match fs.seek_chain(0, name) {
-            Err(Error::NotFound) => return Ok(()),
-            other => other?,
-        }
-        for k in 0..fs.chain.len {
-            fs.store_free(fs.chain.blocks[k] as usize - 1)?;
-        }
-        Ok(())
+        let owned = fs.entries_of(name)?;
+        fs.free_blocks_in(owned.first_entries)?;
+        fs.free_blocks_in((owned.all_entries | owned.stranded) & !owned.first_entries)
     }
 
-    /// Directory indices of every file called `name`, as bit masks: the first
-    /// entries and every entry of the chains they own. Normally one file, but a
-    /// card pulled during a replacement can leave the old and new copies both.
+    /// The entries in `self.chain`, one bit each.
     #[inline(never)]
     #[optimize(size)]
-    fn same_name_blocks(&mut self, name: &[u8]) -> Result<Replaced> {
-        let mut found = Replaced {
+    fn chain_mask(&self) -> u16 {
+        let mut mask = 0;
+        for &block in &self.chain.blocks[..self.chain.len] {
+            mask |= 1 << (block - 1);
+        }
+        mask
+    }
+
+    /// The entries of every file called `name`, and the ones a cut-off save or delete of it left
+    /// behind. Normally one file, but a card pulled during a replacement can leave the old and
+    /// new copies both.
+    #[inline(never)]
+    #[optimize(size)]
+    fn entries_of(&mut self, name: &[u8]) -> Result<Owned> {
+        let mut owned = Owned {
             first_entries: 0,
             all_entries: 0,
+            stranded: 0,
         };
-        let mut from = 0;
-        loop {
-            match self.seek_chain(from, name) {
-                Err(Error::NotFound) => return Ok(found),
-                other => other?,
+        for i in 0..block_count() {
+            self.load_dir(i)?;
+            match self.frame[E_STATE] {
+                ST_FIRST if dir::entry_matches(name, &self.frame, E_NAME, false) => {
+                    self.load_chain(i)?;
+                    owned.first_entries |= 1 << i;
+                    owned.all_entries |= self.chain_mask();
+                }
+                ST_MIDDLE | ST_LAST if dir::entry_matches(name, &self.frame, E_OWNER, false) => {
+                    owned.stranded |= 1 << i;
+                }
+                _ => {}
             }
-            found.first_entries |= 1 << self.entry;
-            for &block in &self.chain.blocks[..self.chain.len] {
-                found.all_entries |= 1 << (block - 1);
-            }
-            from = self.entry + 1;
         }
+        owned.stranded &= !owned.all_entries;
+        if owned.stranded == 0 {
+            return Ok(owned);
+        }
+        // The name alone is not proof. Another file may reach the block, and a chain that cannot
+        // be followed may too, so with one of those on the card nothing is reclaimed.
+        for i in 0..block_count() {
+            self.load_dir(i)?;
+            if self.frame[E_STATE] == ST_FIRST {
+                match self.load_chain(i) {
+                    Ok(()) => owned.stranded &= !self.chain_mask(),
+                    Err(Error::Corrupt) => owned.stranded = 0,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(owned)
     }
 
     /// Mark every directory entry in `mask` free, lowest index first.
@@ -699,12 +739,21 @@ impl<'a> Fs<'a> {
         // new one is complete. Remember its blocks so they can be released last.
         let mut fs = Fs::new(dev);
         fs.verify = verify;
-        let old = fs.same_name_blocks(name)?;
+        let mut old = fs.entries_of(name)?;
 
-        // Allocate `need` blocks from those free now. The old file's blocks are
-        // not free, so a replacement needs room for both copies, and one that
-        // does not fit is refused before any write.
+        // Allocate `need` blocks: first the ones a cut-off save of this name
+        // stranded, reused in place so recovering them costs no extra write,
+        // then those free now. The old file's blocks are not free, so a
+        // replacement needs room for both copies, and one that does not fit is
+        // refused before any write.
         fs.chain.len = 0;
+        for i in 0..block_count() {
+            if old.stranded & (1 << i) != 0 && fs.chain.len < need {
+                fs.chain.blocks[fs.chain.len] = i as u8 + 1;
+                fs.chain.len += 1;
+                old.stranded &= !(1 << i);
+            }
+        }
         for i in 0..block_count() {
             if fs.chain.len == need {
                 break;
@@ -763,6 +812,8 @@ impl<'a> Fs<'a> {
                 fs.frame[E_SIZE..E_SIZE + 4]
                     .copy_from_slice(&((need * BLOCK_CAP) as u32).to_le_bytes());
                 fs.frame[E_NAME..E_NAME + name.len()].copy_from_slice(name);
+            } else {
+                fs.frame[E_OWNER..E_OWNER + name.len()].copy_from_slice(name);
             }
             link = fs.chain.blocks[k] as u16 - 1;
             fs.store_dir(link as usize)?;
@@ -771,14 +822,14 @@ impl<'a> Fs<'a> {
         // The new save is whole. Release the old one, first entry first so it
         // disappears in one frame write.
         fs.free_blocks_in(old.first_entries)?;
-        fs.free_blocks_in(old.all_entries & !old.first_entries)
+        fs.free_blocks_in((old.all_entries | old.stranded) & !old.first_entries)
     }
 
     #[inline(never)]
     #[optimize(size)]
     fn read(dev: &mut dyn Block, name: &[u8], buf: &mut [u8]) -> Result<usize> {
         let mut fs = Fs::new(dev);
-        fs.seek_chain(0, name)?;
+        fs.seek_chain(name)?;
 
         let mut hdr = [0u8; CONTAINER_LEN];
         fs.get(&mut hdr)?;
@@ -939,7 +990,7 @@ impl<'a> Fs<'a> {
         for i in 0..block_count() {
             fs.load_dir_with(i, options)?;
             if fs.frame[E_STATE] == ST_FIRST
-                && dir::entry_matches(name, &fs.frame, options.wildcards)
+                && dir::entry_matches(name, &fs.frame, E_NAME, options.wildcards)
             {
                 return Ok(Some(i));
             }
@@ -1089,7 +1140,9 @@ impl<B: Block> Card<B> {
         Fs::list(&mut self.dev, out)
     }
 
-    /// Delete `name`, freeing its blocks. `Ok(())` even if it did not exist.
+    /// Delete `name`, freeing its blocks and any that a cut-off save or delete of it left behind.
+    /// Every copy goes, when an interrupted replacement left two. `Ok(())` even if it did not
+    /// exist.
     #[inline]
     pub fn delete(&mut self, name: &str) -> Result<()> {
         Fs::delete(&mut self.dev, name.as_bytes())
@@ -1099,7 +1152,8 @@ impl<B: Block> Card<B> {
     /// name. The old save stays on the card until the new one is complete, so a
     /// failed or interrupted write leaves it readable; the price is that the
     /// card needs room for both copies at once, and a write that does not fit
-    /// returns [`Error::NoSpace`] without touching the card. `name` is the BIOS file name (product code + label, <= 20 ASCII);
+    /// returns [`Error::NoSpace`] without touching the card. Blocks that a cut-off
+    /// save of the same name left behind are taken back. `name` is the BIOS file name (product code + label, <= 20 ASCII);
     /// `title` is the human-readable label shown by the card manager (<= 32
     /// ASCII).
     #[inline]

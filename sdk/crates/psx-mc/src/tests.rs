@@ -5,8 +5,8 @@
 extern crate std;
 
 use crate::{
-    Block, Card, DirOptions, Entry, Error, RamCard, SaveIcon, DATA_BLOCKS, FRAMES_PER_BLOCK,
-    FRAME_SIZE,
+    dir, queue_frames, Block, Card, CardJob, DirOptions, Entry, Error, RamCard, SaveIcon, Step,
+    DATA_BLOCKS, FRAMES_PER_BLOCK, FRAME_SIZE,
 };
 
 const NAME: &str = "BASLUS-99999SHEET01";
@@ -847,14 +847,10 @@ fn a_card_failing_at_any_transaction_keeps_every_save() {
                     let mut buf = [0u8; 10_000];
                     let n = c.read(NAME, &mut buf).unwrap();
                     assert!(buf[..n] == old || buf[..n] == new, "{what}");
-                    // The next attempt on the same card succeeds. A failure between the two
-                    // entries of a save strands its continuation block, and nothing more.
+                    // The next attempt on the same card succeeds and leaves no block behind.
                     c.write(NAME, "T", &new).unwrap();
-                    let free = c.free_blocks().unwrap();
-                    assert!(
-                        (DATA_BLOCKS - 6..=DATA_BLOCKS - 5).contains(&free),
-                        "{what}"
-                    );
+                    assert_eq!(c.free_blocks(), Ok(DATA_BLOCKS - 5), "{what}");
+                    assert_eq!(c.validate_filesystem(), Ok(()), "{what}");
                 },
             );
             assert!(runs > 80, "{runs} transactions");
@@ -910,5 +906,187 @@ fn a_failed_delete_or_read_never_touches_another_save() {
                 assert!(after == image, "{what}: a read wrote");
             },
         );
+    }
+}
+
+/// The card left when a save of NAME is cut off after each of its frame writes, the card then
+/// answering again: one image per cut point, and last the finished save.
+fn cut_saves(
+    image: &[u8],
+    save: impl Fn(&mut Card<CutCard>) -> crate::Result<()>,
+) -> std::vec::Vec<std::vec::Vec<u8>> {
+    let mut cards = std::vec::Vec::new();
+    for writes in 0.. {
+        let mut c = Card::new(CutCard(RamCard::from_image(image).unwrap(), writes));
+        let result = save(&mut c);
+        let after = c.into_inner().0.image().to_vec();
+        assert_others_untouched(image, &after, "cut save");
+        cards.push(after);
+        if result.is_ok() {
+            return cards;
+        }
+        assert_eq!(result, Err(Error::NoCard));
+    }
+    unreachable!()
+}
+
+/// A card that takes this many more frame writes.
+struct CutCard(RamCard, usize);
+
+impl Block for CutCard {
+    fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> crate::Result<()> {
+        self.0.read_frame(frame, out)
+    }
+    fn write_frame(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> crate::Result<()> {
+        self.1 = self.1.checked_sub(1).ok_or(Error::NoCard)?;
+        self.0.write_frame(frame, data)
+    }
+}
+
+/// Entries that are continuations no first entry reaches.
+fn stranded(image: &[u8]) -> std::vec::Vec<usize> {
+    let mut c = Card::new(RamCard::from_image(image).unwrap());
+    let mut reached = [false; DATA_BLOCKS];
+    for i in 0..DATA_BLOCKS {
+        if c.read_dir(i).unwrap()[dir::E_STATE] == dir::ST_FIRST {
+            let chain = c.chain(i).unwrap();
+            for &block in &chain.blocks[..chain.len] {
+                reached[block as usize - 1] = true;
+            }
+        }
+    }
+    (0..DATA_BLOCKS)
+        .filter(|&i| !reached[i] && !dir::is_free(c.read_dir(i).unwrap()[dir::E_STATE]))
+        .collect()
+}
+
+fn assert_save_recovers(image: &[u8], card: &[u8], new: &[u8; 18_000], what: &str) {
+    let mut c = Card::new(RamCard::from_image(card).unwrap());
+    c.write(NAME, "T", new).unwrap();
+    assert_eq!(c.validate_filesystem(), Ok(()), "{what}");
+    assert_eq!(c.free_blocks(), Ok(DATA_BLOCKS - 6), "{what}");
+    let mut buf = [0u8; 18_000];
+    assert_eq!(c.read(NAME, &mut buf), Ok(new.len()), "{what}");
+    assert!(buf == *new, "{what}");
+    assert_others_untouched(image, c.device().image(), what);
+}
+
+fn assert_delete_recovers(image: &[u8], card: &[u8], what: &str) {
+    let mut c = Card::new(RamCard::from_image(card).unwrap());
+    c.delete(NAME).unwrap();
+    assert_eq!(c.validate_filesystem(), Ok(()), "{what}");
+    assert_eq!(c.free_blocks(), Ok(DATA_BLOCKS - 3), "{what}");
+    assert_others_untouched(image, c.device().image(), what);
+}
+
+#[test]
+fn blocks_stranded_at_any_cut_are_taken_back_even_when_the_recovery_is_cut_too() {
+    // Two blocks replaced by three, so a cut can fall before, between and after two continuations.
+    let (old, new) = ([0x11u8; 9_000], [0x22u8; 18_000]);
+    let image = shared_card(&old);
+    let mut seen = 0;
+    let cut = cut_saves(&image, |c| c.write(NAME, "T", &new));
+    for (at, card) in cut.iter().enumerate() {
+        seen = seen.max(stranded(card).len());
+        // A second save cut anywhere, a delete cut anywhere, then a save or delete that finishes.
+        // Only the directory matters to what is taken back, so repeats of one are skipped.
+        let mut again = cut_saves(card, |c| c.write_verified(NAME, "T", &old, None));
+        again.extend(cut_saves(card, |c| c.delete(NAME)));
+        again.dedup_by(|a, b| a[..16 * FRAME_SIZE] == b[..16 * FRAME_SIZE]);
+        for (then, card) in again.iter().enumerate() {
+            let what = std::format!("cut at {at}, then at {then}");
+            assert_save_recovers(&image, card, &new, &what);
+            assert_delete_recovers(&image, card, &what);
+        }
+    }
+    assert_eq!(seen, 2, "the cut points leave one and two blocks behind");
+}
+
+#[test]
+fn a_stranded_block_that_is_not_this_files_is_left_alone() {
+    let mut c = fresh();
+    c.write(OTHER_BEFORE, "A", &[0xa1; 9_000]).unwrap();
+    // Two continuations no file reaches: another file's, and one with no owner written.
+    let lone = |c: &mut Card<RamCard>, index: usize, owner: &[u8]| {
+        let mut e = [0u8; FRAME_SIZE];
+        e[dir::E_STATE] = dir::ST_LAST;
+        e[dir::E_LINK..dir::E_LINK + 2].fill(0xff);
+        e[dir::E_OWNER..dir::E_OWNER + owner.len()].copy_from_slice(owner);
+        e[dir::E_CHK] = dir::checksum(&e);
+        c.device().write_frame(1 + index as u16, &e).unwrap();
+        e
+    };
+    let theirs = lone(&mut c, 5, NAME2.as_bytes());
+    let unknown = lone(&mut c, 6, b"");
+    let longer = lone(&mut c, 7, std::format!("{NAME}X").as_bytes());
+    let ours = lone(&mut c, 8, NAME.as_bytes());
+    c.write(NAME, "T", &[1; 100]).unwrap();
+    assert_eq!(c.find(NAME.as_bytes()), Ok(Some(8)), "reused in place");
+    c.delete(NAME).unwrap();
+    for (index, entry) in [(5, theirs), (6, unknown), (7, longer)] {
+        assert_eq!(c.read_dir(index), Ok(entry));
+    }
+    // A block that carries our name but belongs to another file's chain is that file's.
+    let mut c = fresh();
+    c.write(OTHER_BEFORE, "A", &[0xa1; 9_000]).unwrap();
+    assert_eq!(lone(&mut c, 1, NAME.as_bytes()), ours);
+    let before = c.device().image().to_vec();
+    c.write(NAME, "T", &[1; 100]).unwrap();
+    c.delete(NAME).unwrap();
+    assert_eq!(c.read_dir(1), Ok(ours));
+    let mut buf = [0u8; 9_000];
+    assert_eq!(c.read(OTHER_BEFORE, &mut buf), Ok(9_000));
+    assert_eq!(
+        before[..3 * FRAME_SIZE],
+        c.device().image()[..3 * FRAME_SIZE]
+    );
+    // With a chain on the card that cannot be followed, nothing is taken back.
+    let kept = lone(&mut c, 9, NAME.as_bytes());
+    let mut broken = c.read_dir(0).unwrap();
+    broken[dir::E_LINK] = 14; // a free entry
+    broken[dir::E_CHK] = dir::checksum(&broken);
+    c.device().write_frame(1, &broken).unwrap();
+    c.write(NAME, "T", &[1; 100]).unwrap();
+    c.delete(NAME).unwrap();
+    assert_eq!(c.read_dir(9), Ok(kept));
+}
+
+/// How many files the card lists.
+fn files_on(card: &[u8]) -> usize {
+    let mut c = Card::new(RamCard::from_image(card).unwrap());
+    c.list(&mut [blank_entry(); DATA_BLOCKS]).unwrap()
+}
+
+/// Save `new` as NAME with a job of `N` queue frames: the frames it queued and the card after.
+fn save_by_job<const N: usize>(card: &[u8], new: &[u8]) -> (usize, std::vec::Vec<u8>) {
+    let mut job = std::boxed::Box::new(CardJob::<N>::new());
+    let mut device = RamCard::from_image(card).unwrap();
+    let (mut now, mut queued) = (0, 0);
+    job.begin();
+    loop {
+        now += 100;
+        match job.step_verified(&mut device, now).unwrap() {
+            Step::NeedsPlan => {
+                job.plan(|c| c.write(NAME, "T", new)).unwrap();
+                queued = job.queued();
+            }
+            Step::Done => return (queued, device.image().to_vec()),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn recovering_a_stranded_block_needs_no_longer_job_queue() {
+    const PLAIN: usize = queue_frames(10_000);
+    let (old, new) = ([0x11u8; 9_000], [0x22u8; 10_000]);
+    let image = shared_card(&old);
+    for card in cut_saves(&image, |c| c.write(NAME, "T", &new)) {
+        let (queued, after) = save_by_job::<{ PLAIN + 2 }>(&card, &new);
+        // A cut right after the new save appears leaves two whole copies to release, not one.
+        let second_copy = files_on(&card) - files_on(&image);
+        assert!(queued <= PLAIN + 2 * second_copy, "{queued}");
+        assert_eq!(stranded(&after), []);
+        assert_eq!(files_on(&after), 3);
     }
 }

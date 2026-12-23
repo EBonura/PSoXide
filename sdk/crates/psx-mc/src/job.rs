@@ -65,7 +65,10 @@ pub const SETTLE_VBLANKS: u32 = 8;
 /// Queue frames for one [`Card::write`] of a `payload_len`-byte save over an
 /// older copy of the same size: the title and icon frames, the data frames
 /// (container header included), one directory entry per block written, and
-/// one per block of the copy released afterwards. A format
+/// one per block of the copy released afterwards. A card pulled just as a
+/// replacement finished can hold two copies, and releasing the second takes one
+/// more per block: leave room for it, or such a card is refused with
+/// [`Error::NoSpace`]. A format
 /// ([`FORMAT_FRAMES`]) or the deletion of another file is on top.
 pub const fn queue_frames(payload_len: usize) -> usize {
     let total = CONTAINER_LEN + payload_len;
@@ -225,6 +228,11 @@ impl<const N: usize> CardJob<N> {
     /// Whether an operation is in progress.
     pub fn is_busy(&self) -> bool {
         self.phase != Phase::Idle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.stage.len as usize
     }
 
     /// How far along the operation is, 0 to 256: the directory read is the
