@@ -92,12 +92,6 @@ pub enum Policy {
     /// ringing, else the least important live sound, else drop. See
     /// [`Mixer::play`] for the exact order.
     Smart,
-    /// Allocation exactly as WipEout's retail sound driver makes it: the first
-    /// idle voice in the lane, else the first finite sound with a strictly
-    /// lower priority (a larger number); loops are never taken and an equal
-    /// priority cannot steal. Expiry ends a sound at once with no release tail,
-    /// and the playing sound is keyed off without being silenced first.
-    StrictRetail,
 }
 
 /// A set of voices and the policy that shares them.
@@ -174,8 +168,8 @@ pub struct SoundId(pub u16);
 
 /// A sample together with how the mixer should treat it.
 ///
-/// Within a class a smaller `prio` is more important, matching WipEout's signed
-/// priority and Quake's channel order.
+/// Within a class a smaller `prio` is more important, as in Quake's channel
+/// order.
 ///
 /// # Example
 ///
@@ -420,7 +414,6 @@ struct Slot {
     state: State,
     generation: u16,
     looped: bool,
-    retail: bool,
     has_deadline: bool,
     class: Class,
     prio: i16,
@@ -438,7 +431,6 @@ impl Slot {
         state: State::Idle,
         generation: 0,
         looped: false,
-        retail: false,
         has_deadline: false,
         class: Class::Normal,
         prio: 0,
@@ -652,15 +644,10 @@ impl<const L: usize> Mixer<L> {
                     State::Playing => {
                         off |= bit;
                         self.ducking &= !bit;
-                        if s.retail {
-                            s.state = State::Idle;
-                            self.pending &= !bit;
-                        } else {
-                            hw.set_volume(v as u8, 0, 0);
-                            s.state = State::Releasing;
-                            s.off_at = now.wrapping_add(RELEASE_TICKS);
-                            first = Some(Self::earlier(first, s.off_at));
-                        }
+                        hw.set_volume(v as u8, 0, 0);
+                        s.state = State::Releasing;
+                        s.off_at = now.wrapping_add(RELEASE_TICKS);
+                        first = Some(Self::earlier(first, s.off_at));
                     }
                     State::Releasing | State::Idle => {
                         s.state = State::Idle;
@@ -760,7 +747,6 @@ impl<const L: usize> Mixer<L> {
         s.generation = (s.generation + 1) & 0x7ff;
         s.state = State::Playing;
         s.looped = sound.looped;
-        s.retail = lane.policy == Policy::StrictRetail;
         s.has_deadline = deadline.is_some();
         s.class = sound.class;
         s.prio = sound.prio;
@@ -812,7 +798,6 @@ impl<const L: usize> Mixer<L> {
             Policy::RoundRobin => self.pick_round_robin(lane_index, mask),
             Policy::FirstFree => self.pick_first_free(mask),
             Policy::Smart => self.pick_smart(mask, rank(sound.class, sound.prio), loud),
-            Policy::StrictRetail => self.pick_strict(mask, rank(sound.class, sound.prio)),
         }
     }
 
@@ -846,29 +831,6 @@ impl<const L: usize> Mixer<L> {
             }
         }
         ringing
-    }
-
-    fn pick_strict(&self, mask: u32, new_rank: i32) -> Option<usize> {
-        let mut steal = None;
-        for v in 0..VOICES {
-            if mask & (1 << v) == 0 {
-                continue;
-            }
-            let s = &self.slots[v];
-            match s.state {
-                State::Idle => return Some(v),
-                State::Playing
-                    if steal.is_none()
-                        && !s.looped
-                        && s.class != Class::Protected
-                        && new_rank < s.rank() =>
-                {
-                    steal = Some(v);
-                }
-                _ => {}
-            }
-        }
-        steal
     }
 
     fn pick_smart(&self, mask: u32, new_rank: i32, new_loud: i32) -> Option<usize> {
@@ -988,8 +950,8 @@ impl<const L: usize> Mixer<L> {
         true
     }
 
-    /// End a live sound `ticks` ticks from now, whatever it was going to do. A
-    /// retail-style "kill with a release". Returns `false` for a stale handle.
+    /// End a live sound `ticks` ticks from now, whatever it was going to do: a
+    /// kill with a release. Returns `false` for a stale handle.
     ///
     /// ```
     /// # use psx_sfx::{hw::Recorder, mixer::*, Sample};
@@ -1042,15 +1004,10 @@ impl<const L: usize> Mixer<L> {
         let bit = 1u32 << v;
         let s = &mut self.slots[v];
         self.ducking &= !bit;
-        if s.retail {
-            s.state = State::Idle;
-            self.pending &= !bit;
-        } else {
-            hw.set_volume(v as u8, 0, 0);
-            s.state = State::Releasing;
-            let at = self.now.wrapping_add(RELEASE_TICKS);
-            self.arm(v, at);
-        }
+        hw.set_volume(v as u8, 0, 0);
+        s.state = State::Releasing;
+        let at = self.now.wrapping_add(RELEASE_TICKS);
+        self.arm(v, at);
         hw.key_off(bit);
     }
 

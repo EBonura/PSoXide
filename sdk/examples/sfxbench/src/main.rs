@@ -129,7 +129,7 @@ fn main() {
         Listener::new([1200, 0, 900], 3900),
     ]);
     let equal = Space::new(0, PanLaw::EqualPower(Center::Unity));
-    let sum = Space::new(0, PanLaw::Sum);
+    let dot = Space::new(0, PanLaw::Dot);
     let off = Space::new(0, PanLaw::Off);
     let culled = Space::new(0, PanLaw::Off).with_cull(0x3000);
 
@@ -162,7 +162,7 @@ fn main() {
         ListenerRule::Loudest,
         false,
     );
-    run("gains 1 listener, Sum", &sum, ListenerRule::Loudest, false);
+    run("gains 1 listener, Dot", &dot, ListenerRule::Loudest, false);
     run(
         "gains 1 listener, Off (no trig, no divide)",
         &off,

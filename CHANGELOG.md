@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `psx-sfx`: the `retail` module and `mixer::Policy::StrictRetail` are removed, and with them `space::Curve::wipeout`, `Curve::wipeout_crowd` and `space::PanLaw::Sum`. They are one game's rules and belong in its own code; no other program used them. The other policies, curves and pan laws behave as before.
 - `psx_cdstream::required` and `psx_io::cd::retry`: reads on the `counted` transport that a program can ask to keep trying. After a failure the head moves away and back and the read goes on at its first missing sector, at single speed after three failures in a row, with the drive started over every eighth; an open lid is waited out. `notice()` says what to tell the player. `cd::retry` is the policy alone, with no hardware access, and takes a limit. New `counted::set_double_speed` and `Engine::set_double_speed` change the speed from the next transfer on. Nothing changes for a program that does not use them.
 - `psx_mc::queue_frames` counts one more frame per block. A card that lost power just as a replacement finished holds two whole copies, and a job queue without room to release the second refused every later save with `NoSpace`. `CardJob` buffers sized with it grow by one queued frame for each block; nothing changes in the calls.
 - `hello-xa`: starts the VBlank count before it looks for its songs. The lookup's 30-second limit read a count that stood still, so a disc that never read kept the example on a black screen for good.

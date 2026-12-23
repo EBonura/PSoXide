@@ -39,17 +39,15 @@
 //! `no_std`, heap-free, `i32`-only bookkeeping that never touches a register and
 //! so runs, and is tested, on the host:
 //!
-//! * [`mixer`]: the 24 voices split into lanes, with priority classes, `Smart`
-//!   and `StrictRetail` stealing policies, generation-checked handles for
-//!   one-shots and loops, and wrap-safe lifetimes.
+//! * [`mixer`]: the 24 voices split into lanes, with priority classes, a
+//!   `Smart` stealing policy, generation-checked handles for one-shots and
+//!   loops, and wrap-safe lifetimes.
 //! * [`vloop`]: more loops than voices, with the voices going to the loudest.
 //! * [`space`]: distance curves (including the Quake and GoldSrc laws), pan
 //!   laws and the split-screen listener rules, turning positions into ear levels.
 //! * [`master`]: the effects and music master volumes and the music duck.
 //! * [`hw`]: the [`Hw`](hw::Hw) trait through which the bookkeeping drives the
 //!   chip, and a [`Recorder`](hw::Recorder) that logs the calls instead.
-//! * [`retail`]: WipEout's retail note owner, as the reference for the
-//!   `StrictRetail` policy.
 
 #![no_std]
 
@@ -59,7 +57,6 @@ extern crate std;
 pub mod hw;
 pub mod master;
 pub mod mixer;
-pub mod retail;
 pub mod space;
 pub mod vloop;
 

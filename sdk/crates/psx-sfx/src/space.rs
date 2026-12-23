@@ -102,7 +102,7 @@ pub const GOLDSRC_STATIC: u32 = 1250;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Curve {
     /// `peak - (max(d - start, 0) * slope >> shift)`, clamped to
-    /// `floor..=peak`. The shape of Quake, GoldSrc and WipEout attenuation.
+    /// `floor..=peak`. The shape of Quake and GoldSrc attenuation.
     Ramp {
         /// Level at and inside `start`.
         peak: i16,
@@ -214,39 +214,6 @@ impl Curve {
         Self::attenuated(peak, attn_milli)
     }
 
-    /// WipEout's one-shot law: `0x2FFF - d`, with `d` in the game's own
-    /// eighth-of-a-unit distance.
-    ///
-    /// ```
-    /// # use psx_sfx::space::Curve;
-    /// assert_eq!(Curve::wipeout().level(1000), 0x2FFF - 1000);
-    /// ```
-    pub const fn wipeout() -> Self {
-        Curve::Ramp {
-            peak: 0x2fff,
-            start: 0,
-            slope: 1,
-            shift: 0,
-            floor: 0,
-        }
-    }
-
-    /// WipEout's crowd law: `0x2FFF - 4 * d`.
-    ///
-    /// ```
-    /// # use psx_sfx::space::Curve;
-    /// assert_eq!(Curve::wipeout_crowd().level(1000), 0x2FFF - 4000);
-    /// ```
-    pub const fn wipeout_crowd() -> Self {
-        Curve::Ramp {
-            peak: 0x2fff,
-            start: 0,
-            slope: 4,
-            shift: 0,
-            floor: 0,
-        }
-    }
-
     /// The inverse-distance law with its half-level point at `unit`.
     ///
     /// ```
@@ -348,18 +315,13 @@ pub enum Center {
 pub enum PanLaw {
     /// Both ears get the level: a mono source.
     Off,
-    /// WipEout's constant-sum law. The ears get `v + d` and `v - d` with
-    /// `d = (v * -pan) >> 13`, so a pan of `PAN_RIGHT` is a quarter turn and
-    /// moves half the level across. With `pan = -4a` this is bit for bit the
-    /// retail `v * a >> 11` split, including the floor rounding.
-    Sum,
     /// Quake's law: the left ear gets `v * (1 - pan)`, the right `v * (1 + pan)`.
     Dot,
     /// Constant power: `left = cos`, `right = sin` of a quarter turn swept by
     /// the pan, from the 256-entry sine table in `psx-math`.
     EqualPower(Center),
-    /// The caller's own law, for retail-exact reproduction. Receives the level
-    /// and the pan and returns the two ear levels.
+    /// The caller's own law. Receives the level and the pan and returns the two
+    /// ear levels.
     Custom(fn(i32, i32) -> (i32, i32)),
 }
 
@@ -375,10 +337,6 @@ impl PanLaw {
         let pan = pan.clamp(-PAN_RIGHT, PAN_RIGHT);
         match *self {
             PanLaw::Off => (level, level),
-            PanLaw::Sum => {
-                let d = (level * -pan) >> 13;
-                (level + d, level - d)
-            }
             PanLaw::Dot => (
                 (level * (PAN_RIGHT - pan)) >> 12,
                 (level * (PAN_RIGHT + pan)) >> 12,
@@ -586,7 +544,7 @@ impl<const N: usize> Listeners<N> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListenerRule {
     /// Evaluate every listener and keep the one the sound is loudest to
-    /// (`left + right`; ties go to the first). WipEout's rule for one-shots.
+    /// (`left + right`; ties go to the first).
     Loudest,
     /// The nearest listener decides. Keeps a loop's pan stable instead of
     /// flipping between listeners as their levels cross.
@@ -899,20 +857,6 @@ mod tests {
     }
 
     #[test]
-    fn ramp_matches_wipeouts_retail_law() {
-        let one_shot = Curve::wipeout();
-        let crowd = Curve::wipeout_crowd();
-        for d in [0, 1, 500, 1144, 5000, 12287, 12288, 30000] {
-            assert_eq!(
-                one_shot.level(d),
-                (0x2fff - d).max(0) as i16,
-                "one-shot {d}"
-            );
-            assert_eq!(crowd.level(d), (0x2fff - 4 * d).max(0) as i16, "crowd {d}");
-        }
-    }
-
-    #[test]
     fn quake_attenuation_follows_the_linear_law_for_every_class() {
         for (attn, clip) in [
             (Attn::Norm, 1000.0f64),
@@ -1069,32 +1013,6 @@ mod tests {
     }
 
     #[test]
-    fn the_sum_law_is_wipeouts_retail_split_for_every_level_and_bearing() {
-        // WipEout `panned`: delta = v * a >> 11, left v + delta, right v - delta,
-        // with a the bearing (positive to the left). Here pan = -4a.
-        // Under Miri retain the full pan range at regular intervals and
-        // cover the centre and both endpoints at every sampled level.
-        let stride = if cfg!(miri) { 128 } else { 1 };
-        for v in (0..=0x2fffi32).step_by(37) {
-            for a in (-1024..=1024i32).step_by(stride) {
-                let delta = v.wrapping_mul(a) >> 11;
-                let want = (v + delta, v - delta);
-                assert_eq!(PanLaw::Sum.apply(v, -4 * a), want, "v {v} a {a}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_sum_law_reproduces_wipeouts_golden_placement() {
-        // audio_placement_tests.rs: a sound at [4096, 0, 8192] from the origin is
-        // magnitude 1144 in the game's units, bearing -302, and places at
-        // (2374, 3195) after the sample-level scale 8190 >> 15.
-        let v = 0x2fff - 1144;
-        let (l, r) = PanLaw::Sum.apply(v, -4 * -302);
-        assert_eq!(((l * 8190) >> 15, (r * 8190) >> 15), (2374, 3195));
-    }
-
-    #[test]
     fn a_custom_law_is_called_with_the_level_and_clamped_pan() {
         fn swap(level: i32, pan: i32) -> (i32, i32) {
             (pan, level)
@@ -1104,7 +1022,7 @@ mod tests {
 
     #[test]
     fn output_levels_are_clamped_to_the_spu_range() {
-        let g = place(PanLaw::Sum, [0, 0, 100], &Curve::Flat(0x3fff)).unwrap();
+        let g = place(PanLaw::Off, [0, 0, 100], &Curve::Flat(0x3fff)).unwrap();
         assert_eq!((g.left, g.right), (0x3fff, 0x3fff));
         fn inverted(level: i32, _: i32) -> (i32, i32) {
             (-level * 4, level * 4)
@@ -1155,7 +1073,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(by_p2.listener, 1);
-        // A tie goes to the first listener, as WipEout's strict `>` does.
+        // A tie goes to the first listener.
         let mid = gains(
             &sp,
             &ls,
