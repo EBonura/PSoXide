@@ -110,6 +110,12 @@ fn the_title_on_the_card_is_double_width_shift_jis() {
         [0x82, 0x60, 0x82, 0x9a, 0x81, 0x7c, 0x82, 0x4f, 0x82, 0x58, 0x81, 0x40, 0x81, 0x40]
     );
     assert!(title[14..].iter().all(|&b| b == 0));
+    // A game's whole title, as its own encoder used to write it.
+    let title = title_of("HOLLOW KNIGHT PSX");
+    let codes: std::vec::Vec<_> = title.chunks(2).map(|c| [c[0], c[1]]).collect();
+    assert_eq!(codes[..3], [[0x82, 0x67], [0x82, 0x6e], [0x82, 0x6b]]);
+    assert_eq!(codes[5..8], [[0x82, 0x76], [0x81, 0x40], [0x82, 0x6a]]);
+    assert_eq!(codes[16..18], [[0x82, 0x77], [0, 0]]);
     // The longest title fills the field to its last byte.
     assert_eq!(
         title_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")[62..],
