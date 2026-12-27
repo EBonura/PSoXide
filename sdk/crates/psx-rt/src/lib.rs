@@ -69,12 +69,12 @@ pub mod scratchpad;
 pub mod scratchpad_window;
 #[cfg(target_arch = "mips")]
 pub mod tty;
-pub mod watch;
 #[allow(
     dead_code,
     reason = "used by the MIPS waits and the present queue, which a host build lacks"
 )]
 mod wait;
+pub mod watch;
 
 pub mod heap;
 

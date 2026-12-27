@@ -36,7 +36,7 @@ fn print(_: &str) {}
 fn println(_: &str) {}
 
 /// The word the stack reserve is painted with.
-pub const PAINT: u32 = 0x57AC_0B0E;
+pub const PAINT: u32 = 0x57ac_0b0e;
 
 /// Stack use measured against the paint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,9 +250,21 @@ mod tests {
 
     #[test]
     fn low_means_under_an_eighth_left_or_none() {
-        assert!(!StackUse { used: 700, untouched: 100 }.is_low());
-        assert!(StackUse { used: 701, untouched: 99 }.is_low());
-        assert!(StackUse { used: 0, untouched: 0 }.is_low());
+        assert!(!StackUse {
+            used: 700,
+            untouched: 100
+        }
+        .is_low());
+        assert!(StackUse {
+            used: 701,
+            untouched: 99
+        }
+        .is_low());
+        assert!(StackUse {
+            used: 0,
+            untouched: 0
+        }
+        .is_low());
     }
 
     #[test]
