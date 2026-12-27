@@ -113,6 +113,14 @@ impl TextureWindow {
     pub const fn origin_texels(self) -> [u8; 2] {
         [self.offset_x * 8, self.offset_y * 8]
     }
+
+    /// True for [`Self::NONE`], the window that changes no texel coordinate.
+    ///
+    /// Under the window convention in [`crate::prim::window`] a face with
+    /// this window needs no GP0(E2) at all.
+    pub const fn is_none(self) -> bool {
+        self.mask_x == 0 && self.mask_y == 0 && self.offset_x == 0 && self.offset_y == 0
+    }
 }
 
 impl BlendMode {
@@ -203,6 +211,12 @@ impl TexturedPacketMaterial {
         self.color_command_word & (1 << 25) != 0
     }
 
+    /// True when the GP0(E2) word selects a window other than
+    /// [`TextureWindow::NONE`]; see [`crate::prim::window`].
+    pub const fn has_window(self) -> bool {
+        self.tex_window_word != TextureWindow::NONE.word()
+    }
+
     /// Return packet words selecting a consecutive 16-entry 4bpp CLUT bank.
     pub const fn with_clut_bank(mut self, bank: u8) -> Self {
         self.clut_high_word = self.clut_high_word.wrapping_add(((bank & 3) as u32) << 16);
@@ -242,6 +256,12 @@ impl TexturedGouraudPacketMaterial {
     /// True when packets using this material need the transparent render layer.
     pub const fn is_translucent(self) -> bool {
         self.color0_command_word & (1 << 25) != 0
+    }
+
+    /// True when the GP0(E2) word selects a window other than
+    /// [`TextureWindow::NONE`]; see [`crate::prim::window`].
+    pub const fn has_window(self) -> bool {
+        self.tex_window_word != TextureWindow::NONE.word()
     }
 }
 
@@ -351,6 +371,12 @@ impl TextureMaterial {
     /// GP0(E2) texture-window word for this material.
     pub const fn texture_window_word(self) -> u32 {
         self.texture_window.word()
+    }
+
+    /// True when the material repeats a sub-rectangle through a texture
+    /// window, so its faces need GP0(E2); see [`crate::prim::window`].
+    pub const fn has_texture_window(self) -> bool {
+        !self.texture_window.is_none()
     }
 
     /// Flat tint used by non-Gouraud textured primitives.
