@@ -70,9 +70,14 @@ pub mod compress;
 #[doc(alias = "SIO0")]
 pub mod hardware;
 
+#[cfg(feature = "hw")]
+pub mod beside;
+
 pub use job::{queue_frames, CardJob, Staged, Step, DIR_FRAMES, FORMAT_FRAMES, SETTLE_VBLANKS};
 pub use ram::RamCard;
 
+#[cfg(feature = "hw")]
+pub use beside::{FrameTransfer, Patience, Progress};
 #[cfg(feature = "hw")]
 pub use hardware::{HardwareCard, Slot, TransportFault, TransportTrace};
 /// The token a [`HardwareCard`] drives the port through.

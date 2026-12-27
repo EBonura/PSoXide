@@ -12,12 +12,12 @@ use std::vec::Vec;
 /// Ticks between a byte going out and its reply, and between the byte and the
 /// card's `/ACK` pulse. Not calibrated to a real card; they only order the
 /// events the driver waits for.
-const REPLY_TICKS: u64 = 3;
+pub(crate) const REPLY_TICKS: u64 = 3;
 const ACK_DELAY_TICKS: u64 = 8;
 const ACK_WIDTH_TICKS: u64 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Behaviour {
+pub(crate) enum Behaviour {
     Normal,
     /// No card: every byte reads 0xFF and nothing is acknowledged.
     Absent,
@@ -28,11 +28,15 @@ enum Behaviour {
 }
 
 /// A memory card, as the port sees it.
-struct CardBus {
-    image: Vec<u8>,
+pub(crate) struct CardBus {
+    pub(crate) image: Vec<u8>,
     behaviour: Behaviour,
-    selected: bool,
-    now: u64,
+    pub(crate) selected: bool,
+    pub(crate) now: u64,
+    /// Extra ticks before the `/ACK` of the byte at this packet position.
+    pub(crate) slow_ack: Option<(usize, u64)>,
+    /// The clock reads this constant (a stopped root counter).
+    pub(crate) clock_stopped: bool,
     index: usize,
     command: u8,
     msb: u8,
@@ -46,7 +50,7 @@ struct CardBus {
     irq_latched: bool,
     control_reg: u16,
     interrupt_after_reply_at: Option<usize>,
-    drop_ack_at: Option<usize>,
+    pub(crate) drop_ack_at: Option<usize>,
     /// Every control-register write, in order.
     control: Vec<u16>,
     /// Control writes made while a byte exchange was under way.
@@ -55,7 +59,7 @@ struct CardBus {
 }
 
 impl CardBus {
-    fn new(behaviour: Behaviour) -> Self {
+    pub(crate) fn new(behaviour: Behaviour) -> Self {
         let mut image = vec![0u8; FRAME_COUNT * FRAME_SIZE];
         for (i, byte) in image.iter_mut().enumerate() {
             *byte = (i * 7 + i / 128) as u8;
@@ -65,6 +69,8 @@ impl CardBus {
             behaviour,
             selected: false,
             now: 0,
+            slow_ack: None,
+            clock_stopped: false,
             index: 0,
             command: 0,
             msb: 0,
@@ -90,7 +96,12 @@ impl CardBus {
         bus
     }
 
-    fn frame(&self, frame: u16) -> &[u8] {
+    /// Every control-register write so far.
+    pub(crate) fn control_log(&self) -> &[u16] {
+        &self.control
+    }
+
+    pub(crate) fn frame(&self, frame: u16) -> &[u8] {
         let start = frame as usize * FRAME_SIZE;
         &self.image[start..start + FRAME_SIZE]
     }
@@ -219,7 +230,11 @@ impl Transport for CardBus {
             && self.drop_ack_at != Some(index)
             && index < self.last_index().max(1)
         {
-            self.ack_from = self.now + ACK_DELAY_TICKS;
+            let slow = match self.slow_ack {
+                Some((at, extra)) if at == index => extra,
+                _ => 0,
+            };
+            self.ack_from = self.now + ACK_DELAY_TICKS + slow;
             self.ack_until = self.ack_from + ACK_WIDTH_TICKS;
             self.ack_edge_pending = true;
         }
@@ -235,8 +250,14 @@ impl Transport for CardBus {
     }
 
     fn clock(&mut self) -> u16 {
-        // The card path never waits on the clock; the pad driver does.
-        self.now as u16
+        // The blocking card path never waits on the clock; the pad driver and
+        // the transfer beside the program do. A read takes time like any other.
+        self.now += 1;
+        if self.clock_stopped {
+            0
+        } else {
+            self.now as u16
+        }
     }
 
     fn set_control(&mut self, value: u16) {
@@ -260,7 +281,10 @@ impl Transport for CardBus {
     }
 }
 
-fn read(bus: &mut CardBus, frame: u16) -> (Result<()>, [u8; FRAME_SIZE], TransportTrace) {
+pub(crate) fn read(
+    bus: &mut CardBus,
+    frame: u16,
+) -> (Result<()>, [u8; FRAME_SIZE], TransportTrace) {
     let mut out = [0u8; FRAME_SIZE];
     let mut trace = TransportTrace::new();
     let result = transact(bus, Slot::One, Timing::default(), &mut trace, |link| {
@@ -489,4 +513,24 @@ fn a_frame_past_the_end_is_refused_before_the_port_is_touched() {
         Err(Error::OutOfRange)
     );
     assert_eq!(card.write_frame(u16::MAX, &out), Err(Error::OutOfRange));
+}
+
+/// Hardware test 3.2's own card read gave up at the seventh and eighth byte
+/// (records 0xA32, 0xA33) after a short fixed count of status reads, while the
+/// pad was measured to accept pauses of up to 60 lines between bytes (0x1C50 to
+/// 0x1C55). The blocking read waits `Timing::CARD.ack_spins` status reads for
+/// each `/ACK`; the model counts a status read as one clock, far cheaper than a
+/// console's, and a pause of 60 lines at those bytes is still waited for.
+#[test]
+fn a_pause_of_sixty_lines_before_an_ack_is_waited_for() {
+    const LINE_CLOCKS: u64 = 2_152;
+    for at in [6, 7, 8] {
+        let mut bus = CardBus::new(Behaviour::Normal);
+        bus.slow_ack = Some((at, 60 * LINE_CLOCKS));
+        let (result, out, trace) = read(&mut bus, 0x40);
+        assert_eq!(result, Ok(()), "pause before the ACK of byte {at}");
+        assert_eq!(&out[..], bus.frame(0x40));
+        assert_eq!(trace.fault, TransportFault::None);
+    }
+    assert!(u64::from(Timing::default().ack_spins) > 60 * LINE_CLOCKS);
 }
