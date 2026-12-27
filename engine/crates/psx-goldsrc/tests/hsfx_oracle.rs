@@ -83,7 +83,7 @@ fn frozen_hsfx_matches_shared_source() {
     let here = here();
     let root = root();
     let scratch = Scratch::new("hsfx-oracle-");
-    let deps = ["psx-asset", "psx-io", "psx-math"]
+    let deps = ["psx-asset", "psx-io", "psx-math", "psx-rt"]
         .iter()
         .map(|name| {
             format!(
