@@ -156,22 +156,9 @@ impl<const SINGLE: bool, const LEAN: bool, const COUNT: bool> CdHw for Mmio<SING
         if !ready {
             return false;
         }
-        for word in 0..crate::SECTOR_WORDS as usize {
-            let b0 = u32::from(cd.read_data_byte());
-            let b1 = u32::from(cd.read_data_byte());
-            let b2 = u32::from(cd.read_data_byte());
-            let b3 = u32::from(cd.read_data_byte());
-            if word < store_words {
-                // SAFETY: the caller guarantees `destination` is valid for
-                // `store_words` word writes (`CdHw::pop_sector`'s contract).
-                unsafe {
-                    destination
-                        .add(word)
-                        .write_volatile(b0 | b1 << 8 | b2 << 16 | b3 << 24);
-                }
-            }
-        }
-        true
+        // SAFETY: the caller guarantees `destination` is valid for `store_words` word writes
+        // (`CdHw::pop_sector`'s contract).
+        unsafe { cd.fetch_sector(destination, store_words) }
     }
 
     fn set_source_enabled(&mut self, enabled: bool) {
@@ -282,7 +269,7 @@ trait Transport: Sized + 'static {
     fn begin(&mut self, config: Config);
     fn detach(&mut self) -> bool;
     fn cancel_all(&mut self);
-    fn quiet(&self) -> bool;
+    fn quiet(&mut self) -> bool;
     fn owner(&self) -> Owner;
 }
 
@@ -328,7 +315,8 @@ macro_rules! transport {
                 Engine::cancel_all(self);
             }
             #[inline(always)]
-            fn quiet(&self) -> bool {
+            fn quiet(&mut self) -> bool {
+                self.service();
                 self.is_idle() && self.queued_count() == 0
             }
             #[inline(always)]
@@ -389,6 +377,9 @@ pub static mut PSX_CD_STATS: StreamStats = StreamStats {
     chained: 0,
     resumed: 0,
     rejected: 0,
+    lost_interrupts: 0,
+    lost_answers: 0,
+    watchdogs: 0,
 };
 
 /// The last 128 controller events (feature `trace`):
@@ -682,8 +673,13 @@ pub fn service() {
 }
 
 /// Whether the drive is stopped and no read holds it.
+/// Runs [`service`](crate::Engine::service) first, so a wait loop on it also recovers a lost
+/// answer and ends a stalled transfer.
 pub fn is_idle() -> bool {
-    with_engine(|engine| engine.is_idle())
+    with_engine(|engine| {
+        engine.service();
+        engine.is_idle()
+    })
 }
 
 /// Reads waiting behind the active one.
@@ -895,7 +891,10 @@ pub mod single {
     /// Whether the drive is stopped and no read holds it.
     #[must_use]
     pub fn is_idle() -> bool {
-        with_engine(|engine| engine.is_idle())
+        with_engine(|engine| {
+            engine.service();
+            engine.is_idle()
+        })
     }
 
     /// Who may program the controller.
@@ -1009,7 +1008,10 @@ macro_rules! lean_front {
         #[must_use]
         #[optimize(size)]
         pub fn is_idle() -> bool {
-            with_engine(|engine| engine.is_idle())
+            with_engine(|engine| {
+                engine.service();
+                engine.is_idle()
+            })
         }
     };
 }

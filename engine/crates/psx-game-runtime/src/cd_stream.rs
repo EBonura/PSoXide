@@ -3,7 +3,7 @@
 //! and the sky, and the `cd-stream-benchmark` throughput probe.
 //!
 //! Every read goes through the shared `psx-cdstream` transport: an interrupt
-//! handler pops one sector per CD interrupt (PIO, seek first, abortable at the
+//! handler pops one sector per CD interrupt (by DMA where the bus allows, seek first, abortable at the
 //! next sector) into a small ring of staging windows, and the functions here
 //! consume the sectors in order, copying and checksumming them into their final
 //! homes. The transport also arbitrates the drive with CD-DA music: a read

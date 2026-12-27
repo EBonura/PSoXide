@@ -64,7 +64,8 @@ pub trait CdHw {
     /// words, storing the first `store_words` of them at `destination`.
     /// The rest are popped and dropped (the FIFO has to be emptied either
     /// way). Arms the data request and waits a bounded time for the FIFO to
-    /// fill; `false` if it never does.
+    /// fill; `false` if it never does, or if the sector could not be taken out
+    /// whole (a DMA fetch that never finished).
     ///
     /// # Safety
     ///

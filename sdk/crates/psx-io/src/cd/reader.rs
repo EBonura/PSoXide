@@ -19,14 +19,14 @@
 //! clocks, a read after a Pause and 5 to 30 s idle delivered its first sector in
 //! 109 to 150 ms, and after a Stop in 1.92 s; [`FIRST_SECTOR_WAIT`] is 10 s.
 //!
-//! Sectors come out of the data FIFO by CPU reads (PIO), not DMA channel 3.
-//! The CL1/CL2 silicon probes convicted the chopping-burst DMA path on real
-//! hardware: the transfer is a state-dependent lottery, and the channel can
-//! latch its start bit and stay busy forever while moving nothing, which read
-//! as all-zero sectors. PIO is the recipe the same probes proved byte-perfect:
-//! arm the data request, wait until the FIFO reports data, pop all 2048 bytes.
-//! It costs about 1.3 ms more per sector than a working DMA, and it cannot
-//! wedge the DMA controller.
+//! Sectors come out of the data FIFO through [`Cd::fetch_sector`](super::Cd::fetch_sector):
+//! by DMA channel 3 in one unchopped piece where the bus allows it, by CPU reads (PIO)
+//! otherwise. The CL1/CL2 silicon probes convicted the *chopped* DMA path on real hardware:
+//! the transfer is a state-dependent lottery, and the channel can latch its start bit and stay
+//! busy forever while moving nothing, which read as all-zero sectors. The unchopped transfer
+//! fetched 12 of 12 sectors correctly in hardware test 3.2 (`0x1C66`) in 1,572 x 8 clocks
+//! against 3,405 x 8 for the byte loop; see [`super::fetch`] for when each way is taken and
+//! [`super::fetch::set_sector_dma`] to keep to PIO.
 //!
 //! # What `prepare` does to the machine
 //!
@@ -49,7 +49,7 @@
 //!   Pause for an emulator to leave unanswered. Every wait is counted.
 //! * `SetMode` is sent: double speed and 2048-byte user data by default.
 //!
-//! No DMA channel is enabled: nothing here uses one.
+//! The only DMA channel it touches is channel 3, enabled by the first sector fetched by DMA.
 
 use super::lba_to_bcd_msf;
 use super::pause::{self, Completion, PauseAnswer, PauseDrive, PauseFailure};
@@ -280,15 +280,13 @@ impl SectorReader {
         }
         crate::diag::wait_end();
         crate::diag::cd_sector();
-        for word in buffer.iter_mut() {
-            let b0 = cd.read_data_byte() as u32;
-            let b1 = cd.read_data_byte() as u32;
-            let b2 = cd.read_data_byte() as u32;
-            let b3 = cd.read_data_byte() as u32;
-            // SAFETY: `word` is a live, aligned `&mut u32` into `buffer`.
-            unsafe { core::ptr::write_volatile(word, (b3 << 24) | (b2 << 16) | (b1 << 8) | b0) };
+        // SAFETY: `buffer` is a live, exclusive 512-word array.
+        if unsafe { cd.fetch_sector(buffer.as_mut_ptr(), SECTOR_WORDS) } {
+            return true;
         }
-        true
+        // A DMA fetch that never finished: the sector did not all land.
+        cd.clear_data_request();
+        false
     }
 
     /// Clear an IRQ we were not waiting for. A stale `DataReady` must have its
