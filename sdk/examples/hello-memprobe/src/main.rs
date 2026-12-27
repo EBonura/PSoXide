@@ -1,11 +1,12 @@
-//! `hello-memprobe` -- do `psx-rt`'s hand-scheduled `memcpy` / `memset` /
-//! `memcmp` behave exactly like the C definitions on the target?
+//! `hello-memprobe` -- do `psx-rt`'s hand-scheduled `memcpy` / `memmove` /
+//! `memset` / `memcmp` behave exactly like the C definitions on the target?
 //!
 //! Every size and alignment combination up to a few words past the block
 //! loop, plus a few long copies, is run through the real symbols (sizes go
 //! through `core::hint::black_box` so LLVM emits calls instead of inline
 //! expansions) and checked bytewise against a reference loop, guard bytes
-//! included. The verdict is printed on the TTY (`MEMPROBE PASS` /
+//! included. `memmove` runs every overlap distance up to a few words in both
+//! directions, every alignment pair. The verdict is printed on the TTY (`MEMPROBE PASS` /
 //! `MEMPROBE FAIL <count>`) and drawn on screen.
 
 #![no_std]
@@ -28,6 +29,7 @@ const RED: (u8, u8, u8) = (230, 80, 80);
 
 extern "C" {
     fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8;
     fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
 }
@@ -37,7 +39,10 @@ const GUARD: u8 = 0xee;
 
 static mut SRC: [u8; BUF] = [0; BUF];
 static mut DST: [u8; BUF] = [0; BUF];
-/// First failures as (kind, a, b, n, bad): kind 1 memcpy, 2 memset, 3 memcmp.
+/// What `DST` held before a `memmove`, for the expected result.
+static mut BEFORE: [u8; BUF] = [0; BUF];
+/// First failures as (kind, a, b, n, bad): kind 1 memcpy, 2 memset, 3 memcmp,
+/// 5 memmove.
 static mut LOG: [[u32; 5]; 16] = [[0; 5]; 16];
 static mut LOGGED: usize = 0;
 
@@ -94,6 +99,42 @@ fn check_memcpy(so: usize, do_: usize, n: usize) -> u32 {
     }
     for i in (do_ + n)..(do_ + n + 4).min(BUF) {
         if dst[i] != GUARD {
+            bad += 1;
+        }
+    }
+    bad
+}
+
+/// One memmove of `n` bytes inside `DST`, from offset `so` to `do_`; returns
+/// the count of wrong bytes over both ranges and four bytes either side.
+fn check_memmove(so: usize, do_: usize, n: usize) -> u32 {
+    let (dst, before) = unsafe {
+        (
+            &mut *core::ptr::addr_of_mut!(DST),
+            &mut *core::ptr::addr_of_mut!(BEFORE),
+        )
+    };
+    // Distinct bytes across any 256 in a row, so a copy off by a byte shows.
+    let seed = (so * 3 + do_ + n) as u8;
+    for (i, b) in dst.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(7) ^ (i >> 8)) as u8 ^ seed;
+    }
+    before.copy_from_slice(dst);
+    let base = dst.as_mut_ptr();
+    let ret = unsafe { memmove(base.add(do_), base.add(so).cast_const(), black_box(n)) };
+    let mut bad = 0u32;
+    if ret != unsafe { base.add(do_) } {
+        bad += 1;
+    }
+    let low = so.min(do_).saturating_sub(4);
+    let high = (so.max(do_) + n + 4).min(BUF);
+    for i in low..high {
+        let want = if i >= do_ && i < do_ + n {
+            before[so + (i - do_)]
+        } else {
+            before[i]
+        };
+        if dst[i] != want {
             bad += 1;
         }
     }
@@ -186,8 +227,9 @@ fn check_memcmp(ao: usize, bo: usize, n: usize, differ_at: usize, up: bool) -> u
 fn run_all() -> (u32, u32) {
     let mut cases = 0u32;
     let mut failures = 0u32;
-    let sizes: [usize; 22] = [
-        0, 1, 2, 3, 4, 5, 7, 8, 12, 15, 16, 17, 20, 31, 32, 33, 47, 48, 63, 64, 100, 257,
+    let sizes: [usize; 29] = [
+        0, 1, 2, 3, 4, 5, 7, 8, 12, 15, 16, 17, 20, 24, 28, 31, 32, 33, 36, 47, 48, 60, 63, 64,
+        65, 96, 100, 129, 257,
     ];
     for &n in sizes.iter() {
         for so in 0..4 {
@@ -224,6 +266,28 @@ fn run_all() -> (u32, u32) {
                             failures += 1;
                             log_failure(3, ao + 8, bo + 8, n, (p as u32) << 1 | u32::from(up));
                         }
+                    }
+                }
+            }
+        }
+    }
+    // memmove: every overlap distance up to 40 bytes either way (and a
+    // disjoint pair), every alignment of the lower end, sizes around the
+    // group lengths.
+    for &n in [0usize, 1, 3, 4, 7, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 100, 257].iter() {
+        for low in 8..12 {
+            for distance in (0..=40).chain([300]) {
+                for up in [true, false] {
+                    let (so, do_) = if up {
+                        (low, low + distance)
+                    } else {
+                        (low + distance, low)
+                    };
+                    cases += 1;
+                    let bad = check_memmove(so, do_, n);
+                    if bad != 0 {
+                        failures += 1;
+                        log_failure(5, so, do_, n, bad);
                     }
                 }
             }
@@ -289,7 +353,7 @@ fn main() {
 
     loop {
         fb.clear(&mut gpu, (10, 12, 20));
-        font.draw_text(8, 6, "MEM PROBE (memcpy/memset/memcmp)", (220, 220, 230));
+        font.draw_text(8, 6, "MEM PROBE (cpy/move/set/cmp)", (220, 220, 230));
         let (banner, tint) = if failures == 0 {
             ("ALL PASS", GREEN)
         } else {
