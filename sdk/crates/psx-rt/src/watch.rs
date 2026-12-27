@@ -145,7 +145,7 @@ impl Peak {
         state.most = used;
         let level = if used >= capacity {
             2
-        } else if u64::from(used) * 8 >= u64::from(capacity) * 7 {
+        } else if capacity - used <= capacity / 8 {
             1
         } else {
             0
