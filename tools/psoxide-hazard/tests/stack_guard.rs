@@ -870,6 +870,28 @@ fn the_patcher_bounds_tables_with_a_map() {
 }
 
 #[test]
+fn an_entry_may_not_store_over_the_registers_the_switch_saved() {
+    for (offset, clean) in [(16, true), (20, true), (24, false), (28, false), (32, true)] {
+        for through_a_jump in [false, true] {
+            let mut fx = Fixture::new();
+            let body = [prologue(16), vec![sw("a0", offset, "sp")], epilogue(16)].concat();
+            if through_a_jump {
+                let proper = fx.function(3, "t::entry", &body);
+                fx.function(1, &entry(512, 1024), &[j(proper), NOP]);
+            } else {
+                fx.function(1, &entry(512, 1024), &body);
+            }
+            let (exe, map) = fx.write();
+            let mut out = Vec::new();
+            let failures = stack_guard::check(&exe, Some(&map), None, None, &mut out);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(failures == 0, clean, "{offset}: {out}");
+            assert_eq!(out.contains("the stack switch saved"), !clean, "{out}");
+        }
+    }
+}
+
+#[test]
 fn without_a_map_only_the_switch_is_looked_for() {
     let mut fx = Fixture::new();
     fx.caller(1, "t::main", 8, &[]);
