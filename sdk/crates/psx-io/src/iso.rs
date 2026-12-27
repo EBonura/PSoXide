@@ -237,6 +237,9 @@ pub fn find_in_root(
 /// far. A program that looks its songs up once at boot would otherwise lose them until it is
 /// started again. [`SectorReader::find_in_root_retrying`] is this over the polled reader.
 ///
+/// Limit `keep_trying` by time, not by `failed` alone: a read with the lid open fails at once, so
+/// a number of tries can be used up long before the lid is closed.
+///
 /// `false` only when `keep_trying` gave up or the volume descriptor is not one. `true` with a
 /// `None` in `out` means the root was read and the file is not on the disc, so a caller can tell
 /// a disc without music from one it could not read. Always inlined, like [`find`].

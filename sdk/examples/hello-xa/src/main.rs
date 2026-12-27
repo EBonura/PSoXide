@@ -21,6 +21,7 @@ use psx_io::cd::xa::{DriveSpeed, Event, File, Player};
 use psx_io::periph::Cd;
 use psx_pack::cd::{SectorReader, SECTOR_WORDS};
 use psx_pad::{button, poll_on, ButtonState, Port};
+use psx_rt::interrupts::vblank_count;
 use psx_spu::{self as spu, CdVolume, Spu, Volume};
 use psx_vram::{Clut, TextureDepth, TexturePage};
 
@@ -36,6 +37,8 @@ const SPEED: DriveSpeed = if cfg!(feature = "double-speed") {
 } else {
     DriveSpeed::Single
 };
+/// How long the lookup of the song file keeps trying: 30 seconds of NTSC VBlanks.
+const LOOKUP_VBLANKS: u32 = 30 * 60;
 const SONG_NAMES: [&str; 4] = ["A MAJOR PAD", "G MAJOR HIGH", "BLIPS", "WHISTLE"];
 
 /// The song file's position on the disc, looked up by name so the program
@@ -49,9 +52,12 @@ fn find_songs(cd: Cd) -> (Option<File>, Cd) {
 }
 
 fn lookup(reader: &mut SectorReader, sector: &mut [u32; SECTOR_WORDS]) -> Option<File> {
-    // One bad read must not cost the program its music: try each sector up to thirty times.
+    // One bad read must not cost the program its music, so failed reads are tried again for
+    // LOOKUP_VBLANKS. A limit on time, because a read with the lid open fails at once.
+    let start = vblank_count();
+    let mut keep_trying = |_failed| vblank_count().wrapping_sub(start) < LOOKUP_VBLANKS;
     let mut found = [None];
-    reader.find_in_root_retrying(sector, &[SONGS_FILE], &mut found, &mut |failed| failed < 30);
+    reader.find_in_root_retrying(sector, &[SONGS_FILE], &mut found, &mut keep_trying);
     let (lba, size) = found[0]?;
     Some(File::from_directory_entry(lba, size, FILE_NUMBER, SPEED))
 }
