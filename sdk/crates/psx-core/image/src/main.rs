@@ -5,9 +5,9 @@
 //! program on the core. Sections, in the order a size report lists them:
 //! - `cmd`: the CD command layer (send and wait, response FIFO, bounded drain, acknowledge);
 //! - `drive`: the polled reader and its rules: never assume an idle drive (settle on first use),
-//!   seek-first starts, PIO sector pops (no CD DMA), Pause and never Stop, a Pause resent when
-//!   refused mid-seek, and the drive proven stopped
-//!   before every command the core sends but the probe that proves it (a GetStat, or a read's
+//!   seek-first starts, sectors by DMA (by the CPU beside a DMA transfer that no console run has
+//!   proven), Pause and never Stop, a Pause resent when refused mid-seek, and the drive proven
+//!   stopped before every command the core sends but the probe that proves it (a GetStat, or a read's
 //!   own SetMode): a read or `psx_core_pause` ends on an acknowledged Pause and the next use
 //!   proves it (`drive::settle`, `drive::prepare`), so the wait overlaps the program's work;
 //! - `read`: the read loop with retries from a fresh start and contiguous chunks;
@@ -22,10 +22,10 @@
 #![no_std]
 #![no_main]
 #![feature(asm_experimental_arch)]
-#![feature(optimize_attribute)]
 
 use psx_core::abi::{self, block, code, table};
 use psx_core::fnv;
+use psx_hw::dma::{channel, CHCR_START, CHCR_SYNC_BLOCK, CHCR_SYNC_LINKED, CHCR_TO_DEVICE};
 
 // ---------------------------------------------------------------------------------------------
 // Registers.
@@ -42,6 +42,15 @@ const DPCR: u32 = psx_hw::dma::DPCR;
 const DICR: u32 = psx_hw::dma::DICR;
 /// Channel 0's CHCR; the other channels follow every `CHANNEL_STRIDE` bytes.
 const DMA_CHCR0: u32 = psx_hw::dma::CHANNEL_BASE + psx_hw::dma::CHCR;
+const CHANNEL_STRIDE: u32 = psx_hw::dma::CHANNEL_STRIDE;
+/// The bits of a CHCR that say what kind of transfer runs.
+const FORM: u32 = CHCR_START
+    | CHCR_TO_DEVICE
+    | psx_hw::dma::CHCR_CHOPPING_ENABLE
+    | CHCR_SYNC_BLOCK
+    | CHCR_SYNC_LINKED;
+/// Set in every address of the scratchpad, which DMA cannot reach, and in none of main RAM's.
+const NOT_RAM: u32 = 0x1000_0000;
 const GP1: u32 = psx_hw::gpu::GP1;
 const SPU_KEY_OFF: u32 = psx_hw::spu::mask::KEY_OFF_LO;
 
@@ -90,35 +99,62 @@ const CHUNK_SECTORS: u32 = 256;
 const DEFAULT_ATTEMPTS: u32 = 3;
 const SECTOR_WORDS: u32 = 512;
 
+/// A register's address as an offset from one base the compiler cannot see through: it then keeps
+/// the base in a register and reaches every port with one load or store, where a constant address
+/// costs an instruction more each time.
+#[inline(always)]
+fn port(addr: u32) -> u32 {
+    // The scratchpad and every register share the upper half of their addresses.
+    const WINDOW: u32 = psx_hw::memory::scratchpad::BASE;
+    let base: u32;
+    // SAFETY: loads a constant.
+    unsafe {
+        core::arch::asm!(
+            ".set noat",
+            "lui {0}, {1}",
+            ".set at",
+            out(reg) base,
+            const WINDOW >> 16,
+            options(pure, nomem, nostack, preserves_flags)
+        )
+    };
+    base + (addr - WINDOW)
+}
 #[inline(always)]
 fn r8(addr: u32) -> u8 {
     // SAFETY: fixed MMIO register.
-    unsafe { core::ptr::read_volatile(addr as *const u8) }
+    unsafe { core::ptr::read_volatile(port(addr) as *const u8) }
 }
 #[inline(always)]
 fn w8(addr: u32, v: u8) {
     // SAFETY: fixed MMIO register.
-    unsafe { core::ptr::write_volatile(addr as *mut u8, v) }
+    unsafe { core::ptr::write_volatile(port(addr) as *mut u8, v) }
 }
 #[inline(always)]
 fn r16(addr: u32) -> u16 {
     // SAFETY: fixed MMIO register.
-    unsafe { core::ptr::read_volatile(addr as *const u16) }
+    unsafe { core::ptr::read_volatile(port(addr) as *const u16) }
 }
 #[inline(always)]
 fn w16(addr: u32, v: u16) {
     // SAFETY: fixed MMIO register.
-    unsafe { core::ptr::write_volatile(addr as *mut u16, v) }
+    unsafe { core::ptr::write_volatile(port(addr) as *mut u16, v) }
 }
 #[inline(always)]
 fn r32(addr: u32) -> u32 {
-    // SAFETY: fixed MMIO register or core-owned RAM.
-    unsafe { core::ptr::read_volatile(addr as *const u32) }
+    // SAFETY: fixed MMIO register.
+    unsafe { core::ptr::read_volatile(port(addr) as *const u32) }
 }
 #[inline(always)]
 fn w32(addr: u32, v: u32) {
-    // SAFETY: fixed MMIO register or core-owned RAM.
-    unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+    // SAFETY: fixed MMIO register.
+    unsafe { core::ptr::write_volatile(port(addr) as *mut u32, v) }
+}
+/// A word of the handoff block.
+#[inline(always)]
+fn block32(offset: u32, v: u32) {
+    // SAFETY: core-owned RAM.
+    unsafe { core::ptr::write_volatile((block::ADDR + offset) as *mut u32, v) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -178,6 +214,8 @@ struct State {
     first_sector: u8,
     /// `I_MASK` is saved in `saved_mask` (a read or a stream is open).
     mask_saved: u8,
+    /// A sector's DMA transfer never finished: the CPU takes every later one.
+    no_dma: u8,
 }
 
 static mut ST: State = State {
@@ -196,6 +234,7 @@ static mut ST: State = State {
     last_status: 0,
     first_sector: 0,
     mask_saved: 0,
+    no_dma: 0,
     idle: None,
     scene: [0; 4],
     image: [0; 8],
@@ -271,12 +310,9 @@ mod cmd {
     }
 
     /// Acknowledge every controller IRQ, then the CD-ROM bit of `I_STAT`.
-    #[inline(never)]
+    #[inline(always)]
     pub fn ack_all() {
-        index(1);
-        w8(CD_REQ, 0x1f);
-        w32(I_STAT, !CDROM_IRQ_BIT);
-        index(0);
+        ack(0x1f);
     }
 
     #[inline(never)]
@@ -416,17 +452,32 @@ mod cmd {
     }
 }
 
+/// Wait for the DMA channel with this CHCR; `false` when it had to be stopped. About 2 ms at the
+/// slowest bus.
+#[inline(never)]
+fn channel_done(chcr: u32) -> bool {
+    let mut spins = 0x1_0000u32;
+    while r32(chcr) & CHCR_START != 0 {
+        spins -= 1;
+        if spins == 0 {
+            w32(chcr, r32(chcr) & !CHCR_START);
+            return false;
+        }
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------------------------
 // drive: the polled reader and its rules.
 
 mod drive {
     use super::*;
 
-    /// Pop one sector by PIO into `dst` (or into a register when `dst` is null), folding every
-    /// word into `*hash` unless `hash` is null (a stream sector). `false` when the FIFO
-    /// never filled (the request is dropped, so a late sector cannot land in the next read).
+    /// Take one sector into `dst`, by DMA where the bus allows it and by the CPU otherwise (into a
+    /// register when `dst` is null), then carry `*hash` over it unless `hash` is null (a stream
+    /// sector). `false` when the FIFO never filled or the DMA transfer never finished (the request is
+    /// dropped, so a late sector cannot land in the next read).
     #[inline(never)]
-    #[optimize(speed)]
     pub fn pop(dst: *mut u32, hash: *mut u32) -> bool {
         w8(CD_REQ, 0x80);
         let mut e = Elapsed::start();
@@ -436,37 +487,84 @@ mod drive {
                 return false;
             }
         }
-        if dst.is_null() {
-            // A stale sector: drained into a register.
-            let mut n = 0;
-            while n < SECTOR_WORDS * 4 {
-                let _ = r8(CD_PARAM);
-                n += 1;
+        // A stale sector (null `dst`) is popped word by word into a register.
+        let stored = !dst.is_null();
+        if stored && dst as u32 & NOT_RAM == 0 && by_dma() {
+            if !transfer(dst) {
+                cmd::clear_data_request();
+                return false;
             }
-            return true;
+        } else {
+            let mut at = dst;
+            let end = dst.wrapping_add(SECTOR_WORDS as usize);
+            while at != end {
+                let b0 = r8(CD_PARAM) as u32;
+                let b1 = r8(CD_PARAM) as u32;
+                let b2 = r8(CD_PARAM) as u32;
+                let b3 = r8(CD_PARAM) as u32;
+                if stored {
+                    let word = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0;
+                    // SAFETY: the caller's destination covers a whole sector.
+                    unsafe { core::ptr::write_volatile(at, word) };
+                }
+                at = at.wrapping_add(1);
+            }
         }
-        let plain = hash.is_null();
-        // SAFETY: a non-null `hash` is the caller's running checksum.
-        let mut h = if plain { 0 } else { unsafe { *hash } };
-        let mut at = dst;
-        let end = dst.wrapping_add(SECTOR_WORDS as usize);
+        if stored && !hash.is_null() {
+            // SAFETY: a non-null `hash` is the caller's running checksum, and the sector at `dst`
+            // was written above.
+            unsafe { *hash = checksum(dst, *hash) };
+        }
+        true
+    }
+
+    /// Whether DMA channel 3 may take the sector: it has not failed before, and no channel runs
+    /// that a console has not shown beside it (psx-io `cd::fetch`, hardware test 3.3: a drawing
+    /// list to the GPU and blocks to sound memory are fine; the MDEC, an image upload and the
+    /// rest leave the sector to the CPU).
+    #[inline(always)]
+    fn by_dma() -> bool {
+        let quiet = |ch: u32, form: u32| {
+            let control = r32(DMA_CHCR0 + ch * CHANNEL_STRIDE) & FORM;
+            control & CHCR_START == 0 || control == form
+        };
+        let others = r32(DMA_CHCR0 + channel::MDEC_IN * CHANNEL_STRIDE)
+            | r32(DMA_CHCR0 + channel::MDEC_OUT * CHANNEL_STRIDE)
+            | r32(DMA_CHCR0 + channel::CD * CHANNEL_STRIDE)
+            | r32(DMA_CHCR0 + channel::PIO * CHANNEL_STRIDE)
+            | r32(DMA_CHCR0 + channel::OTC * CHANNEL_STRIDE);
+        st().no_dma == 0
+            && others & CHCR_START == 0
+            && quiet(channel::GPU, CHCR_TO_DEVICE | CHCR_SYNC_LINKED | CHCR_START)
+            && quiet(channel::SPU, CHCR_TO_DEVICE | CHCR_SYNC_BLOCK | CHCR_START)
+    }
+
+    /// The whole sector in one unchopped piece (a chopped CD transfer can latch busy for good).
+    /// `false` when it never finished: it is stopped, and later sectors go by the CPU.
+    #[inline(always)]
+    fn transfer(dst: *mut u32) -> bool {
+        const CD: u32 = DMA_CHCR0 + channel::CD * CHANNEL_STRIDE;
+        w32(CD - psx_hw::dma::CHCR + psx_hw::dma::MADR, dst as u32);
+        w32(CD - psx_hw::dma::CHCR + psx_hw::dma::BCR, SECTOR_WORDS);
+        w32(CD, CHCR_START | psx_hw::dma::CHCR_TRIGGER);
+        let done = channel_done(CD);
+        st().no_dma = u8::from(!done);
+        done
+    }
+
+    /// The word FNV `h` carried over the sector at `at`.
+    ///
+    /// # Safety
+    /// `at` holds a sector.
+    #[inline(always)]
+    unsafe fn checksum(mut at: *const u32, mut h: u32) -> u32 {
+        let end = at.wrapping_add(SECTOR_WORDS as usize);
         while at != end {
-            let b0 = r8(CD_PARAM) as u32;
-            let b1 = r8(CD_PARAM) as u32;
-            let b2 = r8(CD_PARAM) as u32;
-            let b3 = r8(CD_PARAM) as u32;
-            let word = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0;
-            // SAFETY: the caller's destination covers a whole sector.
-            unsafe { core::ptr::write_volatile(at, word) };
+            // SAFETY: as the caller vouches.
+            let x = h ^ unsafe { core::ptr::read_volatile(at) };
             at = at.wrapping_add(1);
-            if plain {
-                // A stream client's sector: no checksum, the shape of psx-io's reader.
-                continue;
-            }
             // The FNV prime as shifts and adds (0x0100_0193 = 2^24 + 2^8 + 2^7 + 2^4 + 2^1 + 1):
-            // no `mult`, so no wait on `mflo` while the next bytes could be popped.
-            let x = h ^ word;
-            let s: u32;
+            // no `mult`, so no wait on `mflo`.
             // SAFETY: register arithmetic only.
             unsafe {
                 core::arch::asm!(
@@ -482,17 +580,12 @@ mod drive {
                     "sll {t}, {x}, 24",
                     "addu {s}, {s}, {t}",
                     ".set at",
-                    x = in(reg) x, s = out(reg) s, t = out(reg) _,
+                    x = in(reg) x, s = out(reg) h, t = out(reg) _,
                     options(pure, nomem, nostack)
                 )
             };
-            h = s;
         }
-        if !plain {
-            // SAFETY: as above.
-            unsafe { *hash = h };
-        }
-        true
+        h
     }
 
     /// Clear an IRQ nobody waited for. A stale DataReady has its sector drained first, or the
@@ -519,15 +612,6 @@ mod drive {
             command,
             &core::slice::from_ref(&st().mode)[..usize::from(set_mode)],
         )
-    }
-
-    #[inline(never)]
-    pub fn status() -> Option<u8> {
-        if ask(false) == cmd::MATCHED {
-            Some(st().last_status as u8)
-        } else {
-            None
-        }
     }
 
     /// After a refused Pause: wait for the read's first sector, which ends its seek.
@@ -558,10 +642,11 @@ mod drive {
                     _ => {
                         let mut polls = 0;
                         while polls < STATUS_POLLS {
-                            match status() {
-                                Some(s) if s & STAT_ACTIVE == 0 => return code::OK,
-                                Some(_) => {}
-                                None => return code::PAUSE,
+                            if ask(false) != cmd::MATCHED {
+                                break;
+                            }
+                            if st().last_status as u8 & STAT_ACTIVE == 0 {
+                                return code::OK;
                             }
                             polls += 1;
                         }
@@ -691,6 +776,10 @@ mod drive {
             s.saved_mask = r32(I_MASK);
             s.mask_saved = 1;
         }
+        // DMA channel 3 on for the sectors, with no interrupt between the read and the write: a
+        // VBlank handler enables the GPU's channel in the same register.
+        w32(I_MASK, 0);
+        w32(DPCR, r32(DPCR) | psx_hw::dma::dpcr_enable(channel::CD));
         w32(I_MASK, 1);
     }
 
@@ -1070,17 +1159,9 @@ mod switch {
     #[inline(never)]
     fn dma_settle() {
         let mut ch = DMA_CHCR0;
-        while ch < DMA_CHCR0 + 7 * 0x10 {
-            // About 2 ms at the slowest bus: a channel still busy then is stopped.
-            let mut spins = 0x1_0000u32;
-            while r32(ch) & (1 << 24) != 0 {
-                spins -= 1;
-                if spins == 0 {
-                    w32(ch, r32(ch) & !(1 << 24));
-                    break;
-                }
-            }
-            ch += 0x10;
+        while ch != DMA_CHCR0 + 7 * CHANNEL_STRIDE {
+            let _ = channel_done(ch);
+            ch += CHANNEL_STRIDE;
         }
     }
 
@@ -1096,7 +1177,6 @@ mod switch {
         w32(I_STAT, 0);
         dma_settle();
         w32(DICR, 0);
-        w32(DPCR, 0x0765_4321);
         // Key off all 24 voices: two 16-bit registers.
         w16(SPU_KEY_OFF, 0xffff);
         w16(SPU_KEY_OFF + 2, 0x00ff);
@@ -1219,6 +1299,8 @@ mod switch {
         while load_into(1) != code::OK {
             away();
         }
+        // Channel 3 took the sectors: every channel is off again for the incoming program.
+        w32(DPCR, psx_hw::dma::DPCR_ENTRY);
         // A program is entered with the drive proven stopped (CORE-ABI 3.3).
         while drive::settle(drive::Probe::Status) != code::OK {}
         flush_icache();
@@ -1243,25 +1325,21 @@ mod switch {
 #[inline(never)]
 fn write_block(current: u32, previous: u32, flags: u32) {
     let s = st();
-    let b = block::ADDR;
     s.scenes = current | (previous << 16);
     s.block_flags = flags;
-    w32(b + block::OFF_NOT_MAGIC, 0);
-    w32(b + block::OFF_MAGIC, block::MAGIC);
-    w32(
-        b + block::OFF_VERSION,
-        block::VERSION | (block::BYTES << 16),
-    );
+    block32(block::OFF_NOT_MAGIC, 0);
+    block32(block::OFF_MAGIC, block::MAGIC);
+    block32(block::OFF_VERSION, block::VERSION | (block::BYTES << 16));
     // SAFETY: the ten State words from `hash` mirror the block's 0x08..0x30 (repr(C), in order).
     unsafe {
         switch::copy_words(
-            (b + block::OFF_CORE_HASH) as *mut u32,
+            (block::ADDR + block::OFF_CORE_HASH) as *mut u32,
             core::ptr::addr_of!(s.hash),
             10,
         )
     };
-    w32(b + block::OFF_MASK, s.mask);
-    w32(b + block::OFF_NOT_MAGIC, !block::MAGIC);
+    block32(block::OFF_MASK, s.mask);
+    block32(block::OFF_NOT_MAGIC, !block::MAGIC);
 }
 
 // ---------------------------------------------------------------------------------------------
