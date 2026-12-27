@@ -12,8 +12,8 @@
 //!
 //! - **One sector per interrupt, by DMA where the bus allows.** The handler takes each sector
 //!   out of the data FIFO with `psx_io::cd::Cd::fetch_sector`: DMA channel 3 in one unchopped
-//!   piece when the whole sector goes to main RAM and no other DMA channel is running, the CPU
-//!   byte loop otherwise. On the console (hardware test 3.2, `0x1C60` to `0x1C67`) that is
+//!   piece when the whole sector goes to main RAM and nothing but a drawing list or a sound
+//!   upload runs beside it, the CPU byte loop otherwise. On the console (hardware test 3.2, `0x1C60` to `0x1C67`) that is
 //!   1,572 x 8 clocks a sector against 3,405 x 8, all sectors correct both ways. Chopped CD DMA
 //!   is never used: it can latch busy for good on a console. A DMA transfer that never finishes
 //!   fails the sector like a FIFO that never filled and switches DMA off for the program

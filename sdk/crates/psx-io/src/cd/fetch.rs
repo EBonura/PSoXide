@@ -26,9 +26,12 @@
 //! - the whole sector is wanted (a partial last sector or a dropped one goes by CPU, so DMA
 //!   never writes past what the caller asked for),
 //! - the destination is word-aligned main RAM (DMA cannot reach the scratchpad),
-//! - no other DMA channel is running and channel 3 is not latched busy. The console measured
-//!   DMA 3 on an idle bus only; beside a GPU list walk or a sound upload it is unmeasured, so
-//!   the CPU loop takes those sectors until a hardware test says otherwise.
+//! - channel 3 is not latched busy, and no channel runs that the console has not shown beside
+//!   it. Hardware test 3.3 (records `0x2238` to `0x223F`, eight sectors each) had DMA 3 fetch a
+//!   sector beside a GPU drawing list, a sound upload and both: every sector correct, every
+//!   upload whole, 1,572, 1,576 and 1,581 units against 1,568 on an idle bus. Beside the MDEC,
+//!   an image upload by DMA, a sound memory read or a table clear it is unmeasured, so the CPU
+//!   loop takes those sectors.
 //!
 //! A transfer that does not finish within a bound far past the console's time is aborted, the
 //! sector is reported as not fetched (the caller's usual failure path then recovers the read),
@@ -36,7 +39,10 @@
 
 use crate::dma::{self, Channel};
 use crate::periph::Cd;
-use psx_hw::dma::{CHCR_START, CHCR_TRIGGER};
+use psx_hw::dma::{
+    CHCR_CHOPPING_ENABLE, CHCR_START, CHCR_SYNC_BLOCK, CHCR_SYNC_LINKED, CHCR_TO_DEVICE,
+    CHCR_TRIGGER,
+};
 use psx_hw::memory::{ram, to_physical};
 
 /// One sector's user data in words.
@@ -78,9 +84,22 @@ pub const fn dma_can_write(destination: usize, store_words: usize) -> bool {
         && physical + SECTOR_WORDS * 4 <= ram::MIRROR_END as usize
 }
 
-/// Whether any DMA channel other than the drive's is running.
-fn other_dma_running() -> bool {
+/// Whether a channel with this control word keeps DMA 3 off the bus: it is running, and not in
+/// the form the console ran beside a sector (a drawing list to the GPU, blocks to sound memory).
+const fn keeps_sector_waiting(channel: Channel, control: u32) -> bool {
+    const FORM: u32 = CHCR_TO_DEVICE | CHCR_CHOPPING_ENABLE | CHCR_SYNC_BLOCK | CHCR_SYNC_LINKED;
+    let proven = match channel {
+        Channel::Gpu => control & FORM == CHCR_TO_DEVICE | CHCR_SYNC_LINKED,
+        Channel::Spu => control & FORM == CHCR_TO_DEVICE | CHCR_SYNC_BLOCK,
+        _ => false,
+    };
+    control & CHCR_START != 0 && !proven
+}
+
+/// Whether any channel keeps DMA 3 off the bus, channel 3 itself among them.
+fn bus_taken() -> bool {
     [
+        Channel::Cd,
         Channel::MdecIn,
         Channel::MdecOut,
         Channel::Gpu,
@@ -89,7 +108,7 @@ fn other_dma_running() -> bool {
         Channel::OrderingTableClear,
     ]
     .into_iter()
-    .any(dma::is_busy)
+    .any(|channel| keeps_sector_waiting(channel, dma::control(channel)))
 }
 
 impl Cd {
@@ -109,11 +128,7 @@ impl Cd {
     /// 0), and nothing else may write it while the call runs.
     #[must_use]
     pub unsafe fn fetch_sector(&mut self, destination: *mut u32, store_words: usize) -> bool {
-        if sector_dma()
-            && dma_can_write(destination as usize, store_words)
-            && !dma::is_busy(Channel::Cd)
-            && !other_dma_running()
-        {
+        if sector_dma() && dma_can_write(destination as usize, store_words) && !bus_taken() {
             // SAFETY: the caller's contract; `dma_can_write` checked that the whole sector is
             // wanted, so DMA writes nothing the caller did not offer.
             return unsafe { self.fetch_sector_by_dma(destination) };
@@ -204,6 +219,39 @@ mod tests {
         assert!(!sector_dma());
         set_sector_dma(true);
         assert!(sector_dma());
+    }
+
+    #[test]
+    fn a_sector_goes_beside_a_drawing_list_and_a_sound_upload_only() {
+        use psx_hw::dma::CHCR_LINKED_LIST_TO_DEVICE;
+        let blocks = CHCR_TO_DEVICE | CHCR_SYNC_BLOCK | CHCR_START;
+        assert!(!keeps_sector_waiting(
+            Channel::Gpu,
+            CHCR_LINKED_LIST_TO_DEVICE
+        ));
+        assert!(!keeps_sector_waiting(Channel::Spu, blocks));
+        // An image upload, a read of sound memory, a chopped list.
+        assert!(keeps_sector_waiting(Channel::Gpu, blocks));
+        assert!(keeps_sector_waiting(
+            Channel::Spu,
+            CHCR_SYNC_BLOCK | CHCR_START
+        ));
+        assert!(keeps_sector_waiting(
+            Channel::Gpu,
+            CHCR_LINKED_LIST_TO_DEVICE | CHCR_CHOPPING_ENABLE
+        ));
+        for channel in [
+            Channel::Cd,
+            Channel::MdecIn,
+            Channel::MdecOut,
+            Channel::Expansion,
+            Channel::OrderingTableClear,
+        ] {
+            assert!(keeps_sector_waiting(channel, blocks));
+            assert!(!keeps_sector_waiting(channel, blocks & !CHCR_START), "idle");
+        }
+        // A finished transfer leaves its form behind, not its start bit.
+        assert!(!keeps_sector_waiting(Channel::Gpu, blocks & !CHCR_START));
     }
 
     #[test]
