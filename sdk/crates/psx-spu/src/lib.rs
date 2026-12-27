@@ -212,6 +212,14 @@ impl Spu {
     /// }
     /// ```
     ///
+    /// What it costs the program: hardware test 3.2 timed short pieces of code
+    /// beside a 1 KB sound DMA on a console (records `0x1C00` to `0x1C2D`); their
+    /// middle values match the emulator's, the slowest are about 60 clocks
+    /// longer. An instruction-cache flush (`psx_rt::cache`, which an overlay or
+    /// code install runs) waits for every DMA channel to go idle, this one
+    /// included, so don't flush while an upload is on its way: the flush would
+    /// stall until the samples have landed.
+    ///
     /// The whole of `bytes` goes as one transfer. It takes the DMA path only,
     /// so the source must be word-aligned (`psx_sfx::include_psau!`,
     /// [`WordAligned`]).
@@ -1051,8 +1059,15 @@ pub fn set_irq_address(address: SpuAddr) {
 }
 
 /// Enable or disable the SPU's address IRQ without changing other controls.
-/// Disabling clears the SPU latch. Acknowledging the CPU interrupt controller
-/// remains the caller's responsibility, so ISR and polled users can differ.
+/// Acknowledging the CPU interrupt controller remains the caller's
+/// responsibility, so ISR and polled users can differ.
+///
+/// Disabling and enabling again at once is **not** an acknowledge on a console:
+/// use [`acknowledge_irq`]. Hardware test 3.2 found SPUSTAT's flag still set
+/// right after the enable bit was cleared (record `0xA2E`), and a ring test
+/// that acknowledged with `enable_irq(false); enable_irq(true)` saw all 61 of
+/// its interrupts at once (`0x1AE0`, `0x1AE1`), where the emulator spaced them
+/// 2,535 lines apart.
 pub fn enable_irq(enabled: bool) {
     let control = read_reg16(SPUCNT);
     write_reg16(
@@ -1068,6 +1083,58 @@ pub fn enable_irq(enabled: bool) {
 /// Whether the SPU's address IRQ latch is set.
 pub fn is_irq_pending() -> bool {
     read_reg16(SPUSTAT) & spustat_bits::IRQ_FLAG != 0
+}
+
+/// SPUSTAT reads [`acknowledge_irq`] and [`try_rearm_irq`] give the flag to
+/// drop. Short, because a handler calls them: a flag that has not dropped by
+/// then is left for the next try with the IRQ off, never waited for.
+pub const IRQ_ACK_READS: u32 = 256;
+
+/// Acknowledge the SPU's address IRQ and arm it again for `next`, in an order
+/// that works on a console:
+///
+/// 1. clear the enable bit (the acknowledge);
+/// 2. move the IRQ address to `next`, away from the block the voice that hit it
+///    may still be reading, which would raise it again at once;
+/// 3. read SPUSTAT until the flag reads clear, at most [`IRQ_ACK_READS`] times;
+/// 4. only then set the enable bit again.
+///
+/// `true` when it is armed for `next`. `false` when the flag still read set:
+/// the IRQ is left **off**, so it cannot fire over and over, and
+/// [`try_rearm_irq`] arms it later (next frame, say) once the flag has
+/// dropped. Acknowledge the CPU's `I_STAT` bit 9 after this returns, so an
+/// edge raised before the address moved is not left pending.
+///
+/// Why: hardware test 3.2 (records `0xA2E`, `0x1AE0`, `0x1AE1`). After the
+/// enable bit was cleared SPUSTAT's flag still read set, and a handler that
+/// disabled and enabled back to back with the voice still on the address took
+/// 61 interrupts at once on the console, one per 2,535 lines in the emulator.
+/// Whether the flag only drops late or the voice raises it again is not known
+/// yet; this order covers both. Proven in host tests and the emulator only, not
+/// on a console.
+#[must_use = "`false` means the IRQ was left off; call `try_rearm_irq` later"]
+pub fn acknowledge_irq(next: SpuAddr) -> bool {
+    let control = read_reg16(SPUCNT) & !spucnt_bits::IRQ_ENABLE;
+    write_reg16(SPUCNT, control);
+    write_reg16(IRQ_ADDR, next.register_value());
+    try_rearm_irq()
+}
+
+/// Arm the SPU's address IRQ (at the address already set) if its flag reads
+/// clear within [`IRQ_ACK_READS`] SPUSTAT reads; `false` leaves it off. For a
+/// [`acknowledge_irq`] that returned `false`.
+#[must_use = "`false` means the IRQ is still off"]
+pub fn try_rearm_irq() -> bool {
+    for _ in 0..IRQ_ACK_READS {
+        if read_reg16(SPUSTAT) & spustat_bits::IRQ_FLAG == 0 {
+            // Read again, not kept from before: a voice or the CD input may
+            // have been switched meanwhile.
+            let control = read_reg16(SPUCNT);
+            write_reg16(SPUCNT, control | spucnt_bits::IRQ_ENABLE);
+            return true;
+        }
+    }
+    false
 }
 
 // ======================================================================
@@ -1406,6 +1473,10 @@ fn dma_blocks(words: u32) -> (u32, u32) {
 
 /// Bytes the DMA path sends per channel start, each waited out on its own.
 ///
+/// Hardware test 3.2 measured both paths on a console with WipEout's bank: the
+/// old single transfer behind a fixed wait landed 347 of 460 KB (row 0x9B2),
+/// this one all 459 of 459 (0x9B4).
+///
 /// One transfer per upload used to be one wait for the whole upload, and that
 /// wait's fixed budget ran out on a console at about 338 KB: WipEout's 470 KB
 /// bank lost its tail (the countdown and most weapon-name voices) on silicon
@@ -1723,10 +1794,12 @@ const MANUAL_BURST_SPINS: u32 = psx_io::dma::spu_wait_spins(MANUAL_BURST_HALFWOR
 /// upload with [`TransferTimeout`], as the DMA path does; `landed_bytes` counts
 /// the bursts that drained before it.
 ///
-/// Unproven on hardware: that the console keeps the halfwords pushed in Stop and
-/// carries the transfer address across bursts rests on PSX-SPX until
-/// hardware-test rows 0x9BB and 0x9BC (v2.25) run. The fallback only; sample data
-/// is meant to be word-aligned (`psx_sfx::include_psau!`) and go by DMA.
+/// Measured on a console (hardware test 3.2, 27 December 2026): this path
+/// landed all 73,136 bytes of a source two bytes off word alignment (rows
+/// 0x9BB, 0x9BC: no byte differs), where the old unpaced push got 41,155 of them
+/// wrong from the first byte on (0x9B9, 0x9BA); the emulator lands both. Still
+/// the fallback only; sample data is meant to be word-aligned
+/// (`psx_sfx::include_psau!`) and go by DMA.
 #[inline(never)]
 fn upload_adpcm_pio(dest: SpuAddr, bytes: &[u8]) -> Result<(), TransferTimeout> {
     let stop = read_reg16(SPUCNT) & !spucnt_bits::TRANSFER_MODE_MASK;
@@ -1809,10 +1882,19 @@ mod mock {
         wedged: bool,
         vblanks: u32,
         status_reads: u32,
+        /// The SPU IRQ flag (SPUSTAT bit 6).
+        irq_flag: bool,
+        /// SPUSTAT reads the flag stays up after the enable bit is cleared;
+        /// `u32::MAX` keeps it up for good.
+        irq_clear_lag: u32,
+        irq_lag_left: u32,
+        /// Where a voice is reading, which raises the flag whenever the IRQ
+        /// is enabled with its address there.
+        voice_at: Option<u16>,
     }
 
     std::thread_local! {
-        static SPU: RefCell<Spu> = const { RefCell::new(Spu { regs: [0; 0x200], log: Vec::new(), fail_at: None, busy_stuck: false, moving: false, wedged: false, vblanks: 0, status_reads: 0 }) };
+        static SPU: RefCell<Spu> = const { RefCell::new(Spu { regs: [0; 0x200], log: Vec::new(), fail_at: None, busy_stuck: false, moving: false, wedged: false, vblanks: 0, status_reads: 0, irq_flag: false, irq_clear_lag: 0, irq_lag_left: 0, voice_at: None }) };
     }
 
     fn slot(addr: u32) -> usize {
@@ -1823,7 +1905,32 @@ mod mock {
         SPU.with_borrow_mut(|s| {
             s.regs[slot(addr)] = value;
             s.log.push(Event::Write(addr, value));
+            if addr == psx_hw::spu::SPUCNT {
+                if value & psx_hw::spu::control::IRQ_ENABLE == 0 {
+                    s.irq_lag_left = s.irq_clear_lag;
+                } else if s.voice_at == Some(s.regs[slot(psx_hw::spu::IRQ_ADDR)]) {
+                    s.irq_flag = true;
+                }
+            }
         });
+    }
+
+    /// The IRQ flag is up, and stays up for `lag` SPUSTAT reads after the
+    /// enable bit is cleared (`u32::MAX`: for good).
+    pub fn raise_irq(lag: u32) {
+        SPU.with_borrow_mut(|s| {
+            s.irq_flag = true;
+            s.irq_clear_lag = lag;
+        });
+    }
+
+    /// A voice reads the block at this IRQ address value from now on.
+    pub fn voice_at(address: Option<u16>) {
+        SPU.with_borrow_mut(|s| s.voice_at = address);
+    }
+
+    pub fn irq_flag() -> bool {
+        SPU.with_borrow(|s| s.irq_flag)
     }
 
     pub fn read(addr: u32) -> u16 {
@@ -1837,7 +1944,20 @@ mod mock {
                 } else {
                     0
                 };
-                (s.regs[slot(psx_hw::spu::SPUCNT)] & psx_hw::spu::status::MODE_MASK) | busy
+                let control = s.regs[slot(psx_hw::spu::SPUCNT)];
+                if s.irq_flag && control & psx_hw::spu::control::IRQ_ENABLE == 0 {
+                    if s.irq_lag_left == 0 {
+                        s.irq_flag = false;
+                    } else if s.irq_lag_left != u32::MAX {
+                        s.irq_lag_left -= 1;
+                    }
+                }
+                let flag = if s.irq_flag {
+                    psx_hw::spu::status::IRQ_FLAG
+                } else {
+                    0
+                };
+                (control & psx_hw::spu::status::MODE_MASK) | busy | flag
             } else {
                 s.regs[slot(addr)]
             }
@@ -1919,6 +2039,10 @@ mod mock {
             s.moving = false;
             s.wedged = false;
             s.status_reads = 0;
+            s.irq_flag = false;
+            s.irq_clear_lag = 0;
+            s.irq_lag_left = 0;
+            s.voice_at = None;
             s.regs[slot(psx_hw::spu::SPUCNT)] = spucnt;
         });
     }
@@ -2610,5 +2734,90 @@ mod tests {
         assert_eq!(result, Err(TransferTimeout { landed_bytes: 0 }));
         assert_eq!(mock::reg(SPUCNT) & spucnt_bits::REVERB_MASTER, 0);
         assert_eq!(mock::reg(REVERB_VOL_LEFT), 0);
+    }
+
+    /// The ring test's acknowledge, on a model where a voice still reads the
+    /// block at the IRQ address: enabling again raises it at once, as the
+    /// console's 61 interrupts at once (0x1AE0, 0x1AE1) suggest.
+    #[test]
+    fn disabling_and_enabling_at_once_leaves_the_irq_up_while_the_voice_sits_on_it() {
+        mock::reset(0xc000 | spucnt_bits::IRQ_ENABLE);
+        let at = SpuAddr::new(0x1_0000);
+        set_irq_address(at);
+        mock::voice_at(Some(at.register_value()));
+        mock::raise_irq(0);
+        enable_irq(false);
+        enable_irq(true);
+        assert!(is_irq_pending());
+    }
+
+    #[test]
+    fn acknowledge_moves_the_address_off_the_voice_before_it_arms_again() {
+        mock::reset(0xc000 | spucnt_bits::IRQ_ENABLE);
+        let at = SpuAddr::new(0x1_0000);
+        let next = SpuAddr::new(0x1_0400);
+        set_irq_address(at);
+        mock::voice_at(Some(at.register_value()));
+        mock::raise_irq(0);
+        let _ = mock::take_log();
+        assert!(acknowledge_irq(next));
+        assert!(!mock::irq_flag());
+        assert_eq!(mock::reg(IRQ_ADDR), next.register_value());
+        assert_ne!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+        // Disable, move, enable: the enable comes last.
+        let log = writes(&mock::take_log());
+        assert_eq!(log.first(), Some(&(SPUCNT, 0xc000)));
+        assert_eq!(log[1], (IRQ_ADDR, next.register_value()));
+        assert_eq!(
+            log.last(),
+            Some(&(SPUCNT, 0xc000 | spucnt_bits::IRQ_ENABLE))
+        );
+        // The rest of the control register is untouched.
+        assert_eq!(mock::reg(SPUCNT) & !spucnt_bits::IRQ_ENABLE, 0xc000);
+    }
+
+    /// The flag read set right after the enable bit was cleared on the console
+    /// (0xA2E): a flag that drops a little late is waited for.
+    #[test]
+    fn a_flag_that_drops_late_is_waited_for_within_the_bound() {
+        mock::reset(0xc000 | spucnt_bits::IRQ_ENABLE);
+        mock::raise_irq(20);
+        assert!(acknowledge_irq(SpuAddr::new(0x2000)));
+        assert!(!mock::irq_flag());
+        assert_ne!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+    }
+
+    /// One that does not drop is left off, never armed over a set flag, and the
+    /// wait is bounded; a later try arms it once it has dropped.
+    #[test]
+    fn a_flag_that_stays_up_leaves_the_irq_off_until_a_later_try() {
+        mock::reset(0xc000 | spucnt_bits::IRQ_ENABLE);
+        mock::raise_irq(u32::MAX);
+        let before = mock::status_reads();
+        assert!(!acknowledge_irq(SpuAddr::new(0x2000)));
+        assert_eq!(mock::status_reads() - before, IRQ_ACK_READS);
+        assert_eq!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+        assert!(!try_rearm_irq());
+        assert_eq!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+        mock::raise_irq(0);
+        write_reg16(SPUCNT, read_reg16(SPUCNT));
+        assert!(try_rearm_irq());
+        assert_ne!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+    }
+
+    /// A background upload's timing rests on the console's sound DMA rate.
+    /// Hardware test 3.2: 1,024 bytes took 16,760 to 16,830 clocks (records
+    /// 0x65, 0x9B0 timed with its own overhead at 16,925), and the whole
+    /// 470,544-byte bank in one transfer 3,899 lines with the CPU polling
+    /// (0x9B5), about 71 clocks a word. `finish` skips its wait only after twice
+    /// the time at `SPU_CLOCKS_PER_WORD`, which still covers that.
+    #[test]
+    fn the_skip_after_vblanks_covers_the_slowest_rate_the_console_showed() {
+        const LINE_CLOCKS: u64 = 2_153;
+        let words = 470_544 / 4;
+        let measured = 3_899 * LINE_CLOCKS;
+        let allowed = u64::from(vblanks_to_land(words) - 1) * 560_000;
+        assert!(allowed > measured, "{allowed} against {measured}");
+        assert!(u64::from(psx_io::dma::SPU_CLOCKS_PER_WORD) * 256 >= 16_830);
     }
 }
