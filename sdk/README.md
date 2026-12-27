@@ -81,6 +81,7 @@ Build and run them via the top-level `Makefile` (see the
 | `hello-present-cd` | The one present path while the drive delivers sectors (polled reads and a `psx-cdstream` stream) and across instruction-cache flushes, against the same reads with presenting off (`make hello-present-cd-gate`). |
 | `hello-fmv` | FMV console test: streams a 2x STR with XA audio, decodes it with `psx-fmv`, and shows sector counts (LOST/BAD) over the video. |
 | `hello-memcard` | Non-destructive memory-card diagnostic: reads and hashes all 1024 frames, then (L1+R1+Cross) writes and verifies one test save. |
+| `hello-card-beside` | A verified save, a read and a delete on the memory card moved beside a program that keeps drawing (`psx_mc::FrameTransfer`, `CardJob::step_beside`), against the blocking path (`make hello-card-beside-gate`). The emulator only so far. |
 | `hello-memprobe` | Checks psx-rt's `memcpy`/`memset`/`memcmp` against reference loops for every size and alignment; prints `MEMPROBE PASS` or `FAIL`. |
 | `hello-asmprobe` | Differential test and cycle benchmark for the the console's tagged-stream link loop (`psx-gpu`) and the hand-scheduled `clip_lanes8_plane` kernel (`psx-math`): bit-identical against their portable definitions on random and edge inputs, then timed; prints `ASMPROBE PASS` or `FAIL` and `BENCH` lines. |
 | `hello-pack` | `psx_pack::cd` smoke test: streams raw and compressed WORLD.PAK chunks off the disc and checks them. |
