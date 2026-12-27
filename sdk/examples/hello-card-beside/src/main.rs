@@ -3,7 +3,8 @@
 //! port 1, moved beside a program that keeps drawing, against the blocking path.
 //!
 //! Every picture draws, then gives the card one `FrameTransfer::pump` of at most
-//! [`BUDGET`] clocks and one `CardJob::step_beside`. Three operations run that
+//! [`BUDGET`] clocks and one `CardJob::step_beside`. The save is planned with
+//! `CardJob::plan_write`, [`PLAN_BUDGET`] units a picture. Three operations run that
 //! way:
 //!
 //! 1. a verified save of [`PAYLOAD`] bytes under [`NAME`];
@@ -36,7 +37,7 @@ use psx_gpu::Gpu;
 use psx_io::timers::{self, Timer};
 use psx_mc::{
     queue_frames, Block, Card, CardJob, ControllerPort, FrameTransfer, HardwareCard, Progress,
-    Result, Slot, Staged, Step, CARD_SIZE, FRAME_SIZE,
+    Result, Slot, Step, CARD_SIZE, FRAME_SIZE,
 };
 use psx_rt::{interrupts, tty};
 
@@ -46,6 +47,9 @@ const TITLE: &str = "CARD BESIDE";
 const PAYLOAD: usize = 9_500;
 /// System clocks the card may take from one picture: about 20 lines.
 const BUDGET: u16 = 43_000;
+/// Units of the save's plan (a directory entry looked at, or a frame queued)
+/// a picture: `CardJob::plan_write`.
+const PLAN_BUDGET: u32 = 12;
 /// Frames read beside the program: the directory and the two blocks of the save.
 const READ_FRAMES: usize = 3 * 64;
 /// Pictures an operation may take before it counts as stuck.
@@ -161,10 +165,9 @@ fn run_job(
     port: &mut ControllerPort,
     io: &mut FrameTransfer,
     job: &mut Job,
-    plan: impl FnOnce(&mut Card<Staged<'_, { queue_frames(PAYLOAD) }>>) -> Result<()>,
+    mut plan: impl FnMut(&mut Job) -> Result<bool>,
     cost: &mut Cost,
 ) -> bool {
-    let mut plan = Some(plan);
     job.begin();
     loop {
         screen.draw();
@@ -174,7 +177,7 @@ fn run_job(
             io.pump(port, now, BUDGET);
             match job.step_beside(io, now, true) {
                 Ok(Step::NeedsPlan) => {
-                    if let Err(_e) = job.plan(plan.take().unwrap()) {
+                    if plan(job).is_err() {
                         outcome = Some(false);
                     }
                     return true;
@@ -256,7 +259,7 @@ fn main() {
         &mut port,
         &mut io,
         job,
-        |c| c.write(NAME, TITLE, data),
+        |job| job.plan_write(NAME, TITLE, data, PLAN_BUDGET),
         &mut cost,
     );
     cost.print("SAVE", saved);
@@ -313,7 +316,7 @@ fn main() {
         &mut port,
         &mut io,
         job,
-        |c| c.delete(NAME),
+        |job| job.plan(|c| c.delete(NAME)).map(|()| true),
         &mut cost,
     );
     cost.print("DELETE", deleted);

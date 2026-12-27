@@ -550,7 +550,10 @@ fn std_vec(len: usize) -> [u8; 70_000] {
 #[test]
 fn the_idle_job_is_all_zero_bytes_so_a_static_one_lives_in_bss() {
     // No padding: the size is exactly the fields, so every byte is defined.
-    const SIZE: usize = 4 * 4 + 4 + 7 * 4 + DIR_FRAMES * FRAME_SIZE + 7 * FRAME_SIZE;
+    // The phase, cursor, wait and settle words, the stepped writer (seven
+    // words, the container header and the allocation list), then the stage.
+    const WRITER: usize = 7 * 4 + 16 + 16;
+    const SIZE: usize = 4 * 4 + WRITER + 4 + 7 * 4 + DIR_FRAMES * FRAME_SIZE + 7 * FRAME_SIZE;
     assert_eq!(core::mem::size_of::<CardJob<7>>(), SIZE);
     let job = CardJob::<7>::new();
     // SAFETY: the job is `repr(C)` with no padding, fully initialised.
@@ -630,4 +633,107 @@ fn a_card_that_stops_answering_ends_a_job_beside_the_program_with_its_error() {
     assert_eq!(result, Err(Error::Protocol));
     assert!(!job.is_busy());
     assert_eq!(io.progress(), crate::Progress::Idle);
+}
+
+/// [`run`], with the save planned by [`CardJob::plan_write`] at `budget`, and
+/// the most frames one call queued.
+fn run_stepped<const N: usize>(
+    job: &mut CardJob<N>,
+    dev: &mut Logged,
+    data: &[u8],
+    budget: u32,
+) -> Result<usize> {
+    let mut now = 0u32;
+    let mut most = 0;
+    job.begin();
+    for _ in 0..50_000 {
+        dev.now = now;
+        match job.step(dev, now)? {
+            Step::NeedsPlan => {
+                let before = job.stage.len as usize;
+                job.plan_write(NAME, "T", data, budget)?;
+                most = most.max(job.stage.len as usize - before);
+            }
+            Step::Done => return Ok(most),
+            _ => {}
+        }
+        now = now.wrapping_add(1);
+    }
+    panic!("the job never finished");
+}
+
+#[test]
+fn a_save_planned_a_few_frames_at_a_time_leaves_the_card_as_the_blocking_call_does() {
+    let other: &[u8] = b"another game's save";
+    // The saves already on the card, and the length of the new one.
+    type Case<'a> = (&'a [(&'a str, &'a [u8])], usize);
+    let cases: [Case<'_>; 5] = [
+        (&[], 9_500),
+        (&[(NAME, &[0x11; 9_000])], 9_500),
+        (&[(OTHER, other), (NAME, &[0x33; 20_000])], 112),
+        (&[(OTHER, other)], 23_000),
+        (&[(NAME, &[0x44; 100])], 0),
+    ];
+    for (saves, len) in cases {
+        let base = formatted_with(saves);
+        let data = std_vec(len);
+        let data = &data[..len];
+        let mut blocking = Card::new(Heap::from_image(&base));
+        blocking.write(NAME, "T", data).unwrap();
+        let mut reference = Card::new(Heap::from_image(&base));
+        reference.reference_write(NAME, "T", data).unwrap();
+        let blocking = blocking.into_inner();
+        assert!(blocking.image() == reference.into_inner().image(), "{len}");
+        for budget in [0, 1, 2, 3, 7, 64, u32::MAX] {
+            let mut dev = Logged::on(&base);
+            let mut job = Box::new(CardJob::<{ queue_frames(23_000) }>::new());
+            let most = run_stepped(&mut job, &mut dev, data, budget).unwrap();
+            assert!(dev.inner.image() == blocking.image(), "{len} at {budget}");
+            if budget < 64 {
+                // The title and icon frames go together.
+                assert!(most <= budget.max(2) as usize, "{len} at {budget}: {most}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stepped_plan_that_cannot_fit_is_refused_with_the_card_untouched() {
+    let base = formatted_with(&[(OTHER, &[0x55; 100_000])]);
+    let data = std_vec(30_000);
+    let mut dev = Logged::on(&base);
+    let mut job = Box::new(CardJob::<{ queue_frames(30_000) }>::new());
+    assert_eq!(
+        run_stepped(&mut job, &mut dev, &data[..30_000], 3),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(dev.writes(), 0);
+    assert!(!job.is_busy());
+}
+
+#[test]
+fn a_stepped_plan_given_another_payload_length_fails_and_sends_nothing() {
+    let base = formatted_with(&[]);
+    let data = std_vec(9_500);
+    let mut dev = Logged::on(&base);
+    let mut job = Box::new(CardJob::<{ queue_frames(9_500) }>::new());
+    job.begin();
+    let mut now = 0;
+    while job.step(&mut dev, now).unwrap() != Step::NeedsPlan {
+        now += 1;
+    }
+    assert_eq!(job.plan_write(NAME, "T", &data[..9_500], 1), Ok(false));
+    assert_eq!(
+        job.plan_write(NAME, "T", &data[..9_000], 1),
+        Err(Error::Protocol)
+    );
+    assert!(!job.is_busy());
+    assert_eq!(dev.writes(), 0);
+}
+
+#[test]
+fn a_stepped_plan_out_of_order_changes_nothing() {
+    let mut job = CardJob::<4>::new();
+    assert_eq!(job.plan_write(NAME, "T", b"x", 8), Err(Error::Protocol));
+    assert!(!job.is_busy());
 }

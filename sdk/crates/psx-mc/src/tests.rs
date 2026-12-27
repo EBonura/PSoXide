@@ -697,3 +697,47 @@ fn the_borrowed_directory_forms_equal_the_card_forms() {
     }
     assert!(unformatted && damaged && clean);
 }
+
+/// `write` against the one-pass, byte-at-a-time writer it replaced, around
+/// every frame and block edge, onto a fresh card and over an older copy.
+#[test]
+fn write_sends_what_the_one_pass_writer_sent() {
+    extern crate std;
+    let mut data = std::vec![0u8; 3 * 8192];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i * 7 + 1) as u8;
+    }
+    // Container header 16 bytes, two title frames, 128-byte frames, 8 KiB blocks.
+    for len in [
+        0,
+        1,
+        111,
+        112,
+        113,
+        240,
+        7920,
+        7921,
+        7936,
+        16_112,
+        16_113,
+        3 * 8192,
+    ] {
+        for older in [None, Some(5_000usize)] {
+            let mut stepped = std::boxed::Box::new(fresh());
+            stepped.write(NAME2, "other", b"kept").unwrap();
+            if let Some(n) = older {
+                stepped.write(NAME, "T", &data[..n]).unwrap();
+            }
+            let mut reference =
+                std::boxed::Box::new(Card::new(RamCard::from_image(stepped.dev.image()).unwrap()));
+            stepped.write(NAME, "title", &data[..len]).unwrap();
+            reference
+                .reference_write(NAME, "title", &data[..len])
+                .unwrap();
+            assert!(
+                stepped.dev.image() == reference.dev.image(),
+                "{len} {older:?}"
+            );
+        }
+    }
+}
