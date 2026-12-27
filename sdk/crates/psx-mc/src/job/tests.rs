@@ -558,3 +558,76 @@ fn the_idle_job_is_all_zero_bytes_so_a_static_one_lives_in_bss() {
         unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&job).cast::<u8>(), SIZE) };
     assert!(bytes.iter().all(|&b| b == 0));
 }
+
+/// A whole verified save with every frame moved beside the program: the card
+/// ends byte for byte as the blocking call leaves it. Each picture services the
+/// transfer once a line, as a line interrupt would, then steps the job, which
+/// never gets the port.
+#[cfg(feature = "hw")]
+#[test]
+fn a_save_moved_beside_the_program_leaves_the_card_as_the_blocking_call_does() {
+    use crate::hardware::tests::{Behaviour, CardBus};
+    use crate::{FrameTransfer, Slot};
+    const LINE: u64 = 2_152;
+    const LINES: u64 = 262;
+
+    let old = [0x11u8; 9_000];
+    let new = [0x22u8; 9_500];
+    let base = formatted_with(&[(NAME, &old), (OTHER, b"another game's save")]);
+    let mut blocking = Card::new(Heap::from_image(&base));
+    blocking.write(NAME, "T", &new).unwrap();
+
+    let mut bus = CardBus::new(Behaviour::Normal);
+    bus.image.copy_from_slice(&base);
+    let mut io = FrameTransfer::new(Slot::One);
+    let mut job = CardJob::<{ queue_frames(9_500) }>::new();
+    job.begin();
+    let mut plan =
+        Some(|c: &mut Card<Staged<'_, { queue_frames(9_500) }>>| c.write(NAME, "T", &new));
+    let mut pictures = 0u32;
+    loop {
+        for _ in 0..LINES {
+            io.service(&mut bus, pictures);
+            bus.now += LINE;
+        }
+        match job.step_beside(&mut io, pictures, true).unwrap() {
+            Step::NeedsPlan => job.plan(plan.take().unwrap()).unwrap(),
+            Step::Done => break,
+            _ => {}
+        }
+        pictures += 1;
+        assert!(pictures < 20_000, "the save never finished");
+    }
+    assert!(bus.image[..] == blocking.into_inner().image()[..]);
+    assert!(!job.is_busy() && !io.is_running());
+}
+
+/// A card pulled mid-save: the transfer's error ends the job like the blocking
+/// device's would, and the transfer is free for the next operation.
+#[cfg(feature = "hw")]
+#[test]
+fn a_card_that_stops_answering_ends_a_job_beside_the_program_with_its_error() {
+    use crate::hardware::tests::{Behaviour, CardBus};
+    use crate::{FrameTransfer, Slot};
+    let base = formatted_with(&[]);
+    let mut bus = CardBus::new(Behaviour::Normal);
+    bus.image.copy_from_slice(&base);
+    bus.drop_ack_at = Some(40);
+    let mut io = FrameTransfer::new(Slot::One);
+    let mut job = CardJob::<4>::new();
+    job.begin();
+    let mut result = Ok(Step::Idle);
+    for picture in 0..10_000u32 {
+        for _ in 0..262 {
+            io.service(&mut bus, picture);
+            bus.now += 2_152;
+        }
+        result = job.step_beside(&mut io, picture, false);
+        if result.is_err() {
+            break;
+        }
+    }
+    assert_eq!(result, Err(Error::Protocol));
+    assert!(!job.is_busy());
+    assert_eq!(io.progress(), crate::Progress::Idle);
+}

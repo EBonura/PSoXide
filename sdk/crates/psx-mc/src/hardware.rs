@@ -85,7 +85,7 @@ pub struct TransportTrace {
 }
 
 impl TransportTrace {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             exchanges: 0,
             acknowledgements: 0,
@@ -461,4 +461,4 @@ impl<P: BorrowMut<ControllerPort>> Block for HardwareCard<P> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

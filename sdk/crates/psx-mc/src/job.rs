@@ -27,6 +27,11 @@
 //! last. A card pulled between steps is in the same state it would be in if it
 //! had been pulled during the blocking call.
 //!
+//! Each card transaction inside a step is still the blocking 140-byte
+//! exchange. [`step_beside`](CardJob::step_beside) runs the same phases on a
+//! [`FrameTransfer`] instead, which moves the bytes beside
+//! the program; the step itself then never waits.
+//!
 //! The job does not own the port. Each [`step`](CardJob::step) is handed the
 //! device for that call alone, so a game keeps polling its pads between steps:
 //!
@@ -45,6 +50,9 @@
 
 use crate::fs::blocks_for;
 use crate::{Block, Card, Error, Result, CONTAINER_LEN, FRAME_COUNT, FRAME_SIZE};
+#[cfg(feature = "hw")]
+use crate::{FrameTransfer, Progress};
+use core::task::Poll;
 
 /// Directory frames a job reads before it plans: the `MC` header and the
 /// fifteen entries.
@@ -78,7 +86,9 @@ pub const fn queue_frames(payload_len: usize) -> usize {
 pub enum Step {
     /// No operation is in progress ([`CardJob::begin`] starts one).
     Idle,
-    /// The card is committing its last write; the port was not touched.
+    /// The card is committing its last write, or (with
+    /// [`CardJob::step_beside`]) a frame is still on its way; the port was not
+    /// touched.
     Waiting,
     /// One directory frame was read, or a committed frame was verified.
     Probing,
@@ -265,6 +275,42 @@ impl<const N: usize> CardJob<N> {
     }
 
     fn advance<B: Block, const VERIFY: bool>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
+        self.drive::<VERIFY>(now, &mut Blocking(dev))
+    }
+
+    /// Advance with the card transfers running beside the program on `io`,
+    /// which the program services meanwhile ([`FrameTransfer::service`] from a
+    /// line interrupt, or [`FrameTransfer::pump`]). This call never touches the
+    /// port and never waits: it starts the next frame when `io` is free and
+    /// collects it once `io` has finished, so the same operation as
+    /// [`step_verified`](Self::step_verified) (or [`step`](Self::step), without
+    /// `verify`) costs a picture only the filesystem's own work.
+    ///
+    /// While a frame is on its way the step is [`Step::Waiting`], as during the
+    /// commit wait. `io` must not be used for anything else while the job is
+    /// busy; a result on it that the job did not ask for fails the job with
+    /// [`Error::Protocol`].
+    ///
+    /// # Errors
+    /// As [`step_verified`](Self::step_verified), with the errors of
+    /// [`FrameTransfer::take_read`] and [`FrameTransfer::take_write`].
+    #[cfg(feature = "hw")]
+    pub fn step_beside(
+        &mut self,
+        mut io: &mut FrameTransfer,
+        now: u32,
+        verify: bool,
+    ) -> Result<Step> {
+        if verify {
+            self.drive::<true>(now, &mut io)
+        } else {
+            self.drive::<false>(now, &mut io)
+        }
+    }
+
+    /// The job's one state machine. A pending move changes nothing and is
+    /// asked again by the next call.
+    fn drive<const VERIFY: bool>(&mut self, now: u32, io: &mut impl Mover) -> Result<Step> {
         match self.phase {
             Phase::Idle => return Ok(Step::Idle),
             Phase::NeedsPlan => return Ok(Step::NeedsPlan),
@@ -274,7 +320,10 @@ impl<const N: usize> CardJob<N> {
         match self.phase {
             Phase::Probe => {
                 let n = self.cursor as usize;
-                if let Err(e) = dev.read_frame(n as u16, &mut self.stage.dir[n]) {
+                let Poll::Ready(result) = io.read(n as u16, &mut self.stage.dir[n]) else {
+                    return Ok(Step::Waiting);
+                };
+                if let Err(e) = result {
                     self.abort();
                     return Err(e);
                 }
@@ -287,12 +336,16 @@ impl<const N: usize> CardJob<N> {
             }
             Phase::Write => {
                 let i = self.cursor as usize;
-                let sent =
-                    dev.write_frame_unsettled(self.stage.frame[i] as u16, &self.stage.data[i]);
+                let Poll::Ready(sent) = io.write(self.stage.frame[i] as u16, &self.stage.data[i])
+                else {
+                    return Ok(Step::Waiting);
+                };
                 if let Err(e) = sent {
                     self.abort();
                     return Err(e);
                 }
+                // The commit starts when the transfer ends, which for a frame sent
+                // beside the program is no earlier than this call.
                 self.ready_at = now.wrapping_add(self.settle_vblanks());
                 if VERIFY {
                     self.phase = Phase::Verify;
@@ -306,7 +359,10 @@ impl<const N: usize> CardJob<N> {
             Phase::Verify => {
                 let i = self.cursor as usize;
                 let mut bytes = [0; FRAME_SIZE];
-                if let Err(e) = dev.read_frame(self.stage.frame[i] as u16, &mut bytes) {
+                let Poll::Ready(result) = io.read(self.stage.frame[i] as u16, &mut bytes) else {
+                    return Ok(Step::Waiting);
+                };
+                if let Err(e) = result {
                     self.abort();
                     return Err(e);
                 }
@@ -367,6 +423,55 @@ impl<const N: usize> CardJob<N> {
                 Err(e)
             }
         }
+    }
+}
+
+/// How a job moves a frame: at once, or started now and collected later.
+trait Mover {
+    /// Read `frame` into `out`, or say it is still on its way.
+    fn read(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Poll<Result<()>>;
+    /// Write `data` to `frame` without the commit wait, or say it is still on
+    /// its way.
+    fn write(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Poll<Result<()>>;
+}
+
+/// A device that answers every request in the call.
+struct Blocking<'a, B>(&'a mut B);
+
+impl<B: Block> Mover for Blocking<'_, B> {
+    fn read(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        Poll::Ready(self.0.read_frame(frame, out))
+    }
+    fn write(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        Poll::Ready(self.0.write_frame_unsettled(frame, data))
+    }
+}
+
+/// A transfer beside the program: started when it is free, pending while it
+/// runs, taken once it has ended.
+#[cfg(feature = "hw")]
+impl Mover for &mut FrameTransfer {
+    fn read(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        match self.progress() {
+            Progress::Idle => started(self.start_read(frame)),
+            Progress::Running => Poll::Pending,
+            Progress::Finished => Poll::Ready(self.take_read(frame, out)),
+        }
+    }
+    fn write(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        match self.progress() {
+            Progress::Idle => started(self.start_write(frame, data)),
+            Progress::Running => Poll::Pending,
+            Progress::Finished => Poll::Ready(self.take_write(frame)),
+        }
+    }
+}
+
+#[cfg(feature = "hw")]
+fn started(result: Result<()>) -> Poll<Result<()>> {
+    match result {
+        Ok(()) => Poll::Pending,
+        Err(e) => Poll::Ready(Err(e)),
     }
 }
 

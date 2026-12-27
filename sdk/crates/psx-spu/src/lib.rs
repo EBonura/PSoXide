@@ -192,11 +192,144 @@ impl Spu {
         upload_adpcm_with(&mut self.0, dest, bytes)
     }
 
+    /// Start an upload and return at once: the DMA channel moves the samples
+    /// while the program goes on. For sound that arrives during play, where
+    /// [`upload_adpcm`](Self::upload_adpcm) would hold a frame for about 33
+    /// clocks a halfword (2 KiB is some 16 scanlines on a console).
+    ///
+    /// The [`Upload`] owns the driver until it is finished, so nothing else can
+    /// upload or start a reverb over it. Voices, volumes and the CD input may
+    /// be changed meanwhile. Ask [`Upload::is_done`] once a frame, then call
+    /// [`Upload::finish`] to get the driver back; the samples may be played
+    /// after that, not before.
+    ///
+    /// ```text
+    /// // SAFETY: `BANK` is static and nothing writes to it.
+    /// let mut upload = unsafe { spu.begin_upload(SpuAddr::new(0x1010), BANK.as_bytes()) };
+    /// // ... every frame:
+    /// if upload.is_done() {
+    ///     let (spu, landed) = upload.finish();
+    /// }
+    /// ```
+    ///
+    /// What it costs the program: hardware test 3.2 timed short pieces of code
+    /// beside a 1 KB sound DMA on a console (records `0x1C00` to `0x1C2D`); their
+    /// middle values match the emulator's, the slowest are about 60 clocks
+    /// longer. An instruction-cache flush (`psx_rt::cache`, which an overlay or
+    /// code install runs) waits for every DMA channel to go idle, this one
+    /// included, so don't flush while an upload is on its way: the flush would
+    /// stall until the samples have landed.
+    ///
+    /// The whole of `bytes` goes as one transfer. It takes the DMA path only,
+    /// so the source must be word-aligned (`psx_sfx::include_psau!`,
+    /// [`WordAligned`]).
+    ///
+    /// # Safety
+    /// `bytes` must stay readable and unchanged until [`Upload::finish`] has
+    /// returned: the channel reads it behind the program's back, and the borrow
+    /// ends when this function returns. Dropping the [`Upload`] stops nothing.
+    ///
+    /// # Panics
+    /// If `bytes` is empty, not word-aligned or not a whole number of 16-byte
+    /// ADPCM blocks, is longer than sound RAM, or if `dest` overlaps the
+    /// silence block at 0x1000.
+    pub unsafe fn begin_upload(self, dest: SpuAddr, bytes: &[u8]) -> Upload {
+        assert!(
+            !bytes.is_empty()
+                && bytes.len().is_multiple_of(16)
+                && bytes.len() <= SPU_RAM_BYTES as usize
+                && (bytes.as_ptr() as usize).is_multiple_of(4),
+            "begin_upload: whole word-aligned ADPCM blocks only",
+        );
+        assert_above_silence_block(dest);
+        let words = (bytes.len() / 4) as u32;
+        let (block, count) = dma_blocks(words);
+        let _ = begin_dma_write(dest);
+        enable_dma_channel();
+        // SAFETY: `block * count` is exactly the slice, which the caller keeps until the
+        // transfer is over. `self` owns the channel, and every transfer before this one was
+        // waited out, so it is idle.
+        unsafe { start_dma_words(bytes.as_ptr().cast(), block, count) };
+        Upload {
+            spu: self,
+            dest,
+            words,
+            began: vblanks(),
+        }
+    }
+
     /// Give the DMA token back.
     #[inline(always)]
     pub fn release(self) -> SpuDma {
         self.0
     }
+}
+
+/// An upload on its way into sound RAM, from [`Spu::begin_upload`]. It holds the
+/// driver until [`finish`](Self::finish).
+#[derive(Debug)]
+#[must_use = "only `finish` gives the driver back and says whether the samples landed"]
+pub struct Upload {
+    spu: Spu,
+    dest: SpuAddr,
+    words: u32,
+    /// The VBlank count when it was started.
+    began: u32,
+}
+
+impl Upload {
+    /// Whether the channel has handed everything over. Two register reads; it
+    /// never waits.
+    ///
+    /// It stays `false` for a wedged channel. A program that wants to give up
+    /// calls [`finish`](Self::finish), whose wait is bounded.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        !dma_busy() && read_reg16(SPUSTAT) & spustat_bits::TRANSFER_BUSY == 0
+    }
+
+    /// End the upload and get the driver back. May be called at any time: what
+    /// is still on its way is waited for, up to the same budget as
+    /// [`Spu::upload_adpcm`]'s.
+    ///
+    /// The SPU goes on writing for a moment after the channel is done, and that
+    /// moment is waited out too, unless enough VBlanks have gone by since the
+    /// start that it must be long over. So a program that finishes an upload
+    /// the frame after it began does not wait at all at 30 frames a second.
+    ///
+    /// # Errors
+    /// [`TransferTimeout`] when the channel did not finish inside its budget.
+    /// How much landed is not known, so `landed_bytes` is 0. It is on record in
+    /// [`first_upload_fault`] like every other timeout.
+    pub fn finish(self) -> (Spu, Result<(), TransferTimeout>) {
+        let long_over =
+            self.is_done() && vblanks().wrapping_sub(self.began) >= vblanks_to_land(self.words);
+        let mut result = Ok(());
+        if !long_over {
+            if !finish_dma(self.words) {
+                result = Err(TransferTimeout { landed_bytes: 0 });
+            }
+            wait_transfer_idle();
+        }
+        // Read again, not restored from the start: the CD input or the reverb may have been
+        // switched while the samples were on their way.
+        let control = read_reg16(SPUCNT);
+        write_reg16(SPUCNT, control & !spucnt_bits::TRANSFER_MODE_MASK);
+        if let Err(timeout) = result {
+            note_timeout(self.dest, timeout);
+        }
+        (self.spu, result)
+    }
+}
+
+/// VBlanks after which an upload of `words` words begun in the background has
+/// certainly landed, if its channel reads idle: one for the edge that may have
+/// come right after the start, and whole fields for twice the console's
+/// transfer time.
+const fn vblanks_to_land(words: u32) -> u32 {
+    /// Fewer clocks than an NTSC field has (about 564,000).
+    const FIELD_CLOCKS: u32 = 560_000;
+    2 + words * psx_io::dma::SPU_CLOCKS_PER_WORD * 2 / FIELD_CLOCKS
 }
 
 /// A token for a deprecated forwarder that never took one.
@@ -926,8 +1059,15 @@ pub fn set_irq_address(address: SpuAddr) {
 }
 
 /// Enable or disable the SPU's address IRQ without changing other controls.
-/// Disabling clears the SPU latch. Acknowledging the CPU interrupt controller
-/// remains the caller's responsibility, so ISR and polled users can differ.
+/// Acknowledging the CPU interrupt controller remains the caller's
+/// responsibility, so ISR and polled users can differ.
+///
+/// Disabling and enabling again at once is **not** an acknowledge on a console:
+/// use [`acknowledge_irq`]. Hardware test 3.2 found SPUSTAT's flag still set
+/// right after the enable bit was cleared (record `0xA2E`), and a ring test
+/// that acknowledged with `enable_irq(false); enable_irq(true)` saw all 61 of
+/// its interrupts at once (`0x1AE0`, `0x1AE1`), where the emulator spaced them
+/// 2,535 lines apart.
 pub fn enable_irq(enabled: bool) {
     let control = read_reg16(SPUCNT);
     write_reg16(
@@ -943,6 +1083,58 @@ pub fn enable_irq(enabled: bool) {
 /// Whether the SPU's address IRQ latch is set.
 pub fn is_irq_pending() -> bool {
     read_reg16(SPUSTAT) & spustat_bits::IRQ_FLAG != 0
+}
+
+/// SPUSTAT reads [`acknowledge_irq`] and [`try_rearm_irq`] give the flag to
+/// drop. Short, because a handler calls them: a flag that has not dropped by
+/// then is left for the next try with the IRQ off, never waited for.
+pub const IRQ_ACK_READS: u32 = 256;
+
+/// Acknowledge the SPU's address IRQ and arm it again for `next`, in an order
+/// that works on a console:
+///
+/// 1. clear the enable bit (the acknowledge);
+/// 2. move the IRQ address to `next`, away from the block the voice that hit it
+///    may still be reading, which would raise it again at once;
+/// 3. read SPUSTAT until the flag reads clear, at most [`IRQ_ACK_READS`] times;
+/// 4. only then set the enable bit again.
+///
+/// `true` when it is armed for `next`. `false` when the flag still read set:
+/// the IRQ is left **off**, so it cannot fire over and over, and
+/// [`try_rearm_irq`] arms it later (next frame, say) once the flag has
+/// dropped. Acknowledge the CPU's `I_STAT` bit 9 after this returns, so an
+/// edge raised before the address moved is not left pending.
+///
+/// Why: hardware test 3.2 (records `0xA2E`, `0x1AE0`, `0x1AE1`). After the
+/// enable bit was cleared SPUSTAT's flag still read set, and a handler that
+/// disabled and enabled back to back with the voice still on the address took
+/// 61 interrupts at once on the console, one per 2,535 lines in the emulator.
+/// Whether the flag only drops late or the voice raises it again is not known
+/// yet; this order covers both. Proven in host tests and the emulator only, not
+/// on a console.
+#[must_use = "`false` means the IRQ was left off; call `try_rearm_irq` later"]
+pub fn acknowledge_irq(next: SpuAddr) -> bool {
+    let control = read_reg16(SPUCNT) & !spucnt_bits::IRQ_ENABLE;
+    write_reg16(SPUCNT, control);
+    write_reg16(IRQ_ADDR, next.register_value());
+    try_rearm_irq()
+}
+
+/// Arm the SPU's address IRQ (at the address already set) if its flag reads
+/// clear within [`IRQ_ACK_READS`] SPUSTAT reads; `false` leaves it off. For a
+/// [`acknowledge_irq`] that returned `false`.
+#[must_use = "`false` means the IRQ is still off"]
+pub fn try_rearm_irq() -> bool {
+    for _ in 0..IRQ_ACK_READS {
+        if read_reg16(SPUSTAT) & spustat_bits::IRQ_FLAG == 0 {
+            // Read again, not kept from before: a voice or the CD input may
+            // have been switched meanwhile.
+            let control = read_reg16(SPUCNT);
+            write_reg16(SPUCNT, control | spucnt_bits::IRQ_ENABLE);
+            return true;
+        }
+    }
+    false
 }
 
 // ======================================================================
@@ -1223,6 +1415,11 @@ fn upload_adpcm_with(dma: &mut SpuDma, dest: SpuAddr, bytes: &[u8]) -> Result<()
         bytes.len().is_multiple_of(2),
         "upload_adpcm: byte slice must be a multiple of 2",
     );
+    assert_above_silence_block(dest);
+    upload_adpcm_unguarded(dma, dest, bytes)
+}
+
+fn assert_above_silence_block(dest: SpuAddr) {
     // The silent block every one-shot's repeat address points at lives at
     // 0x1000, so a bank laid over it takes away the only thing stopping a
     // finished voice wandering into other samples -- and does it silently,
@@ -1233,7 +1430,6 @@ fn upload_adpcm_with(dma: &mut SpuDma, dest: SpuAddr, bytes: &[u8]) -> Result<()
         dest.byte_offset() >= SILENCE_BLOCK.byte_offset() + SILENCE_BLOCK_BYTES.len() as u32,
         "upload_adpcm: destination overlaps the SPU silence block at 0x1000",
     );
-    upload_adpcm_unguarded(dma, dest, bytes)
 }
 
 // The upload without the silence-block guard, for `Spu::new` writing
@@ -1276,6 +1472,10 @@ fn dma_blocks(words: u32) -> (u32, u32) {
 // once in the image.
 
 /// Bytes the DMA path sends per channel start, each waited out on its own.
+///
+/// Hardware test 3.2 measured both paths on a console with WipEout's bank: the
+/// old single transfer behind a fixed wait landed 347 of 460 KB (row 0x9B2),
+/// this one all 459 of 459 (0x9B4).
 ///
 /// One transfer per upload used to be one wait for the whole upload, and that
 /// wait's fixed budget ran out on a console at about 338 KB: WipEout's 470 KB
@@ -1493,6 +1693,71 @@ fn send_dma_words(_dma: &mut SpuDma, source: &[u32], block_size: u32, _blocks: u
     mock::dma(source.len() as u32, block_size)
 }
 
+/// Start the open session's channel on `block * count` words at `source` and
+/// return at once.
+///
+/// # Safety
+/// As [`psx_io::dma::start`]: the words stay readable until the channel is
+/// done, and it is idle now.
+#[cfg(not(test))]
+unsafe fn start_dma_words(source: *const u32, block: u32, count: u32) {
+    use psx_hw::dma as reg;
+    // SAFETY: passed on to the caller. The control word is `SpuDma::write_counted`'s.
+    unsafe {
+        psx_io::dma::start(
+            psx_io::dma::Channel::Spu,
+            psx_io::dma::Transfer {
+                address: source as u32,
+                size: psx_io::dma::size_blocks(block as u16, count as u16),
+                control: reg::CHCR_TO_DEVICE | reg::CHCR_SYNC_BLOCK | reg::CHCR_START,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+unsafe fn start_dma_words(_source: *const u32, block: u32, count: u32) {
+    mock::start(block * count, block);
+}
+
+/// Whether the SPU's channel is still moving words.
+#[cfg(not(test))]
+fn dma_busy() -> bool {
+    psx_io::dma::is_busy(psx_io::dma::Channel::Spu)
+}
+
+#[cfg(test)]
+fn dma_busy() -> bool {
+    mock::dma_busy()
+}
+
+/// Wait for a transfer of `words` words that [`start_dma_words`] began.
+/// `false` when the wait ran out and the channel was aborted.
+#[cfg(not(test))]
+fn finish_dma(words: u32) -> bool {
+    psx_io::dma::wait_or_abort(
+        psx_io::dma::Channel::Spu,
+        psx_io::dma::spu_wait_spins(words),
+    )
+}
+
+#[cfg(test)]
+fn finish_dma(_words: u32) -> bool {
+    mock::finish()
+}
+
+/// The VBlank count, which [`Upload::finish`] tells the time by. It stands
+/// still in a program without the VBlank handler, which then always waits.
+#[cfg(not(test))]
+fn vblanks() -> u32 {
+    psx_rt::interrupts::vblank_count()
+}
+
+#[cfg(test)]
+fn vblanks() -> u32 {
+    mock::vblanks()
+}
+
 /// Finish a session: the channel is done handing bytes over but the SPU is
 /// still writing them into sound RAM, so wait for it, then return to Stop
 /// transfer mode (`spucnt` from [`begin_dma_write`]).
@@ -1529,10 +1794,12 @@ const MANUAL_BURST_SPINS: u32 = psx_io::dma::spu_wait_spins(MANUAL_BURST_HALFWOR
 /// upload with [`TransferTimeout`], as the DMA path does; `landed_bytes` counts
 /// the bursts that drained before it.
 ///
-/// Unproven on hardware: that the console keeps the halfwords pushed in Stop and
-/// carries the transfer address across bursts rests on PSX-SPX until
-/// hardware-test rows 0x9BB and 0x9BC (v2.25) run. The fallback only; sample data
-/// is meant to be word-aligned (`psx_sfx::include_psau!`) and go by DMA.
+/// Measured on a console (hardware test 3.2, 27 December 2026): this path
+/// landed all 73,136 bytes of a source two bytes off word alignment (rows
+/// 0x9BB, 0x9BC: no byte differs), where the old unpaced push got 41,155 of them
+/// wrong from the first byte on (0x9B9, 0x9BA); the emulator lands both. Still
+/// the fallback only; sample data is meant to be word-aligned
+/// (`psx_sfx::include_psau!`) and go by DMA.
 #[inline(never)]
 fn upload_adpcm_pio(dest: SpuAddr, bytes: &[u8]) -> Result<(), TransferTimeout> {
     let stop = read_reg16(SPUCNT) & !spucnt_bits::TRANSFER_MODE_MASK;
@@ -1599,6 +1866,10 @@ mod mock {
         Write(u32, u16),
         /// A DMA channel 4 transfer of `(words, block size in words)`.
         Dma(u32, u32),
+        /// A transfer of `(words, block size)` started and not waited for.
+        Start(u32, u32),
+        /// The wait for a started transfer.
+        Finish,
     }
 
     struct Spu {
@@ -1606,10 +1877,24 @@ mod mock {
         log: Vec<Event>,
         fail_at: Option<usize>,
         busy_stuck: bool,
+        /// A started transfer is still on its way.
+        moving: bool,
+        wedged: bool,
+        vblanks: u32,
+        status_reads: u32,
+        /// The SPU IRQ flag (SPUSTAT bit 6).
+        irq_flag: bool,
+        /// SPUSTAT reads the flag stays up after the enable bit is cleared;
+        /// `u32::MAX` keeps it up for good.
+        irq_clear_lag: u32,
+        irq_lag_left: u32,
+        /// Where a voice is reading, which raises the flag whenever the IRQ
+        /// is enabled with its address there.
+        voice_at: Option<u16>,
     }
 
     std::thread_local! {
-        static SPU: RefCell<Spu> = const { RefCell::new(Spu { regs: [0; 0x200], log: Vec::new(), fail_at: None, busy_stuck: false }) };
+        static SPU: RefCell<Spu> = const { RefCell::new(Spu { regs: [0; 0x200], log: Vec::new(), fail_at: None, busy_stuck: false, moving: false, wedged: false, vblanks: 0, status_reads: 0, irq_flag: false, irq_clear_lag: 0, irq_lag_left: 0, voice_at: None }) };
     }
 
     fn slot(addr: u32) -> usize {
@@ -1620,12 +1905,38 @@ mod mock {
         SPU.with_borrow_mut(|s| {
             s.regs[slot(addr)] = value;
             s.log.push(Event::Write(addr, value));
+            if addr == psx_hw::spu::SPUCNT {
+                if value & psx_hw::spu::control::IRQ_ENABLE == 0 {
+                    s.irq_lag_left = s.irq_clear_lag;
+                } else if s.voice_at == Some(s.regs[slot(psx_hw::spu::IRQ_ADDR)]) {
+                    s.irq_flag = true;
+                }
+            }
         });
     }
 
+    /// The IRQ flag is up, and stays up for `lag` SPUSTAT reads after the
+    /// enable bit is cleared (`u32::MAX`: for good).
+    pub fn raise_irq(lag: u32) {
+        SPU.with_borrow_mut(|s| {
+            s.irq_flag = true;
+            s.irq_clear_lag = lag;
+        });
+    }
+
+    /// A voice reads the block at this IRQ address value from now on.
+    pub fn voice_at(address: Option<u16>) {
+        SPU.with_borrow_mut(|s| s.voice_at = address);
+    }
+
+    pub fn irq_flag() -> bool {
+        SPU.with_borrow(|s| s.irq_flag)
+    }
+
     pub fn read(addr: u32) -> u16 {
-        SPU.with_borrow(|s| {
+        SPU.with_borrow_mut(|s| {
             if addr == psx_hw::spu::SPUSTAT {
+                s.status_reads += 1;
                 // The applied mode follows SPUCNT at once; the transfer-busy
                 // flag is clear unless a test made it stick.
                 let busy = if s.busy_stuck {
@@ -1633,7 +1944,20 @@ mod mock {
                 } else {
                     0
                 };
-                (s.regs[slot(psx_hw::spu::SPUCNT)] & psx_hw::spu::status::MODE_MASK) | busy
+                let control = s.regs[slot(psx_hw::spu::SPUCNT)];
+                if s.irq_flag && control & psx_hw::spu::control::IRQ_ENABLE == 0 {
+                    if s.irq_lag_left == 0 {
+                        s.irq_flag = false;
+                    } else if s.irq_lag_left != u32::MAX {
+                        s.irq_lag_left -= 1;
+                    }
+                }
+                let flag = if s.irq_flag {
+                    psx_hw::spu::status::IRQ_FLAG
+                } else {
+                    0
+                };
+                (control & psx_hw::spu::status::MODE_MASK) | busy | flag
             } else {
                 s.regs[slot(addr)]
             }
@@ -1653,6 +1977,48 @@ mod mock {
         })
     }
 
+    pub fn start(words: u32, block_size: u32) {
+        SPU.with_borrow_mut(|s| {
+            assert!(!s.moving, "a transfer was started over another");
+            s.moving = true;
+            s.log.push(Event::Start(words, block_size));
+        });
+    }
+
+    pub fn dma_busy() -> bool {
+        SPU.with_borrow(|s| s.moving)
+    }
+
+    pub fn finish() -> bool {
+        SPU.with_borrow_mut(|s| {
+            s.log.push(Event::Finish);
+            s.moving = false;
+            !s.wedged
+        })
+    }
+
+    pub fn vblanks() -> u32 {
+        SPU.with_borrow(|s| s.vblanks)
+    }
+
+    /// Let `vblanks` go by; the started transfer lands meanwhile.
+    pub fn lands_after(vblanks: u32) {
+        SPU.with_borrow_mut(|s| {
+            s.moving = false;
+            s.vblanks = s.vblanks.wrapping_add(vblanks);
+        });
+    }
+
+    /// Make the started transfer never finish.
+    pub fn wedge() {
+        SPU.with_borrow_mut(|s| s.wedged = true);
+    }
+
+    /// Status reads since the last reset.
+    pub fn status_reads() -> u32 {
+        SPU.with_borrow(|s| s.status_reads)
+    }
+
     /// Make the transfer after the first `sent` ones time out.
     pub fn fail_at(sent: usize) {
         SPU.with_borrow_mut(|s| s.fail_at = Some(sent));
@@ -1670,6 +2036,13 @@ mod mock {
             s.log.clear();
             s.fail_at = None;
             s.busy_stuck = false;
+            s.moving = false;
+            s.wedged = false;
+            s.status_reads = 0;
+            s.irq_flag = false;
+            s.irq_clear_lag = 0;
+            s.irq_lag_left = 0;
+            s.voice_at = None;
             s.regs[slot(psx_hw::spu::SPUCNT)] = spucnt;
         });
     }
@@ -1831,7 +2204,7 @@ mod tests {
         log.iter()
             .filter_map(|e| match *e {
                 mock::Event::Write(a, v) => Some((a, v)),
-                mock::Event::Dma(..) => None,
+                _ => None,
             })
             .collect()
     }
@@ -2018,6 +2391,114 @@ mod tests {
             ]
         );
     }
+
+    fn begin(bytes: &[u8]) -> Upload {
+        // SAFETY: the mock reads nothing, and every caller keeps `bytes` to the end.
+        unsafe { test_spu().begin_upload(SpuAddr::new(0x1010), bytes) }
+    }
+
+    /// The same session as an ordinary upload, with the program in between.
+    #[test]
+    fn a_background_upload_starts_and_returns_then_closes_the_session() {
+        use mock::Event::{Finish, Start, Write};
+        mock::reset(0xc000);
+        let data = WordAligned::new([0u8; 2048]);
+        let upload = begin(data.as_bytes());
+        assert!(!upload.is_done());
+        let begun = std::vec![
+            Write(SPUCNT, 0xc000),
+            Write(TRANSFER_CTRL, 0x0004),
+            Write(TRANSFER_ADDR, 0x0202),
+            Write(SPUCNT, 0xc020),
+            Start(512, 16),
+        ];
+        assert_eq!(mock::take_log(), begun);
+        // Finished at once: it waits for the channel and for the SPU's own queue.
+        let (_spu, result) = upload.finish();
+        assert_eq!(result, Ok(()));
+        assert_eq!(mock::take_log(), std::vec![Finish, Write(SPUCNT, 0xc000)]);
+        assert!(mock::status_reads() > SPU_DRAIN_SETTLE_READS);
+    }
+
+    #[test]
+    fn a_background_upload_long_over_is_closed_without_a_wait() {
+        use mock::Event::Write;
+        mock::reset(0xc000);
+        let data = WordAligned::new([0u8; 2048]);
+        let upload = begin(data.as_bytes());
+        mock::lands_after(2);
+        assert!(upload.is_done());
+        let _ = mock::take_log();
+        let before = mock::status_reads();
+        let (_spu, result) = upload.finish();
+        assert_eq!(result, Ok(()));
+        assert_eq!(mock::take_log(), std::vec![Write(SPUCNT, 0xc000)]);
+        assert_eq!(mock::status_reads() - before, 1);
+    }
+
+    /// One VBlank may have come right after the start, so it proves nothing.
+    #[test]
+    fn one_vblank_is_not_long_enough_to_skip_the_settle() {
+        mock::reset(0xc000);
+        let data = WordAligned::new([0u8; 2048]);
+        let upload = begin(data.as_bytes());
+        mock::lands_after(1);
+        assert!(upload.is_done());
+        let _ = upload.finish();
+        assert!(mock::status_reads() > SPU_DRAIN_SETTLE_READS);
+        assert_eq!(vblanks_to_land(512), 2);
+        // All of sound RAM: 8.7 million clocks, sixteen fields, and twice that asked for.
+        assert_eq!(vblanks_to_land(SPU_RAM_BYTES / 4), 2 + 30);
+    }
+
+    /// The control register is the program's while the samples are on their way.
+    #[test]
+    fn finishing_keeps_what_was_switched_meanwhile() {
+        mock::reset(0xc000);
+        let data = WordAligned::new([0u8; 64]);
+        let upload = begin(data.as_bytes());
+        write_reg16(SPUCNT, read_reg16(SPUCNT) | spucnt_bits::CD_AUDIO_ENABLE);
+        let _ = upload.finish();
+        assert_eq!(mock::reg(SPUCNT), 0xc000 | spucnt_bits::CD_AUDIO_ENABLE);
+    }
+
+    #[test]
+    fn a_wedged_background_upload_is_given_up_and_returned() {
+        mock::reset(0xc000);
+        mock::wedge();
+        let data = WordAligned::new([0u8; 64]);
+        let upload = begin(data.as_bytes());
+        assert!(!upload.is_done());
+        let (_spu, result) = upload.finish();
+        assert_eq!(result, Err(TransferTimeout { landed_bytes: 0 }));
+        assert_eq!(mock::reg(SPUCNT), 0xc000);
+        assert!(first_upload_fault().is_some());
+    }
+
+    #[test]
+    #[should_panic = "whole word-aligned ADPCM blocks only"]
+    fn a_background_upload_refuses_part_of_a_block() {
+        mock::reset(0xc000);
+        let data = WordAligned::new([0u8; 24]);
+        let _ = begin(data.as_bytes());
+    }
+
+    #[test]
+    #[should_panic = "whole word-aligned ADPCM blocks only"]
+    fn a_background_upload_refuses_nothing_at_all() {
+        mock::reset(0xc000);
+        let _ = begin(&[]);
+    }
+
+    #[test]
+    #[should_panic = "overlaps the SPU silence block"]
+    fn a_background_upload_keeps_off_the_silence_block() {
+        mock::reset(0xc000);
+        let data = WordAligned::new([0u8; 16]);
+        // SAFETY: refused before anything starts.
+        let _ = unsafe { test_spu().begin_upload(SILENCE_BLOCK, data.as_bytes()) };
+    }
+
     /// A bank goes in 4 KiB pieces, each its own transfer and wait, inside one
     /// session; the last piece takes what is left. WipEout's 470,544-byte bank
     /// is 114 whole pieces and one of 900 words.
@@ -2253,5 +2734,90 @@ mod tests {
         assert_eq!(result, Err(TransferTimeout { landed_bytes: 0 }));
         assert_eq!(mock::reg(SPUCNT) & spucnt_bits::REVERB_MASTER, 0);
         assert_eq!(mock::reg(REVERB_VOL_LEFT), 0);
+    }
+
+    /// The ring test's acknowledge, on a model where a voice still reads the
+    /// block at the IRQ address: enabling again raises it at once, as the
+    /// console's 61 interrupts at once (0x1AE0, 0x1AE1) suggest.
+    #[test]
+    fn disabling_and_enabling_at_once_leaves_the_irq_up_while_the_voice_sits_on_it() {
+        mock::reset(0xc000 | spucnt_bits::IRQ_ENABLE);
+        let at = SpuAddr::new(0x1_0000);
+        set_irq_address(at);
+        mock::voice_at(Some(at.register_value()));
+        mock::raise_irq(0);
+        enable_irq(false);
+        enable_irq(true);
+        assert!(is_irq_pending());
+    }
+
+    #[test]
+    fn acknowledge_moves_the_address_off_the_voice_before_it_arms_again() {
+        mock::reset(0xc000 | spucnt_bits::IRQ_ENABLE);
+        let at = SpuAddr::new(0x1_0000);
+        let next = SpuAddr::new(0x1_0400);
+        set_irq_address(at);
+        mock::voice_at(Some(at.register_value()));
+        mock::raise_irq(0);
+        let _ = mock::take_log();
+        assert!(acknowledge_irq(next));
+        assert!(!mock::irq_flag());
+        assert_eq!(mock::reg(IRQ_ADDR), next.register_value());
+        assert_ne!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+        // Disable, move, enable: the enable comes last.
+        let log = writes(&mock::take_log());
+        assert_eq!(log.first(), Some(&(SPUCNT, 0xc000)));
+        assert_eq!(log[1], (IRQ_ADDR, next.register_value()));
+        assert_eq!(
+            log.last(),
+            Some(&(SPUCNT, 0xc000 | spucnt_bits::IRQ_ENABLE))
+        );
+        // The rest of the control register is untouched.
+        assert_eq!(mock::reg(SPUCNT) & !spucnt_bits::IRQ_ENABLE, 0xc000);
+    }
+
+    /// The flag read set right after the enable bit was cleared on the console
+    /// (0xA2E): a flag that drops a little late is waited for.
+    #[test]
+    fn a_flag_that_drops_late_is_waited_for_within_the_bound() {
+        mock::reset(0xc000 | spucnt_bits::IRQ_ENABLE);
+        mock::raise_irq(20);
+        assert!(acknowledge_irq(SpuAddr::new(0x2000)));
+        assert!(!mock::irq_flag());
+        assert_ne!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+    }
+
+    /// One that does not drop is left off, never armed over a set flag, and the
+    /// wait is bounded; a later try arms it once it has dropped.
+    #[test]
+    fn a_flag_that_stays_up_leaves_the_irq_off_until_a_later_try() {
+        mock::reset(0xc000 | spucnt_bits::IRQ_ENABLE);
+        mock::raise_irq(u32::MAX);
+        let before = mock::status_reads();
+        assert!(!acknowledge_irq(SpuAddr::new(0x2000)));
+        assert_eq!(mock::status_reads() - before, IRQ_ACK_READS);
+        assert_eq!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+        assert!(!try_rearm_irq());
+        assert_eq!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+        mock::raise_irq(0);
+        write_reg16(SPUCNT, read_reg16(SPUCNT));
+        assert!(try_rearm_irq());
+        assert_ne!(mock::reg(SPUCNT) & spucnt_bits::IRQ_ENABLE, 0);
+    }
+
+    /// A background upload's timing rests on the console's sound DMA rate.
+    /// Hardware test 3.2: 1,024 bytes took 16,760 to 16,830 clocks (records
+    /// 0x65, 0x9B0 timed with its own overhead at 16,925), and the whole
+    /// 470,544-byte bank in one transfer 3,899 lines with the CPU polling
+    /// (0x9B5), about 71 clocks a word. `finish` skips its wait only after twice
+    /// the time at `SPU_CLOCKS_PER_WORD`, which still covers that.
+    #[test]
+    fn the_skip_after_vblanks_covers_the_slowest_rate_the_console_showed() {
+        const LINE_CLOCKS: u64 = 2_153;
+        let words = 470_544 / 4;
+        let measured = 3_899 * LINE_CLOCKS;
+        let allowed = u64::from(vblanks_to_land(words) - 1) * 560_000;
+        assert!(allowed > measured, "{allowed} against {measured}");
+        assert!(u64::from(psx_io::dma::SPU_CLOCKS_PER_WORD) * 256 >= 16_830);
     }
 }
