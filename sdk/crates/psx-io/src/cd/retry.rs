@@ -2,10 +2,10 @@
 //! What to do after a failed disc read: the decisions, with no hardware access.
 //!
 //! A worn disc, a marginal recordable or an opened lid fails reads that a program cannot go on
-//! without (the room behind a door). Three readers can meet that: the polled
-//! [`SectorReader`](super::reader::SectorReader), the interrupt transport (`psx-cdstream`) and
-//! the resident scene core. They share this policy and each carries its steps out with its own
-//! commands:
+//! without (the room behind a door). `psx_cdstream::required` carries this policy out on the
+//! interrupt transport. The steady reads of [`SectorReader`](super::reader::SectorReader) and the
+//! resident scene core keep trying in an order of their own. A reader carries the steps out with
+//! its own commands:
 //!
 //! 1. After a failure the reader sends one GetStat and calls [`Retry::next`] with the first
 //!    sector it does not have and the answer. What failed makes no difference: a lid that was
@@ -52,6 +52,7 @@ const AWAY_SECTORS: u32 = 2250;
 
 /// The reader's next step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::exhaustive_enums)] // a reader carries out every step
 pub enum Step {
     /// Try again: start the drive over with Init if `init`, wait `wait` VBlanks, move the head to
     /// `away`, then read from the first missing sector at the speed given.
@@ -68,12 +69,13 @@ pub enum Step {
     },
     /// The lid is open: send a GetStat after [`LID_POLL_VBLANKS`] and call [`Retry::next`] again.
     Lid,
-    /// The limit is reached. Never with [`Retry::REQUIRED`].
+    /// The limit is reached, and stays so without a new sector. Never with [`Retry::REQUIRED`].
     GiveUp,
 }
 
 /// What a program should tell the player while a read is being retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::exhaustive_enums)] // a program has words for each
 pub enum Notice {
     /// Nothing: the read is going, or has just begun to be tried again.
     None,
@@ -131,7 +133,7 @@ impl Retry {
             self.lid = false;
         } else {
             self.failures += 1;
-            if self.failures == self.limit {
+            if self.limit != 0 && self.failures >= self.limit {
                 return Step::GiveUp;
             }
             self.slow |= self.failures >= SINGLE_SPEED_AFTER;
@@ -225,6 +227,8 @@ mod tests {
         assert_ne!(r.next(1, None), Step::GiveUp);
         assert_ne!(r.next(1, None), Step::GiveUp);
         assert_eq!(r.next(1, None), Step::GiveUp);
+        assert_eq!(r.next(1, None), Step::GiveUp);
+        assert_ne!(r.next(2, None), Step::GiveUp);
     }
 
     #[test]

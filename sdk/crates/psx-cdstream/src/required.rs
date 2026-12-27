@@ -10,6 +10,9 @@
 //! [`Status::Busy`] through all of that and [`received`] only ever grows, so code that decodes a
 //! read while it lands needs no change. [`notice`] is what to tell the player meanwhile.
 //!
+//! The destination stays the read's until [`status`] says [`Status::Done`] or another read starts:
+//! after a [`Status::Failed`] a call of [`retry`] still writes to it.
+//!
 //! Foreground only. A program that uses this module starts all its reads and parks here.
 
 // The bookkeeping is the console's; the host builds it only for its tests.
@@ -18,9 +21,6 @@
 use crate::request::{Request, SubmitError};
 use crate::Status;
 use psx_io::cd::retry::{Notice, Retry, Step, LID_POLL_VBLANKS};
-
-/// Words in a stored sector.
-const WORDS_PER_SECTOR: usize = 512;
 
 /// The transport and the drive as the retries use them.
 pub(crate) trait Drive {
@@ -58,9 +58,8 @@ enum Doing {
 pub(crate) struct Job {
     /// Whether the program reads at double speed.
     double: bool,
-    destination: *mut u32,
-    lba: u32,
-    sectors: u32,
+    /// What the program asked for.
+    request: Request,
     /// Sectors stored by the transfers of this read that have ended.
     stored: u32,
     /// The transport's count when the transfer in flight began.
@@ -81,9 +80,7 @@ impl Job {
     pub(crate) const fn new(double: bool) -> Self {
         Self {
             double,
-            destination: core::ptr::null_mut(),
-            lba: 0,
-            sectors: 0,
+            request: Request::park(0),
             stored: 0,
             mark: 0,
             doing: Doing::Read,
@@ -106,16 +103,15 @@ impl Job {
         d: &mut D,
         request: Request,
     ) -> Result<(), SubmitError> {
-        if self.between() {
+        // Asked before the speed is set: a refused start must not speed up a retry in flight.
+        if self.between() || !d.idle() {
             return Err(SubmitError::QueueFull);
         }
         d.double_speed(self.double);
         let mark = d.landed();
         d.submit(request)?;
         *self = Self {
-            destination: request.destination,
-            lba: request.lba,
-            sectors: request.sectors,
+            request,
             mark,
             counting: true,
             ..Self::new(self.double)
@@ -165,7 +161,7 @@ impl Job {
             Doing::Read | Doing::Lid => {
                 self.stored = self.received(d);
                 self.counting = false;
-                if self.stored >= self.sectors {
+                if self.stored >= self.request.sectors {
                     // Every sector landed before the failure (an error on the Pause).
                     self.over = true;
                     return;
@@ -179,7 +175,7 @@ impl Job {
                     wait: pause,
                     away,
                     single_speed,
-                } = self.retry.next(self.lba + self.stored, status)
+                } = self.retry.next(self.request.lba + self.stored, status)
                 {
                     self.doing = Doing::Wait;
                     self.away = away;
@@ -202,25 +198,19 @@ impl Job {
             Doing::Away => {}
         }
         self.mark = d.landed();
-        // SAFETY: the tail of the destination `start`'s caller vouched for.
-        let request = unsafe {
-            Request::new_raw(
-                self.lba + self.stored,
-                self.sectors - self.stored,
-                self.destination
-                    .wrapping_add(self.stored as usize * WORDS_PER_SECTOR),
-            )
-        };
+        // SAFETY: `stored` counts sectors of this request, whose memory the program leaves alone
+        // until the read is over. Never `None`: a whole read ended above.
+        let rest = unsafe { self.request.remaining_after(self.stored) };
         // Refused only while the drive is still stopping: asked again at the next step.
-        if d.submit(request).is_ok() {
+        if rest.is_some_and(|rest| d.submit(rest).is_ok()) {
             self.counting = true;
             self.doing = Doing::Read;
         }
     }
 
-    pub(crate) fn notice(&self) -> Notice {
+    pub(crate) fn notice<D: Drive>(&self, d: &mut D) -> Notice {
         // The policy's last word stands until the read is over.
-        if self.over {
+        if self.over || (!self.between() && d.last_error() == 0 && d.idle()) {
             Notice::None
         } else {
             self.retry.notice()
@@ -228,7 +218,7 @@ impl Job {
     }
 }
 
-#[cfg(target_arch = "mips")]
+#[cfg(any(target_arch = "mips", doc))]
 mod console {
     use super::{Drive, Job};
     use crate::request::{Request, SubmitError};
@@ -319,8 +309,7 @@ mod console {
         counted::ensure_installed(config)
     }
 
-    /// Start a read or a park. The request's byte length, priority and resumes do not survive a
-    /// retry: give it whole sectors.
+    /// Start a read or a park. A retry asks for the rest of the same request.
     ///
     /// # Errors
     ///
@@ -337,10 +326,11 @@ mod console {
         job().status(&mut Counted, required)
     }
 
-    /// Try a failed read again: takes the next step if one is due and never waits for the drive
-    /// beyond one polled command. Call it once a VBlank or more while waiting for a read the
-    /// program cannot go on without, and at no other time. Whether the read has failed: only then
-    /// can [`notice`] have changed.
+    /// Try a failed read again: takes the next step if one is due and waits for the drive only
+    /// for the acknowledge of a polled GetStat and, now and then, of an Init. Call it once a VBlank
+    /// or more while waiting for a read the program cannot go on without, and at no other time.
+    /// Returns whether the read has failed. While it has not, a [`notice`] on the screen can only
+    /// have ended.
     #[inline(always)]
     pub fn retry() -> bool {
         // One load each while nothing has failed: the wait may be a decoder's inner loop.
@@ -383,11 +373,11 @@ mod console {
     /// What to tell the player.
     #[must_use]
     pub fn notice() -> Notice {
-        job().notice()
+        job().notice(&mut Counted)
     }
 }
 
-#[cfg(target_arch = "mips")]
+#[cfg(any(target_arch = "mips", doc))]
 pub use console::{cancel, failures, install, is_idle, notice, received, retry, start, status};
 
 #[cfg(test)]
@@ -402,6 +392,7 @@ mod tests {
     struct Fake {
         script: VecDeque<(u32, u32)>,
         requests: Vec<(u32, u32, bool)>,
+        last: Option<Request>,
         status: Status,
         error: u32,
         landed: u32,
@@ -418,6 +409,7 @@ mod tests {
             Self {
                 script: script.iter().copied().collect(),
                 requests: vec![],
+                last: None,
                 status: Status::Idle,
                 error: 0,
                 landed: 1000,
@@ -433,6 +425,7 @@ mod tests {
         fn submit(&mut self, r: Request) -> Result<(), SubmitError> {
             assert_ne!(self.status, Status::Busy);
             self.requests.push((r.lba, r.sectors, self.double));
+            self.last = Some(r);
             self.status = Status::Busy;
             self.error = 0;
             Ok(())
@@ -491,8 +484,9 @@ mod tests {
 
     fn started(f: &mut Fake) -> Job {
         let mut job = Job::new(true);
-        let mut buffer = [0u32; 1];
-        // SAFETY: the fake never writes the destination.
+        // Whole and never freed: a retry points into it.
+        let buffer = vec![0u32; 10 * 512].leak();
+        // SAFETY: the fake never writes the destination, and it lives on.
         let request = unsafe { Request::new_raw(9000, 10, buffer.as_mut_ptr()) };
         job.start(f, request).unwrap();
         job
@@ -529,7 +523,7 @@ mod tests {
         let mut job = started(&mut f);
         run(&mut job, &mut f);
         assert_eq!(f.requests, [(9000, 10, true)]);
-        assert_eq!(job.notice(), Notice::None);
+        assert_eq!(job.notice(&mut f), Notice::None);
     }
 
     #[test]
@@ -556,6 +550,7 @@ mod tests {
         assert_eq!(f.requests.len(), 41);
         assert_eq!(*f.requests.last().unwrap(), (9003, 7, false));
         assert_eq!(f.inits, 2);
+        assert_eq!(job.notice(&mut f), Notice::None, "the read is whole");
         let mut buffer = [0u32; 1];
         // SAFETY: as in `started`.
         let request = unsafe { Request::new_raw(50, 2, buffer.as_mut_ptr()) };
@@ -564,7 +559,7 @@ mod tests {
             f.requests.last().unwrap().2,
             "the next read is at double speed"
         );
-        assert_eq!(job.notice(), Notice::None);
+        assert_eq!(job.notice(&mut f), Notice::None);
     }
 
     #[test]
@@ -583,7 +578,7 @@ mod tests {
         let mut told = false;
         while f.lid > 0 {
             assert_eq!(ask(&mut job, &mut f), Status::Busy);
-            told |= job.notice() == Notice::Lid;
+            told |= job.notice(&mut f) == Notice::Lid;
             f.now += 1;
         }
         assert!(told);
@@ -593,7 +588,7 @@ mod tests {
             "no command but GetStat with the lid open"
         );
         run(&mut job, &mut f);
-        assert_eq!(job.notice(), Notice::None);
+        assert_eq!(job.notice(&mut f), Notice::None);
         assert_eq!(f.inits, 1);
         assert_eq!(f.requests.last().unwrap(), &(9002, 8, true));
     }
@@ -608,6 +603,36 @@ mod tests {
         assert_eq!(f.requests.len(), 1);
         run(&mut job, &mut f);
         assert_eq!(f.requests.last().unwrap(), &(9004, 6, true));
+    }
+
+    #[test]
+    fn a_park_that_is_retried_still_stores_one_word() {
+        let mut f = Fake::new(&[(0, BAD)]);
+        let mut job = Job::new(true);
+        let park = Request::park(9001);
+        job.start(&mut f, park).unwrap();
+        while ask(&mut job, &mut f) == Status::Busy {
+            f.now += 1;
+        }
+        assert_eq!(f.requests.len(), 3);
+        assert_eq!(f.last, Some(park));
+    }
+
+    #[test]
+    fn a_refused_start_does_not_change_the_speed_of_a_retry() {
+        let mut f = Fake::new(&[(0, BAD), (1, 0), (0, BAD), (1, 0), (0, BAD), (1, 0)]);
+        let mut job = started(&mut f);
+        while f.requests.len() < 7 {
+            let _ = ask(&mut job, &mut f);
+            f.now += 1;
+        }
+        assert_eq!(f.requests[6], (9000, 10, false));
+        f.status = Status::Busy;
+        assert_eq!(
+            job.start(&mut f, Request::park(50)),
+            Err(SubmitError::QueueFull)
+        );
+        assert!(!f.double);
     }
 
     #[test]
