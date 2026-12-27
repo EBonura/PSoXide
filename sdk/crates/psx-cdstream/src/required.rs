@@ -309,6 +309,7 @@ mod console {
     /// Install the transport ([`counted::ensure_installed`]). `config` must be
     /// [`IrqMaskPolicy::OnlyWhileBusy`](crate::IrqMaskPolicy): between two attempts the drive is
     /// asked how it is by polling.
+    #[must_use]
     pub fn install(config: Config) -> bool {
         *job() = Job::new(config.double_speed);
         counted::ensure_installed(config)
@@ -338,6 +339,7 @@ mod console {
     /// or more while waiting for a read the program cannot go on without, and at no other time.
     /// Returns whether the read has failed. While it has not, a [`notice`] on the screen can only
     /// have ended.
+    #[must_use]
     #[inline(always)]
     pub fn retry() -> bool {
         // One load each while nothing has failed: the wait may be a decoder's inner loop.
