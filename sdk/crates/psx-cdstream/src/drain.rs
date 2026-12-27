@@ -215,21 +215,8 @@ unsafe fn pop_sector(cd: &mut Cd, destination: *mut u32, store_words: usize) -> 
     if !ready {
         return false;
     }
-    for word in 0..SECTOR_WORDS as usize {
-        let b0 = u32::from(cd.read_data_byte());
-        let b1 = u32::from(cd.read_data_byte());
-        let b2 = u32::from(cd.read_data_byte());
-        let b3 = u32::from(cd.read_data_byte());
-        if word < store_words {
-            // SAFETY: `word < store_words`, inside the caller's contract.
-            unsafe {
-                destination
-                    .add(word)
-                    .write_volatile(b0 | b1 << 8 | b2 << 16 | b3 << 24);
-            }
-        }
-    }
-    true
+    // SAFETY: the caller's contract.
+    unsafe { cd.fetch_sector(destination, store_words) }
 }
 
 /// The controller token. The drain only runs while the caller has handed the

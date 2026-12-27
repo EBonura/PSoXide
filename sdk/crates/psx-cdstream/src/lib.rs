@@ -10,12 +10,14 @@
 //!
 //! # What it does
 //!
-//! - **PIO, one sector per interrupt.** The sector is popped from the data
-//!   FIFO by the CPU. Chopped CD DMA (channel 3) is unreliable on a console;
-//!   the PIO path is the one that has loaded byte-perfect streams there. The
-//!   price is CPU time while a read runs (about 1.3 ms per sector more than a
-//!   working DMA is the figure on record), so read in bursts when there is
-//!   work, not continuously.
+//! - **One sector per interrupt, by DMA where the bus allows.** The handler takes each sector
+//!   out of the data FIFO with `psx_io::cd::Cd::fetch_sector`: DMA channel 3 in one unchopped
+//!   piece when the whole sector goes to main RAM and no other DMA channel is running, the CPU
+//!   byte loop otherwise. On the console (hardware test 3.2, `0x1C60` to `0x1C67`) that is
+//!   1,572 x 8 clocks a sector against 3,405 x 8, all sectors correct both ways. Chopped CD DMA
+//!   is never used: it can latch busy for good on a console. A DMA transfer that never finishes
+//!   fails the sector like a FIFO that never filled and switches DMA off for the program
+//!   (`psx_io::cd::fetch::set_sector_dma` turns it off by hand).
 //! - **Seek first.** Every transfer is Setloc, SeekL, Setmode (double speed),
 //!   ReadN: the bracket the BIOS uses. A bare Setloc plus ReadN starts
 //!   delivering while the mechanism is still settling and corrupts a long

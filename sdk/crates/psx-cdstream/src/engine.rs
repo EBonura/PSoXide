@@ -520,7 +520,7 @@ pub struct Engine<
 ///   [`Engine::is_idle`]) and closes the source itself ([`Engine::detach`]);
 /// - one remembered result: [`Engine::state`] knows the latest finished request only.
 ///
-/// Everything else behaves as in [`Engine`]: the seek-first bracket, one PIO sector per
+/// Everything else behaves as in [`Engine`]: the seek-first bracket, one sector per
 /// interrupt, cancel at the next sector, [`Request::park`], the exact byte bound, the
 /// watchdog, the CD source open only while busy.
 pub type SingleEngine<H> = Engine<H, 0, 1, false>;

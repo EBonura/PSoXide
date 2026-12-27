@@ -156,22 +156,9 @@ impl<const SINGLE: bool, const LEAN: bool, const COUNT: bool> CdHw for Mmio<SING
         if !ready {
             return false;
         }
-        for word in 0..crate::SECTOR_WORDS as usize {
-            let b0 = u32::from(cd.read_data_byte());
-            let b1 = u32::from(cd.read_data_byte());
-            let b2 = u32::from(cd.read_data_byte());
-            let b3 = u32::from(cd.read_data_byte());
-            if word < store_words {
-                // SAFETY: the caller guarantees `destination` is valid for
-                // `store_words` word writes (`CdHw::pop_sector`'s contract).
-                unsafe {
-                    destination
-                        .add(word)
-                        .write_volatile(b0 | b1 << 8 | b2 << 16 | b3 << 24);
-                }
-            }
-        }
-        true
+        // SAFETY: the caller guarantees `destination` is valid for `store_words` word writes
+        // (`CdHw::pop_sector`'s contract).
+        unsafe { cd.fetch_sector(destination, store_words) }
     }
 
     fn set_source_enabled(&mut self, enabled: bool) {
