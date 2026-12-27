@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `PrimitivePacketArena::push_packet` and `reuse_packet` test one bound instead of two and read the arena's fields before they write any: 2 and 7 cycles a packet less in the emulator with its corrected processor timing.
 - `ScratchpadStack::call` and `run` keep the caller's `$sp` and `$ra` in the scratchpad, in the home words above the entry's frame, instead of in a RAM record: 36.7 cycles a call with an empty entry against 52.8 in the emulator with its corrected processor timing, one instruction longer. `STACK_OVERHEAD` stays 20 bytes. `stack-guard` fails an image whose entry stores over the two words.
 - `psx-goldsrc-cook`: new host crate with what Half-Life and Counter-Strike both had in their map cooks, word for word: lumps, hulls, planes, textures and texture animations, meshes and quad pairing, studio models, entity text, spawn points, the actor clip capture for `psx-anim-cook`, seated placement, entity support reports and the test map. The palette a texture gets is the caller's choice: `split_palette`, or `refined_palette`, which keeps small bright details. Each game keeps the part that writes its own map format.
 - `psoxide_link::delay_slot_flags(sdk)`: the delay-slot filler flags of `tools/sdk-examples.mk`, for a game that builds its guest from Rust. Half-Life, Counter-Strike and Quake each parsed the line themselves.
