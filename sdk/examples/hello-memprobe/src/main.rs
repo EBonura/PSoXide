@@ -228,8 +228,8 @@ fn run_all() -> (u32, u32) {
     let mut cases = 0u32;
     let mut failures = 0u32;
     let sizes: [usize; 29] = [
-        0, 1, 2, 3, 4, 5, 7, 8, 12, 15, 16, 17, 20, 24, 28, 31, 32, 33, 36, 47, 48, 60, 63, 64,
-        65, 96, 100, 129, 257,
+        0, 1, 2, 3, 4, 5, 7, 8, 12, 15, 16, 17, 20, 24, 28, 31, 32, 33, 36, 47, 48, 60, 63, 64, 65,
+        96, 100, 129, 257,
     ];
     for &n in sizes.iter() {
         for so in 0..4 {
@@ -274,7 +274,11 @@ fn run_all() -> (u32, u32) {
     // memmove: every overlap distance up to 40 bytes either way (and a
     // disjoint pair), every alignment of the lower end, sizes around the
     // group lengths.
-    for &n in [0usize, 1, 3, 4, 7, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 100, 257].iter() {
+    for &n in [
+        0usize, 1, 3, 4, 7, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 100, 257,
+    ]
+    .iter()
+    {
         for low in 8..12 {
             for distance in (0..=40).chain([300]) {
                 for up in [true, false] {
