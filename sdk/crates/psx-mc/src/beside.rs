@@ -71,6 +71,7 @@ const FIELD_CLOCKS: u32 = 560_000;
 
 /// How long one wait may last before the frame fails.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Patience {
     /// VBlank edges counted on the `vblanks` argument. One edge can come right
     /// after the wait began, so `n` edges are at least `n - 1` whole fields.
@@ -84,6 +85,13 @@ impl Patience {
     /// between bytes, and still only a moment for an empty slot, which pays it
     /// once.
     pub const DEFAULT: Patience = Patience { vblanks: 3 };
+
+    /// A wait of `vblanks` VBlank edges (at least `vblanks - 1` whole fields),
+    /// or that many fields less one of port clocks, whichever ends first.
+    #[must_use]
+    pub const fn vblanks(vblanks: u32) -> Self {
+        Patience { vblanks }
+    }
 
     /// The same limit in system clocks, for the count kept on the port's clock.
     const fn clocks(self) -> u32 {
@@ -99,6 +107,7 @@ impl Default for Patience {
 
 /// Where a [`FrameTransfer`] is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Progress {
     /// Nothing started, or the last result was taken.
     Idle,
@@ -169,11 +178,13 @@ pub struct FrameTransfer {
 
 impl FrameTransfer {
     /// An idle transfer for the card in `slot`, with [`Patience::DEFAULT`].
+    #[must_use]
     pub const fn new(slot: Slot) -> Self {
         Self::with_patience(slot, Patience::DEFAULT)
     }
 
     /// [`new`](Self::new) with another limit for each wait.
+    #[must_use]
     pub const fn with_patience(slot: Slot, patience: Patience) -> Self {
         FrameTransfer {
             slot,
@@ -202,11 +213,13 @@ impl FrameTransfer {
     }
 
     /// The slot this transfer talks to.
+    #[must_use]
     pub fn slot(&self) -> Slot {
         self.slot
     }
 
     /// Where it is.
+    #[must_use]
     pub fn progress(&self) -> Progress {
         match self.state {
             State::Idle => Progress::Idle,
@@ -216,29 +229,34 @@ impl FrameTransfer {
     }
 
     /// A frame is on the wire, so the port is not free for a pad poll.
+    #[must_use]
     pub fn is_running(&self) -> bool {
         self.progress() == Progress::Running
     }
 
     /// The frame and direction of the transfer that runs or ended, while it
     /// has not been taken: `(frame, is_write)`.
+    #[must_use]
     pub fn request(&self) -> Option<(u16, bool)> {
         (self.state != State::Idle).then_some((self.frame, self.write))
     }
 
     /// Byte exchanges made so far in this frame, out of 140 for a read and 138
     /// for a write.
+    #[must_use]
     pub fn bytes_done(&self) -> u16 {
         self.trace.exchanges
     }
 
     /// What happened on the wire: exchanges, acknowledgements, and the first
     /// wait that ran out, with the byte it was at.
+    #[must_use]
     pub fn trace(&self) -> TransportTrace {
         self.trace
     }
 
     /// The last frame ended because [`cancel`](Self::cancel) was called.
+    #[must_use]
     pub fn was_cancelled(&self) -> bool {
         self.cancelled
     }
