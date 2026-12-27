@@ -554,10 +554,10 @@ fn std_vec(len: usize) -> [u8; 70_000] {
 #[test]
 fn the_idle_job_is_all_zero_bytes_so_a_static_one_lives_in_bss() {
     // No padding: the size is exactly the fields, so every byte is defined.
-    // The phase, cursor, wait and settle words, the stepped writer (six
+    // The phase, cursor, wait, settle and asked words, the stepped writer (six
     // words, four entry masks and the block list), then the stage.
     const WRITER: usize = 6 * 4 + 4 * 2 + 16;
-    const SIZE: usize = 4 * 4 + WRITER + 4 + 7 * 4 + DIR_FRAMES * FRAME_SIZE + 7 * FRAME_SIZE;
+    const SIZE: usize = 5 * 4 + WRITER + 4 + 7 * 4 + DIR_FRAMES * FRAME_SIZE + 7 * FRAME_SIZE;
     assert_eq!(core::mem::size_of::<CardJob<7>>(), SIZE);
     let job = CardJob::<7>::new();
     // SAFETY: the job is `repr(C)` with no padding, fully initialised.
@@ -772,4 +772,126 @@ fn a_stepped_plan_out_of_order_changes_nothing() {
     let mut job = CardJob::<4>::new();
     assert_eq!(job.plan_write(NAME, "T", b"x", 8), Err(Error::Protocol));
     assert!(!job.is_busy());
+}
+
+/// One picture beside the program: 262 line services, then a step.
+#[cfg(feature = "hw")]
+fn picture<const N: usize>(
+    job: &mut CardJob<N>,
+    io: &mut crate::FrameTransfer,
+    bus: &mut crate::hardware::tests::CardBus,
+    now: &mut u32,
+    verify: bool,
+) -> Result<Step> {
+    for _ in 0..262 {
+        io.service(bus, *now);
+        bus.now += 2_152;
+    }
+    *now += 1;
+    job.step_beside(io, *now, verify)
+}
+
+/// A job dropped with a frame on the wire leaves that frame's result behind. The next job must
+/// not fail on it, whichever way the first was dropped.
+#[cfg(feature = "hw")]
+#[test]
+fn a_job_dropped_with_a_frame_on_the_wire_does_not_fail_the_next_save() {
+    use crate::hardware::tests::{Behaviour, CardBus};
+    use crate::{FrameTransfer, Slot};
+    for (abort, cancel) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut bus = CardBus::new(Behaviour::Normal);
+        bus.image
+            .copy_from_slice(&formatted_with(&[(NAME, b"old")]));
+        let mut io = FrameTransfer::new(Slot::One);
+        let mut job = CardJob::<{ queue_frames(100) }>::new();
+        let mut now = 0;
+        job.begin();
+        while io.request() != Some((5, false)) {
+            picture(&mut job, &mut io, &mut bus, &mut now, true).unwrap();
+        }
+        assert!(io.is_running());
+        if abort {
+            job.abort();
+        }
+        if cancel {
+            io.cancel(&mut bus);
+        }
+        job.begin();
+        loop {
+            match picture(&mut job, &mut io, &mut bus, &mut now, true).unwrap() {
+                Step::NeedsPlan => job.plan(|c| c.write(NAME, "T", &[7; 100])).unwrap(),
+                Step::Done => break,
+                _ => {}
+            }
+        }
+        let mut card = Card::new(Heap::from_image(&bus.image));
+        let mut back = [0; 100];
+        assert_eq!(card.read(NAME, &mut back), Ok(100));
+        assert_eq!(back, [7; 100]);
+    }
+}
+
+/// The dropped job's frame can have the number and direction the next one asks for first. Its
+/// answer is still not the next job's: the card may have been changed in between.
+#[cfg(feature = "hw")]
+#[test]
+fn a_dropped_jobs_result_is_not_taken_for_the_next_jobs_frame() {
+    use crate::hardware::tests::{Behaviour, CardBus};
+    use crate::{FrameTransfer, Slot};
+    let mut bus = CardBus::new(Behaviour::Normal);
+    bus.image.fill(0); // no header
+    let mut io = FrameTransfer::new(Slot::One);
+    let mut job = CardJob::<4>::new();
+    let mut now = 0;
+    job.begin();
+    job.step_beside(&mut io, now, true).unwrap();
+    while io.is_running() {
+        io.service(&mut bus, now);
+        bus.now += 2_152;
+    }
+    assert_eq!(io.request(), Some((0, false)));
+    job.abort();
+    // Another card goes in.
+    bus.image.copy_from_slice(&formatted_with(&[]));
+    job.begin();
+    let mut probes = 0;
+    while job.progress_q8() < 16 {
+        probes += u32::from(
+            picture(&mut job, &mut io, &mut bus, &mut now, true).unwrap() == Step::Probing,
+        );
+    }
+    assert_eq!(probes, DIR_FRAMES as u32, "no second look at the header");
+    assert_eq!(job.plan(|c| c.is_formatted()), Ok(true));
+}
+
+/// A write on the wire when its job is dropped still lands, and the card still owes its commit:
+/// the next job waits that out before it reads.
+#[cfg(feature = "hw")]
+#[test]
+fn a_dropped_jobs_write_gets_its_commit_wait() {
+    use crate::hardware::tests::{Behaviour, CardBus};
+    use crate::{FrameTransfer, Slot};
+    let mut bus = CardBus::new(Behaviour::Normal);
+    bus.image.copy_from_slice(&formatted_with(&[]));
+    let mut io = FrameTransfer::new(Slot::One);
+    let mut job = CardJob::<{ queue_frames(100) }>::new();
+    let mut now = 0;
+    job.begin();
+    while !matches!(io.request(), Some((_, true))) {
+        if picture(&mut job, &mut io, &mut bus, &mut now, false).unwrap() == Step::NeedsPlan {
+            job.plan(|c| c.write(NAME, "T", &[7; 100])).unwrap();
+        }
+    }
+    job.begin();
+    while io.request().is_some_and(|(_, write)| write) {
+        assert_eq!(
+            picture(&mut job, &mut io, &mut bus, &mut now, false),
+            Ok(Step::Waiting)
+        );
+    }
+    let collected = now;
+    while io.request().is_none() {
+        picture(&mut job, &mut io, &mut bus, &mut now, false).unwrap();
+    }
+    assert!(now - collected >= SETTLE_VBLANKS, "{}", now - collected);
 }

@@ -190,6 +190,9 @@ pub struct CardJob<const N: usize> {
     ready_at: u32,
     /// Commit wait in vblanks; 0 is [`SETTLE_VBLANKS`].
     settle: u32,
+    /// 1 while a frame this job started on a [`FrameTransfer`](crate::FrameTransfer) has not been
+    /// collected; a result found there with 0 is a dropped job's.
+    asked: u32,
     /// A save [`plan_write`](Self::plan_write) has begun planning.
     writer: WriteSteps,
     stage: Stage<N>,
@@ -203,6 +206,7 @@ impl<const N: usize> CardJob<N> {
             cursor: 0,
             ready_at: 0,
             settle: 0,
+            asked: 0,
             writer: WriteSteps::IDLE,
             stage: Stage {
                 len: 0,
@@ -229,8 +233,10 @@ impl<const N: usize> CardJob<N> {
     }
 
     /// Start an operation: the next steps read the directory. Anything in
-    /// progress is dropped (what it had already written stays written).
+    /// progress is dropped (what it had already written stays written); a
+    /// frame of it still on the wire ends first, as after [`abort`](Self::abort).
     pub fn begin(&mut self) {
+        self.asked = 0;
         self.writer = WriteSteps::IDLE;
         self.stage.len = 0;
         self.cursor = 0;
@@ -238,7 +244,13 @@ impl<const N: usize> CardJob<N> {
     }
 
     /// Drop the operation in progress. Frames already sent stay on the card.
+    ///
+    /// With [`step_beside`](Self::step_beside) a frame can still be on the wire. The next
+    /// operation lets it end, forgets its result and starts after it. To have the port back
+    /// at once, call [`FrameTransfer::cancel`](crate::FrameTransfer::cancel); before using the
+    /// transfer without a job, [`FrameTransfer::discard`](crate::FrameTransfer::discard) too.
     pub fn abort(&mut self) {
+        self.asked = 0;
         self.writer = WriteSteps::IDLE;
         self.stage.len = 0;
         self.phase = Phase::Idle;
@@ -295,24 +307,31 @@ impl<const N: usize> CardJob<N> {
     ///
     /// While a frame is on its way the step is [`Step::Waiting`], as during the
     /// commit wait. `io` must not be used for anything else while the job is
-    /// busy; a result on it that the job did not ask for fails the job with
-    /// [`Error::Protocol`].
+    /// busy: a result on it that the job did not ask for, such as the frame an
+    /// aborted job left on the wire, is dropped.
     ///
     /// # Errors
     /// As [`step`](Self::step), with the errors of
     /// [`FrameTransfer::take_read`] and [`FrameTransfer::take_write`].
     #[cfg(feature = "hw")]
-    pub fn step_beside(
-        &mut self,
-        mut io: &mut FrameTransfer,
-        now: u32,
-        verify: bool,
-    ) -> Result<Step> {
-        if verify {
-            self.drive::<true>(now, &mut io)
-        } else {
-            self.drive::<false>(now, &mut io)
+    pub fn step_beside(&mut self, io: &mut FrameTransfer, now: u32, verify: bool) -> Result<Step> {
+        if self.is_busy() && self.asked == 0 {
+            if let Some((_, true)) = io.discard() {
+                // A dropped job's write: the card is committing it.
+                self.ready_at = now.wrapping_add(self.settle_vblanks());
+            }
         }
+        let mut beside = Beside {
+            io,
+            asked: self.asked != 0,
+        };
+        let step = if verify {
+            self.drive::<true>(now, &mut beside)
+        } else {
+            self.drive::<false>(now, &mut beside)
+        };
+        self.asked = u32::from(beside.asked);
+        step
     }
 
     /// The job's one state machine. A pending move changes nothing and is
@@ -536,30 +555,52 @@ impl<B: Block> Mover for Blocking<'_, B> {
 }
 
 /// A transfer beside the program: started when it is free, pending while it
-/// runs, taken once it has ended.
+/// runs, taken once it has ended. `asked` says whether the frame on it is this
+/// job's; one that is not is waited out, and [`CardJob::step_beside`] drops it.
 #[cfg(feature = "hw")]
-impl Mover for &mut FrameTransfer {
-    fn read(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Poll<Result<()>> {
-        match self.progress() {
-            Progress::Idle => started(self.start_read(frame)),
-            Progress::Running => Poll::Pending,
-            Progress::Finished => Poll::Ready(self.take_read(frame, out)),
-        }
-    }
-    fn write(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Poll<Result<()>> {
-        match self.progress() {
-            Progress::Idle => started(self.start_write(frame, data)),
-            Progress::Running => Poll::Pending,
-            Progress::Finished => Poll::Ready(self.take_write(frame)),
+struct Beside<'a> {
+    io: &'a mut FrameTransfer,
+    asked: bool,
+}
+
+#[cfg(feature = "hw")]
+impl Beside<'_> {
+    fn started(&mut self, result: Result<()>) -> Poll<Result<()>> {
+        self.asked = result.is_ok();
+        match result {
+            Ok(()) => Poll::Pending,
+            Err(e) => Poll::Ready(Err(e)),
         }
     }
 }
 
 #[cfg(feature = "hw")]
-fn started(result: Result<()>) -> Poll<Result<()>> {
-    match result {
-        Ok(()) => Poll::Pending,
-        Err(e) => Poll::Ready(Err(e)),
+impl Mover for Beside<'_> {
+    fn read(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        match self.io.progress() {
+            Progress::Idle => {
+                let result = self.io.start_read(frame);
+                self.started(result)
+            }
+            Progress::Finished if self.asked => {
+                self.asked = false;
+                Poll::Ready(self.io.take_read(frame, out))
+            }
+            _ => Poll::Pending,
+        }
+    }
+    fn write(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        match self.io.progress() {
+            Progress::Idle => {
+                let result = self.io.start_write(frame, data);
+                self.started(result)
+            }
+            Progress::Finished if self.asked => {
+                self.asked = false;
+                Poll::Ready(self.io.take_write(frame))
+            }
+            _ => Poll::Pending,
+        }
     }
 }
 

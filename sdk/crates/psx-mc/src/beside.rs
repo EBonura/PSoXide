@@ -348,6 +348,18 @@ impl FrameTransfer {
         self.verdict()
     }
 
+    /// Forget a result nobody will take, so the next frame can start:
+    /// `(frame, is_write)` of the transfer that had ended. `None`, and nothing
+    /// changes, while one runs ([`cancel`](Self::cancel) ends it first) or when
+    /// there is none. A card still owes a write its commit time.
+    pub fn discard(&mut self) -> Option<(u16, bool)> {
+        if self.state != State::Finished {
+            return None;
+        }
+        self.state = State::Idle;
+        Some((self.frame, self.write))
+    }
+
     fn claim(&mut self, frame: u16, write: bool) -> Result<()> {
         if self.state != State::Finished || self.frame != frame || self.write != write {
             return Err(Error::Protocol);
