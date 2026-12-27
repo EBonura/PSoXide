@@ -383,6 +383,21 @@ mod tests {
         assert_eq!((report.size, report.xa), ((64, 48), Some((1, 0))));
         let chunks = layout.frames.iter().map(|f| f.chunks).max().unwrap();
         assert_eq!(report.max_chunks, chunks);
+        let movie = inspect::movie(&raw).unwrap();
+        assert_eq!((movie.frames, movie.width, movie.height), (6, 64, 48));
+        assert_eq!(
+            (movie.rle_words, movie.max_chunks, movie.xa),
+            (rle, chunks, report.xa)
+        );
+        assert_eq!(
+            (
+                movie.video_sectors,
+                movie.audio_sectors,
+                movie.other_sectors
+            ),
+            (56, 4, 0)
+        );
+        assert_eq!(movie.versions, [0, 0, 6, 0]);
         assert_eq!(
             layout.frames.iter().map(|f| f.number).collect::<Vec<_>>(),
             vec![1, 2, 3, 4, 5, 6]
@@ -405,6 +420,30 @@ mod tests {
         assert_eq!(pcm.len(), 4 * 4032);
         let peak = pcm[4032..].iter().map(|s| s.unsigned_abs()).max().unwrap();
         assert!((7000..=9000).contains(&peak), "peak {peak}");
+    }
+
+    #[test]
+    fn a_movie_the_player_could_not_show_is_refused() {
+        let data = clip(64, 48, 3);
+        let options = Options {
+            size: (64, 48),
+            ..Options::default()
+        };
+        let input = y4m::Reader::new(&data[..]).unwrap();
+        let (raw, _) = encode(input, Some(&tone(1.0)), &options).unwrap();
+        let broken = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut raw = raw.clone();
+            edit(&mut raw);
+            inspect::movie(&raw).unwrap_err()
+        };
+        let record = crate::sector::RECORD_BYTES;
+        // Sound at sectors 0 and 16, video in between.
+        assert!(broken(&|r| r[2] &= !0x20).contains("outside Form 2"));
+        assert!(broken(&|r| r[16 * record + 1] = 5).contains("audio from"));
+        assert!(broken(&|r| r[record + 2] |= 0x20).contains("video sector in Form 2"));
+        assert!(broken(&|r| drop(r.drain(record..2 * record))).contains("missing"));
+        assert!(broken(&|r| drop(r.drain(record..10 * record))).contains("follows frame 0"));
+        assert!(broken(&|r| r.truncate(record)).contains("not a movie"));
     }
 
     #[test]
