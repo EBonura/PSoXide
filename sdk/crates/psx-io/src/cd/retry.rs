@@ -137,7 +137,7 @@ impl Retry {
                 return Step::GiveUp;
             }
             self.slow |= self.failures >= SINGLE_SPEED_AFTER;
-            init = self.failures % INIT_EVERY == 0;
+            init = self.failures.is_multiple_of(INIT_EVERY);
         }
         Step::Read {
             init,
