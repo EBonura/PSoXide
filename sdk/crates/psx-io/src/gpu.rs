@@ -102,6 +102,58 @@ pub fn write_command_unguarded(word: u32) {
     unsafe { crate::write_u32(GP0, word) }
 }
 
+/// [`write_command_unguarded`] for the payload of an image upload: `words` to the port in order,
+/// loaded and stored four at a time.
+///
+/// On the console 2,048 words took 16,553 clocks this way against 22,904 one at a time, with no
+/// word lost (hardware test 3.3, records `0x22A0` and `0x22A1`): four stores in a row fit the
+/// CPU's write buffer, and a load right behind a store waits for it. Groups of eight took
+/// 16,309, not worth their registers.
+///
+/// Only for data behind a GP0(A0h) header. The port is not polled, which is right for image data
+/// and wrong for commands.
+#[inline(never)]
+pub fn write_image_words_unguarded(words: &[u32]) {
+    #[cfg(target_arch = "mips")]
+    let words = {
+        let (groups, rest) = words.split_at(words.len() & !3);
+        if !groups.is_empty() {
+            let range = groups.as_ptr_range();
+            // SAFETY: reads `groups`, a whole, non-zero number of four words, and stores each
+            // word to GP0 as `write_command_unguarded` does. An interrupt between two stores
+            // only delays the next one.
+            unsafe {
+                core::arch::asm!(
+                    ".set push",
+                    ".set noreorder",
+                    "2:",
+                    "lw    $8, 0($4)",
+                    "lw    $9, 4($4)",
+                    "lw    $10, 8($4)",
+                    "lw    $11, 12($4)",
+                    "addiu $4, $4, 16",
+                    "sw    $8, 0($6)",
+                    "sw    $9, 0($6)",
+                    "sw    $10, 0($6)",
+                    "sw    $11, 0($6)",
+                    "bne   $4, $5, 2b",
+                    "nop",
+                    ".set pop",
+                    inout("$4") range.start => _,
+                    in("$5") range.end,
+                    in("$6") GP0,
+                    out("$8") _, out("$9") _, out("$10") _, out("$11") _,
+                    options(nostack),
+                );
+            }
+        }
+        rest
+    };
+    for &word in words {
+        write_command_unguarded(word);
+    }
+}
+
 /// Write a display-control command (reset, display mode, display area,
 /// DMA direction) to the GPU's control port (`GP1`).
 ///

@@ -1348,10 +1348,25 @@ pub fn upload_bytes(rect: VramRect, bytes: &[u8]) {
     // wait on the normal command-ready bit.
     let _pause = pause_recording();
     copy_to_vram_header(rect);
-    let mut i = 0;
+    let words = leading_words(bytes);
+    psx_io::gpu::write_image_words_unguarded(words);
+    let mut i = words.len() * 4;
     while i < bytes.len() {
         psx_io::gpu::write_command_unguarded(packed_upload_word(bytes, i));
         i += 4;
+    }
+}
+
+/// The whole words at the front of `bytes` as they go to the GPU, none when `bytes` is not
+/// word-aligned.
+#[inline]
+fn leading_words(bytes: &[u8]) -> &[u32] {
+    let start = bytes.as_ptr().cast::<u32>();
+    if cfg!(target_endian = "little") && start.is_aligned() {
+        // SAFETY: aligned, inside `bytes` and borrowed with it; every bit pattern is a u32.
+        unsafe { core::slice::from_raw_parts(start, bytes.len() / 4) }
+    } else {
+        &[]
     }
 }
 
@@ -1365,21 +1380,10 @@ fn packed_upload_word(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
-/// Upload bytes using aligned word loads when possible. Unaligned and odd
-/// halfword counts retain [`upload_bytes`]'s zero-padded final-word behavior.
+/// [`upload_bytes`], which takes aligned words where it can by itself. Kept for the programs
+/// that call it by this name.
 pub fn upload_bytes_aligned(rect: VramRect, bytes: &[u8]) {
-    if cfg!(target_endian = "little")
-        && bytes.as_ptr().align_offset(4) == 0
-        && bytes.len().is_multiple_of(4)
-    {
-        let words =
-            // SAFETY: every u32 bit pattern is valid; alignment, extent and
-            // lifetime are checked above and the input stays immutably borrowed.
-            unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<u32>(), bytes.len() / 4) };
-        upload_words(rect, words);
-    } else {
-        upload_bytes(rect, bytes);
-    }
+    upload_bytes(rect, bytes);
 }
 
 /// Upload an already packed little-endian stream of two 16-bit VRAM pixels
@@ -1407,9 +1411,7 @@ pub fn upload_words(rect: VramRect, words: &[u32]) {
 
     let _pause = pause_recording();
     copy_to_vram_header(rect);
-    for &word in words {
-        psx_io::gpu::write_command_unguarded(word);
-    }
+    psx_io::gpu::write_image_words_unguarded(words);
 }
 
 /// Emit the GP0(0xA0) "copy CPU→VRAM" header (destination, halfword extent). Its writes run
@@ -1566,6 +1568,23 @@ pub fn upload_clut(clut: Clut, entries: &[Color555]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_word_path_and_the_byte_path_send_the_same_words() {
+        #[repr(align(4))]
+        struct Aligned([u8; 23]);
+        let data = Aligned(core::array::from_fn(|i| (i as u8).wrapping_mul(37) ^ 0x5a));
+        for start in 0..4 {
+            for len in (2..=18).step_by(2) {
+                let bytes = &data.0[start..start + len];
+                let words = leading_words(bytes);
+                assert_eq!(words.len(), if start == 0 { len / 4 } else { 0 });
+                for (i, &word) in words.iter().enumerate() {
+                    assert_eq!(word, packed_upload_word(bytes, i * 4));
+                }
+            }
+        }
+    }
 
     #[test]
     fn dma_copy_to_vram_refuses_what_it_cannot_send_whole() {

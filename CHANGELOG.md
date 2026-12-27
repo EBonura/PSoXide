@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `psx_vram::upload_words` sends its words to the GPU in groups of four, and `upload_bytes` does the same when its bytes are word-aligned instead of building every word from four byte loads. On the console 2,048 words took 16,553 clocks against 22,904 one at a time, none lost (hardware test 3.3, `0x22A0`, `0x22A1`); the byte loop was not timed. The writer is `psx_io::gpu::write_image_words_unguarded`. `upload_bytes_aligned` is now the same as `upload_bytes`.
 - `psx-asset`: the checks a model gets when it is loaded (`hmd8` and the track check of `hma1`) are compiled for size on the console. Decoding and drawing are unchanged.
 - `psx_residency::arena::Registry::bind_calls` checks the whole call table of an installed module once, and `invoke_bound` then takes a lease by table and selector: a few loads and two stores a call. Each lease still checks that the module is current and that every veneer is trapped. `invoke_veneered` is unchanged.
 - `psx-seq`: a player whose channels have not changed since the last update skips their volume and pan pass, a note whose channel asks for no vibrato stops stepping it until the channel does, and the steady path reads each note field once. Only the time changes: the notes and the register writes stay the same.
