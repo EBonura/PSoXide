@@ -74,16 +74,15 @@ pub const SETTLE_VBLANKS: u32 = 8;
 
 /// Queue frames for one [`Card::write`] of a `payload_len`-byte save over an
 /// older copy of the same size: the title and icon frames, the data frames
-/// (container header included), one directory entry per block written, and
-/// one per block of the copy released afterwards. A card pulled just as a
-/// replacement finished can hold two copies, and releasing the second takes one
-/// more per block: leave room for it, or such a card is refused with
-/// [`Error::NoSpace`]. A format
+/// (container header included), one directory entry per block written, and one
+/// per block of each copy released afterwards. Two copies are counted, not one:
+/// a card that lost power just as a replacement finished holds both, and a queue
+/// without room for the second could never save on it again. A format
 /// ([`FORMAT_FRAMES`]) or the deletion of another file is on top.
 pub const fn queue_frames(payload_len: usize) -> usize {
     let total = CONTAINER_LEN + payload_len;
     let blocks = blocks_for(total);
-    2 + total.div_ceil(FRAME_SIZE) + 2 * blocks
+    2 + total.div_ceil(FRAME_SIZE) + 3 * blocks
 }
 
 /// What one [`CardJob::step`] did.

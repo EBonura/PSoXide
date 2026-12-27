@@ -1127,14 +1127,14 @@ fn save_by_job<const N: usize>(card: &[u8], new: &[u8]) -> (usize, std::vec::Vec
 
 #[test]
 fn recovering_a_stranded_block_needs_no_longer_job_queue() {
-    const PLAIN: usize = queue_frames(10_000);
+    const QUEUE: usize = queue_frames(10_000);
     let (old, new) = ([0x11u8; 9_000], [0x22u8; 10_000]);
     let image = shared_card(&old);
     for card in cut_saves(&image, |c| c.write(NAME, "T", &new)) {
-        let (queued, after) = save_by_job::<{ PLAIN + 2 }>(&card, &new);
-        // A cut right after the new save appears leaves two whole copies to release, not one.
+        let (queued, after) = save_by_job::<QUEUE>(&card, &new);
+        // Only a cut right after the new save appears leaves a second whole copy to release.
         let second_copy = files_on(&card) - files_on(&image);
-        assert!(queued <= PLAIN + 2 * second_copy, "{queued}");
+        assert!(queued <= QUEUE - 2 + 2 * second_copy, "{queued}");
         assert_eq!(stranded(&after), []);
         assert_eq!(files_on(&after), 3);
     }
@@ -1223,4 +1223,20 @@ fn write_and_delete_recover_a_cut_save_with_the_frames_of_the_one_pass_forms() {
         }
     }
     assert!(seen >= 2, "{seen} stranded");
+}
+
+/// A save cut off right after the new file appears leaves two whole copies. A job with the
+/// queue `queue_frames` asks for must still be able to save, or the player never can again.
+#[test]
+fn the_plain_job_queue_saves_over_every_cut_off_save() {
+    let (old, new) = ([0x11u8; 9_000], [0x22u8; 9_000]);
+    let image = shared_card(&old);
+    for (at, card) in cut_saves(&image, |c| c.write(NAME, "T", &new))
+        .iter()
+        .enumerate()
+    {
+        let (queued, after) = save_by_job::<{ queue_frames(9_000) }>(card, &new);
+        assert!(queued <= queue_frames(9_000), "cut at {at}: {queued}");
+        assert_eq!(files_on(&after), files_on(&image), "cut at {at}");
+    }
 }

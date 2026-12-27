@@ -227,15 +227,15 @@ fn it_reads_the_directory_then_writes_and_reads_back_each_frame() {
         assert_eq!(*op, Op::Read(i as u16));
     }
     // The plan reads only the cached directory: no card read follows the
-    // probe but the check of each write, and the replacement queues exactly
-    // what `queue_frames` allows.
+    // probe but the check of each write, and the replacement queues what
+    // `queue_frames` allows less the second old copy, one block here.
     for pair in ops[DIR_FRAMES..].chunks(2) {
         let Op::Write(frame) = pair[0].1 else {
             panic!("{:?}", pair[0]);
         };
         assert_eq!(pair[1].1, Op::Read(frame));
     }
-    assert_eq!(dev.writes(), queue_frames(3));
+    assert_eq!(dev.writes(), queue_frames(3) - 1);
 }
 
 #[test]
@@ -502,7 +502,7 @@ fn staged_reads_outside_the_directory_are_refused() {
 }
 
 #[test]
-fn queue_frames_is_what_a_replacing_write_queues() {
+fn queue_frames_is_what_a_replacing_write_queues_and_a_second_old_copy() {
     for len in [0usize, 1, 100, 7_919, 7_920, 7_921, 16_000, 30_000, 60_000] {
         let blocks = crate::fs::blocks_for(CONTAINER_LEN + len);
         if blocks > DATA_BLOCKS / 2 {
@@ -513,7 +513,7 @@ fn queue_frames_is_what_a_replacing_write_queues() {
         let mut dev = Logged::on(&base);
         let mut job = CardJob::<{ queue_frames(30_000) }>::new();
         run(&mut job, &mut dev, 0, |c| c.write(NAME, "T", &data[..len])).unwrap();
-        assert_eq!(dev.writes(), queue_frames(len), "payload {len}");
+        assert_eq!(dev.writes(), queue_frames(len) - blocks, "payload {len}");
     }
 }
 
