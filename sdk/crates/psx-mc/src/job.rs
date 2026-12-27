@@ -15,7 +15,8 @@
 //!    (`format`, `write`, `delete`, ...) against a [`Staged`] card, which serves
 //!    reads from the cached directory and the writes already queued, and queues
 //!    every write instead of sending it. No card is touched and the cost is
-//!    CPU only, in one step.
+//!    CPU only, in one step; for a save, [`CardJob::plan_write`] spreads it
+//!    over as many steps as a per-call budget needs.
 //! 3. **Write**: the queued frames are sent in the order the filesystem code
 //!    wrote them, one per step. After each, the card is left alone for
 //!    [`SETTLE_VBLANKS`] while it commits to flash; steps that land inside the
@@ -48,7 +49,7 @@
 //! }
 //! ```
 
-use crate::fs::blocks_for;
+use crate::fs::{blocks_for, WriteSteps};
 use crate::{Block, Card, Error, Result, CONTAINER_LEN, FRAME_COUNT, FRAME_SIZE};
 #[cfg(feature = "hw")]
 use crate::{FrameTransfer, Progress};
@@ -183,6 +184,8 @@ pub struct CardJob<const N: usize> {
     ready_at: u32,
     /// Commit wait in vblanks; 0 is [`SETTLE_VBLANKS`].
     settle: u32,
+    /// A save [`plan_write`](Self::plan_write) has begun planning.
+    writer: WriteSteps,
     stage: Stage<N>,
 }
 
@@ -194,6 +197,7 @@ impl<const N: usize> CardJob<N> {
             cursor: 0,
             ready_at: 0,
             settle: 0,
+            writer: WriteSteps::IDLE,
             stage: Stage {
                 len: 0,
                 frame: [0; N],
@@ -221,6 +225,7 @@ impl<const N: usize> CardJob<N> {
     /// Start an operation: the next steps read the directory. Anything in
     /// progress is dropped (what it had already written stays written).
     pub fn begin(&mut self) {
+        self.writer = WriteSteps::IDLE;
         self.stage.len = 0;
         self.cursor = 0;
         self.phase = Phase::Probe;
@@ -228,6 +233,7 @@ impl<const N: usize> CardJob<N> {
 
     /// Drop the operation in progress. Frames already sent stay on the card.
     pub fn abort(&mut self) {
+        self.writer = WriteSteps::IDLE;
         self.stage.len = 0;
         self.phase = Phase::Idle;
     }
@@ -406,16 +412,12 @@ impl<const N: usize> CardJob<N> {
         if self.phase != Phase::NeedsPlan {
             return Err(Error::Protocol);
         }
+        self.writer = WriteSteps::IDLE;
         self.stage.len = 0;
         let mut card = Card::new(Staged(&mut self.stage));
         match build(&mut card) {
             Ok(value) => {
-                self.cursor = 0;
-                self.phase = if self.stage.len == 0 {
-                    Phase::Drain
-                } else {
-                    Phase::Write
-                };
+                self.planned();
                 Ok(value)
             }
             Err(e) => {
@@ -423,6 +425,73 @@ impl<const N: usize> CardJob<N> {
                 Err(e)
             }
         }
+    }
+
+    /// Plan `Card::write(name, title, data)` a few frames at a time, after a
+    /// step has returned [`Step::NeedsPlan`]: call it once a picture until it
+    /// returns `Ok(true)`, with the same arguments each time. Each call does
+    /// at most `budget` units of the write (one directory entry looked at, or
+    /// one frame queued; see below), so a save never takes one picture's worth
+    /// of CPU the way [`plan`](Self::plan) does. The frames queued, and so the
+    /// card afterwards, are the ones `plan(|c| c.write(name, title, data))`
+    /// queues.
+    ///
+    /// A unit is a 128-byte frame read, checked or copied in RAM: about one
+    /// scanline for a directory entry, less for a data frame, in the emulator
+    /// (hello-card-beside). A save of `n` bytes is about `16 + n / 128 + 2 *
+    /// blocks` units, the old copy's chain on top. 0 counts as 1.
+    ///
+    /// While it returns `Ok(false)` the job stays at [`Step::NeedsPlan`] and
+    /// sends nothing. On `Err` the job is idle again and nothing was written,
+    /// as with [`plan`](Self::plan). A `data` of another length than the first
+    /// call's fails with [`Error::Protocol`]; the bytes themselves must not
+    /// change either, which the job cannot see.
+    ///
+    /// # Errors
+    /// [`Card::write`]'s, and [`Error::Protocol`] out of order.
+    pub fn plan_write(
+        &mut self,
+        name: &str,
+        title: &str,
+        data: &[u8],
+        budget: u32,
+    ) -> Result<bool> {
+        if self.phase != Phase::NeedsPlan {
+            return Err(Error::Protocol);
+        }
+        if !self.writer.is_started() {
+            self.stage.len = 0;
+            match WriteSteps::new(name, title, data.len(), false, data.len() as u32) {
+                Ok(writer) => self.writer = writer,
+                Err(e) => {
+                    self.abort();
+                    return Err(e);
+                }
+            }
+        }
+        let mut card = Card::new(Staged(&mut self.stage));
+        match self.writer.step(&mut card, name, title, data, None, budget) {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                self.writer = WriteSteps::IDLE;
+                self.planned();
+                Ok(true)
+            }
+            Err(e) => {
+                self.abort();
+                Err(e)
+            }
+        }
+    }
+
+    /// The plan is queued: send it.
+    fn planned(&mut self) {
+        self.cursor = 0;
+        self.phase = if self.stage.len == 0 {
+            Phase::Drain
+        } else {
+            Phase::Write
+        };
     }
 }
 
