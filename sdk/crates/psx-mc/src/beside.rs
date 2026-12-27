@@ -35,6 +35,16 @@
 //! wait, so one that stands still (no VBlank handler, say) cannot make it
 //! endless; only both standing still could.
 //!
+//! # Not proven on a console
+//!
+//! Only the emulator has run this. Hardware test 3.2 measured pauses between
+//! bytes on a pad, up to 60 lines, never on a card. [`pump`](FrameTransfer::pump)
+//! from a main loop leaves the card selected and unclocked for the rest of the
+//! picture, some 240 lines, and whether a real card accepts that is unknown. Nor
+//! has a frame driven a byte a line from an interrupt been checked on one. Until
+//! a console has shown both, verify every write (`step_beside` with `verify`) and
+//! keep the blocking path as the fallback.
+//!
 //! # Sharing the port
 //!
 //! The pads hang on the same wires. While a frame runs the card's slot is
@@ -470,7 +480,9 @@ impl FrameTransfer {
     /// `budget` system clocks have gone by on the port's clock, for a main loop
     /// that gives the card a slice of each picture. A card takes a byte in
     /// about half a line, so a budget of 20 lines (about 43,000 clocks) moves
-    /// some 40 bytes.
+    /// some 40 bytes. The card then waits for the rest of the picture in the
+    /// middle of its frame, which no console has been seen to accept yet (see
+    /// the [module docs](self#not-proven-on-a-console)).
     pub fn pump<T: Transport>(&mut self, bus: &mut T, vblanks: u32, budget: u16) -> Progress {
         // Added up look by look: an interrupt can carry the 16-bit clock past the point where
         // one difference from the start would wrap below the budget again.
