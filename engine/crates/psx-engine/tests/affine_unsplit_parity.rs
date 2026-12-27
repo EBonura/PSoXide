@@ -59,7 +59,10 @@ fn packets_match_frozen_renderer_across_split_cull_and_depth_boundaries() {
             clut: 0x1234,
             uv_offset: [case as u8, (case >> 3) as u8],
             compact: (case % 2) as u8,
-            texture_window_word: 0xe2000000 | ((case as u32) & 0xfffff),
+            // Never `NONE` (case 0 would be): a raw-UV surface without a
+            // window now takes the compact shape, which the frozen copy
+            // predates (see `raw_uv_surfaces_without_a_window_take_one_reset_not_two`).
+            texture_window_word: 0xe2000000 | ((case as u32) & 0xfffff) | 0x100,
             color_command_word: 0x34000000 | ((case as u32 & 1) << 25),
         };
         let surface_new = after::AffineSurface {

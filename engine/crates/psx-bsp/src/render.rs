@@ -3888,7 +3888,9 @@ mod tests {
         let binding = PxbspTextureBinding {
             texture_page: 0x0105,
             clut: 0x1234,
-            texture_window_word: 0xe200_0000,
+            // A real tile window: a binding without one takes the compact
+            // shape (one reset, no selector), which this test is not about.
+            texture_window_word: TextureWindow::power_of_two_tile(0, 0, 64, 64).word(),
             uv_origin: [0; 2],
             page_uv_origin: [0; 2],
             texture_size: [64; 2],

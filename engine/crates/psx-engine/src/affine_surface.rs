@@ -43,14 +43,16 @@
 //! Every piece is keyed into the ordering table by the GTE's average depth
 //! (AVSZ3 or AVSZ4 with the caller's ZSF weights) and dropped when that key
 //! is zero or past the table. A piece wholly beyond one screen edge is
-//! dropped before it is written. Compact (page-local) surfaces emit a
-//! full-window GP0(E2) selector before each GP0(34h/3Ch) textured Gouraud
-//! polygon, because other ordering-table packets (character models) can leave
-//! a nonzero window active between world polygons; windowed surfaces wrap each
-//! polygon in their own GP0(E2) texture-window selector and a full-window
-//! reset, and mark the tag with `WINDOWED_POLYGON_TAG`. Tags carry the packet's data-word
-//! count in bits 24..31 and its ordering-table slot in bits 0..15, ready for
-//! the tagged-stream linker.
+//! dropped before it is written. Compact (page-local) surfaces, and raw-UV
+//! surfaces whose window is `NONE`, emit a full-window GP0(E2) selector before
+//! each GP0(34h/3Ch) textured Gouraud polygon, because other ordering-table
+//! packets (character models) can leave a nonzero window active between world
+//! polygons; under [`SurfaceProfile::window_off_between_packets`] they emit
+//! none. Windowed surfaces wrap each polygon in their own GP0(E2)
+//! texture-window selector and a full-window reset, and mark the tag with
+//! `WINDOWED_POLYGON_TAG`. Tags carry the packet's data-word count in bits
+//! 24..31 and its ordering-table slot in bits 0..15, ready for the
+//! tagged-stream linker.
 
 mod world;
 
@@ -183,6 +185,17 @@ pub struct SurfaceProfile {
     /// Edges of the first-level pieces nearer than this split again. Must
     /// not exceed [`Self::split_once_below`].
     pub split_twice_below: u16,
+    /// Every packet in the ordering tables these surfaces go into keeps the
+    /// window convention of [`psx_gpu::prim::window`]: a packet that sets a
+    /// texture window restores [`TextureWindow::NONE`] inside its own DMA
+    /// node. Surfaces without a window then carry no GP0(E2) at all, one word
+    /// and about 100 GPU clocks less per polygon (console test 3.2, records
+    /// 0x103 against 0x146 to 0x14B).
+    ///
+    /// Only set it once the program's own windowed packets and every engine
+    /// pass it draws with (models, props, sky) restore the window: one that
+    /// does not leaves its window on for the world polygons drawn after it.
+    pub window_off_between_packets: bool,
 }
 
 impl SurfaceProfile {
@@ -197,7 +210,14 @@ impl SurfaceProfile {
         ot_depth: 2048,
         split_once_below: 340,
         split_twice_below: 170,
+        window_off_between_packets: false,
     };
+
+    /// This profile with [`Self::window_off_between_packets`] set to `on`.
+    pub const fn with_window_off_between_packets(mut self, on: bool) -> Self {
+        self.window_off_between_packets = on;
+        self
+    }
 }
 
 /// Result of one batch submission.
@@ -675,6 +695,8 @@ struct PacketSink {
     right: i16,
     bottom: i16,
     ot_depth: u16,
+    /// [`SurfaceProfile::window_off_between_packets`].
+    window_off: bool,
 }
 
 impl PacketSink {
@@ -742,13 +764,17 @@ impl PacketSink {
     #[inline(always)]
     unsafe fn write(&mut self, surface: &AffineSurface, corners: &[&AffineVertex], otz: u16) {
         let quad = corners.len() == 4;
-        let windowed = surface.compact == 0;
+        let raw_uv = surface.compact == 0;
+        // A raw-UV surface whose window is `NONE` reads exactly the texels a
+        // compact one does, so it takes the compact shape: one reset instead
+        // of a selector and a reset that both name the same window.
+        let windowed = raw_uv && surface.texture_window_word != TextureWindow::NONE.word();
         let polygon_words = if quad { QUAD_WORDS } else { TRI_WORDS };
         let mut command = surface.color_command_word & 0xff00_0000;
         if quad {
             command |= QUAD_COMMAND_BIT;
         }
-        let uv_offset = if windowed { surface.uv_offset } else { [0, 0] };
+        let uv_offset = if raw_uv { surface.uv_offset } else { [0, 0] };
         let uv = |vertex: &AffineVertex| {
             u32::from(vertex.uv[0].wrapping_add(uv_offset[0]))
                 | (u32::from(vertex.uv[1].wrapping_add(uv_offset[1])) << 8)
@@ -764,6 +790,10 @@ impl PacketSink {
         if windowed {
             put(((polygon_words + 2) << 24) | WINDOWED_POLYGON_TAG | u32::from(otz));
             put(surface.texture_window_word);
+        } else if self.window_off {
+            // Every packet of the frame restores the window it sets
+            // (`psx_gpu::prim::window`), so none is in force here.
+            put((polygon_words << 24) | u32::from(otz));
         } else {
             // Reset a model's window in this packet's own DMA node: an
             // earlier reset in the world pass is not enough, because world
@@ -1488,6 +1518,7 @@ unsafe fn submit_surface_batch_with<R: Reproject>(
         right: profile.screen_width - 1,
         bottom: profile.screen_height - 1,
         ot_depth: profile.ot_depth,
+        window_off: profile.window_off_between_packets,
     };
     if vertices.is_null() || surfaces.is_null() || output.is_null() || vertex_count == 0 {
         let none = SurfaceSubmit {
@@ -1937,6 +1968,7 @@ mod tests {
         let mut windowed = surface(0, 3, false);
         windowed.color_command_word = 0x3600_0000;
         windowed.uv_offset = [5, 7];
+        windowed.texture_window_word = TILE_WINDOW;
         configure();
         let mut batch = triangle.to_vec();
         batch.extend([AffineVertex::default(); AFFINE_SPLIT_SCRATCH_VERTICES]);
@@ -1954,7 +1986,7 @@ mod tests {
         assert_eq!(result.packets, 1);
         assert_eq!(words[0] >> 24, TRI_WORDS + 2);
         assert_ne!(words[0] & WINDOWED_POLYGON_TAG, 0);
-        assert_eq!(words[1], 0xe200_0000);
+        assert_eq!(words[1], TILE_WINDOW);
         assert_eq!(words[2] >> 24, 0x36);
         assert_eq!(words[4], 5 | (7 << 8) | (0x1234 << 16));
         assert_eq!(words[11], TextureWindow::NONE.word());
@@ -1989,6 +2021,63 @@ mod tests {
         assert_eq!(words[0] & WINDOWED_POLYGON_TAG, 0);
         assert_eq!(words[1], TextureWindow::NONE.word());
         assert_eq!(words[2] >> 24, 0x34);
+    }
+
+    /// A real GP0(E2) window: a 32-texel tile at (64, 0).
+    const TILE_WINDOW: u32 = TextureWindow::power_of_two_tile(64, 0, 32, 32).word();
+
+    /// Words of one triangle submitted with `surface` under `profile`.
+    fn one_triangle(surface: AffineSurface, profile: SurfaceProfile) -> [u32; 64] {
+        let triangle = [
+            vertex([-100, -60, 3000], [0, 0]),
+            vertex([100, -60, 3000], [64, 0]),
+            vertex([0, 60, 3000], [32, 64]),
+        ];
+        configure();
+        let mut batch = triangle.to_vec();
+        batch.extend([AffineVertex::default(); AFFINE_SPLIT_SCRATCH_VERTICES]);
+        let mut words = [0u32; 64];
+        let result = unsafe {
+            submit_surface_batch(
+                batch.as_mut_ptr(),
+                3,
+                &surface,
+                1,
+                words.as_mut_ptr(),
+                profile,
+            )
+        };
+        assert_eq!(result.packets, 1);
+        words
+    }
+
+    #[test]
+    fn raw_uv_surfaces_without_a_window_take_one_reset_not_two() {
+        let mut raw = surface(0, 3, false);
+        raw.uv_offset = [5, 7];
+        let words = one_triangle(raw, SurfaceProfile::THIRD_PERSON);
+        assert_eq!(words[0] >> 24, TRI_WORDS + 1);
+        assert_eq!(words[0] & WINDOWED_POLYGON_TAG, 0);
+        assert_eq!(words[1], TextureWindow::NONE.word());
+        assert_eq!(words[2] >> 24, 0x34);
+        // The UV offset still applies: it belongs to raw UVs, not to windows.
+        assert_eq!(words[4], 5 | (7 << 8) | (0x1234 << 16));
+    }
+
+    #[test]
+    fn under_the_window_convention_only_windowed_surfaces_carry_gp0_e2() {
+        let profile = SurfaceProfile::THIRD_PERSON.with_window_off_between_packets(true);
+        for compact in [true, false] {
+            let words = one_triangle(surface(0, 3, compact), profile);
+            assert_eq!(words[0] >> 24, TRI_WORDS, "compact {compact}");
+            assert_eq!(words[1] >> 24, 0x34, "compact {compact}");
+        }
+        let mut windowed = surface(0, 3, false);
+        windowed.texture_window_word = TILE_WINDOW;
+        let words = one_triangle(windowed, profile);
+        assert_eq!(words[0] >> 24, TRI_WORDS + 2);
+        assert_eq!(words[1], TILE_WINDOW);
+        assert_eq!(words[11], TextureWindow::NONE.word());
     }
 
     fn corner(x: i32, y: i32, u: i32, v: i32) -> ClipCorner {
