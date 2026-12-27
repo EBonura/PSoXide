@@ -151,6 +151,48 @@ fn in_place_grows_with_one_free_block() {
 }
 
 #[test]
+fn fresh_first_moves_to_new_blocks_when_there_is_room() {
+    let mut c = fresh();
+    c.write(NAME, "T", b"first").unwrap();
+    let before = c.find(NAME.as_bytes()).unwrap();
+    c.write_fresh_first(NAME, "T", b"second version", None).unwrap();
+    let after = c.find(NAME.as_bytes()).unwrap();
+    assert_ne!(before, after);
+    let mut buf = [0u8; 32];
+    let n = c.read(NAME, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"second version");
+    assert_eq!(c.free_blocks().unwrap(), DATA_BLOCKS - 1);
+    c.validate_filesystem().unwrap();
+}
+
+#[test]
+fn fresh_first_falls_back_to_the_old_blocks_on_a_full_card() {
+    let mut c = fresh();
+    for i in 0..13 {
+        let mut other = *b"BASLUS-99999OTHER00";
+        other[17] = b'0' + i / 10;
+        other[18] = b'0' + i % 10;
+        c.write(core::str::from_utf8(&other).unwrap(), "OTHER", b"o")
+            .unwrap();
+    }
+    c.write(NAME, "T", b"old").unwrap();
+    assert_eq!(c.free_blocks().unwrap(), 1);
+    let big = [9u8; 10_000];
+    c.write_fresh_first(NAME, "T", &big, None).unwrap();
+    let mut buf = [0u8; 10_000];
+    let n = c.read(NAME, &mut buf).unwrap();
+    assert_eq!(&buf[..n], &big);
+    assert_eq!(c.free_blocks().unwrap(), 0);
+    c.validate_filesystem().unwrap();
+    // Shrinking again on the full card frees the block it no longer needs.
+    c.write_fresh_first(NAME, "T", b"tiny", None).unwrap();
+    let n = c.read(NAME, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"tiny");
+    assert_eq!(c.free_blocks().unwrap(), 1);
+    c.validate_filesystem().unwrap();
+}
+
+#[test]
 fn in_place_shrinks_frees_the_extra_blocks() {
     let mut c = fresh();
     let big = [7u8; 10_000];

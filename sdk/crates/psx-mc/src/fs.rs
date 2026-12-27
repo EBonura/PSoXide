@@ -783,7 +783,22 @@ impl<B: Block> Card<B> {
     /// The trade is safety: a card pulled or power loss mid-write can corrupt the save
     /// (or the card) instead of leaving the previous copy readable.
     pub fn write_in_place(&mut self, name: &str, title: &str, data: &[u8]) -> Result<()> {
-        self.write_in_place_inner(name, title, data, false, data.len() as u32, None)
+        self.write_in_place_inner(name, title, data, false, data.len() as u32, None, false)
+    }
+
+    /// Replace a save, keeping the old copy until the new one is whole when the
+    /// card has room for both, and reusing the old file's blocks only for the
+    /// part that does not fit. With enough free blocks this is as safe as
+    /// [`Card::write`]; on a card too full for that it degrades to
+    /// [`Card::write_in_place`] instead of failing with [`Error::NoSpace`].
+    pub fn write_fresh_first(
+        &mut self,
+        name: &str,
+        title: &str,
+        data: &[u8],
+        icon: Option<&SaveIcon>,
+    ) -> Result<()> {
+        self.write_in_place_inner(name, title, data, false, data.len() as u32, icon, true)
     }
 
     /// Write a save, compressing the payload with LZSS when it helps. `scratch`
@@ -861,6 +876,7 @@ impl<B: Block> Card<B> {
         compressed: bool,
         raw_len: u32,
         icon: Option<&SaveIcon>,
+        fresh_first: bool,
     ) -> Result<()> {
         let name = name.as_bytes();
         validate_name(name)?;
@@ -875,16 +891,30 @@ impl<B: Block> Card<B> {
         let old = self.same_name_blocks(name)?;
         let mut alloc = [0u8; DATA_BLOCKS];
         let mut got = 0;
-        if old.first_entries != 0 {
+        // Free blocks first leaves the old chain untouched while the new one
+        // is written, so an interrupted write keeps the old save readable.
+        if fresh_first {
+            for i in 0..block_count() {
+                if got == need {
+                    break;
+                }
+                if is_free(self.read_dir(i)?[E_STATE]) {
+                    alloc[got] = i as u8;
+                    got += 1;
+                }
+            }
+        }
+        if got < need && old.first_entries != 0 {
             let first = old.first_entries.trailing_zeros() as usize;
             let chain = self.chain(first)?;
-            let take = need.min(chain.len);
+            let take = (need - got).min(chain.len);
             for k in 0..take {
                 alloc[got] = chain.blocks[k] - 1;
                 got += 1;
             }
         }
-        if got < need {
+        // `fresh_first` already took every free block.
+        if got < need && !fresh_first {
             for i in 0..block_count() {
                 if got == need {
                     break;
