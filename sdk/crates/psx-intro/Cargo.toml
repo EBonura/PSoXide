@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[package]
+name         = "psx-intro"
+version      = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description  = "An animated opening for PSoXide games: the Bonnie Studios mark and \"Built with PSoXide\" as light under water, drawn and played in real time. One call; work memory comes from the caller."
+
+[dependencies]
+psx-display = { workspace = true }
+psx-gpu     = { workspace = true }
+psx-io      = { workspace = true }
+psx-math    = { workspace = true }
+psx-pad     = { workspace = true }
+psx-rt      = { workspace = true }
+psx-scene-abi = { path = "../psx-scene-abi" }
+psx-spu     = { workspace = true }
+
+[lints]
+workspace = true
