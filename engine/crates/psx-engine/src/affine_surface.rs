@@ -188,9 +188,9 @@ pub struct SurfaceProfile {
     /// Every packet in the ordering tables these surfaces go into keeps the
     /// window convention of [`psx_gpu::prim::window`]: a packet that sets a
     /// texture window restores [`TextureWindow::NONE`] inside its own DMA
-    /// node. Surfaces without a window then carry no GP0(E2) at all, one word
-    /// and about 100 GPU clocks less per polygon (console test 3.2, records
-    /// 0x103 against 0x146 to 0x14B).
+    /// node. Surfaces without a window then carry no GP0(E2) at all: one word
+    /// less per polygon, and the 33 to 240 GPU clocks a GP0(E2) costs on a
+    /// console after a face (test 3.2; see `psx_gpu::prim::window`).
     ///
     /// Only set it once the program's own windowed packets and every engine
     /// pass it draws with (models, props, sky) restore the window: one that

@@ -6,12 +6,17 @@
 //! [`TriTextured`], [`TriTexturedGouraud`], [`QuadTexturedGouraud`] and
 //! [`QuadTexturedMaterial`] begin with a GP0(E2) word so that a windowed
 //! material cannot leak its window into a face drawn after it when the
-//! ordering table interleaves them. On a console that word costs the GPU
-//! about 100 clocks even when it repeats the window already in force:
-//! hardware test 3.2 drew sixteen 16x32 textured triangles in 9,938 to 9,963
-//! clocks (record 0x103) and in 11,497 to 11,690 with a GP0(E2) before each
-//! (records 0x146 to 0x14B), whatever window the command named. It also
-//! costs the CPU one store and four bytes of packet memory per face.
+//! ordering table interleaves them. On a console that word costs GPU time
+//! even when it repeats the window already in force, because the GPU seems
+//! to finish the face before it first (a **guess** from the numbers: the cost
+//! grows with that face). Hardware test 3.2, 64 Gouraud textured quads with
+//! one command between each: 33 clocks a command after 8x8 quads (records
+//! 0x10DE against 0x10E2), 240 after 48x48 quads (0x10F1 against 0x10F5), and
+//! about 100 after 16x32 triangles (0x103 against 0x146 to 0x14B). GP0(E1)
+//! and GP0(E6) cost the same; GP0(E3) to GP0(E5) cost nothing measurable.
+//! An extra word inside a packet that is not a command costs under one
+//! clock (0x1174 against 0x1175), so the saving is the wait, not the word.
+//! The word still costs the CPU one store and four bytes of packet memory.
 //!
 //! # The convention: the window is off between packets
 //!
