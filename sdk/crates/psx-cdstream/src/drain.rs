@@ -46,6 +46,9 @@ use crate::request::{Request, SECTOR_WORDS};
 const CD_BIT: u32 = 1 << source::CDROM;
 /// Status reads to wait for the data FIFO to fill after a sector interrupt.
 const FIFO_POLLS: u32 = 256;
+/// VBlanks without a stored sector after which [`poll`] looks for an interrupt flag the
+/// handler never ran for. The engine's value ([`crate::LOST_INTERRUPT_VBLANKS`]).
+pub const LOST_INTERRUPT_VBLANKS: u32 = crate::engine::LOST_INTERRUPT_VBLANKS;
 /// Bytes of the private stack the handler runs on: the dispatcher's, shared with
 /// every other handler. The handler is a flat loop with a small frame: the
 /// deepest call measured used 112 bytes (Half-Life, five weapon switches in the
@@ -104,6 +107,8 @@ struct Drain {
     /// VBlank count at the last progress (start or a stored sector).
     stamp: u32,
     timeout: u32,
+    /// Interrupts [`poll`] found waiting in the controller with the handler never run for them.
+    lost: u32,
 }
 
 struct Global(UnsafeCell<Drain>);
@@ -123,6 +128,7 @@ static DRAIN: Global = Global(UnsafeCell::new(Drain {
     error: 0,
     stamp: 0,
     timeout: 0,
+    lost: 0,
 }));
 
 // ------------------------------------------------------------------ handler
@@ -136,8 +142,14 @@ fn on_cd_interrupt() {
     let drain = unsafe { &mut *DRAIN.0.get() };
     let mut cd = token();
     let code = cd.irq_flag_value();
+    handle(drain, &mut cd, code);
+}
+
+/// Act on the controller's interrupt `code`: from the handler, or from [`poll`] when the
+/// controller holds a flag the handler never ran for.
+fn handle(drain: &mut Drain, cd: &mut Cd, code: u8) {
     if code == flag::DATA_READY {
-        take_sector(drain, &mut cd);
+        take_sector(drain, cd);
     } else if code == flag::ERROR {
         let status = cd.read_response_byte();
         let detail = cd.read_response_byte();
@@ -309,6 +321,7 @@ pub unsafe fn start(
             error: 0,
             stamp: psx_rt::interrupts::vblank_count(),
             timeout: timeout_vblanks,
+            lost: drain.lost,
         };
     });
     true
@@ -316,9 +329,23 @@ pub unsafe fn start(
 
 /// Where the drain is. Also runs the no-progress check: a drain that has
 /// stored nothing for the `timeout_vblanks` given to [`start`] fails.
+///
+/// When nothing has landed for [`LOST_INTERRUPT_VBLANKS`] and the controller holds an
+/// interrupt flag, the sector (or error) is taken here as the handler would have: an
+/// interrupt edge that never reached the CPU no longer stalls the read until the watchdog
+/// (see [`lost_interrupts`]).
 #[must_use]
 pub fn poll() -> DrainState {
     with_drain(|drain| {
+        let quiet = psx_rt::interrupts::vblank_count().wrapping_sub(drain.stamp);
+        if drain.state == RUNNING && quiet >= LOST_INTERRUPT_VBLANKS {
+            let mut cd = token();
+            let code = cd.irq_flag_value();
+            if code != 0 {
+                drain.lost = drain.lost.wrapping_add(1);
+                handle(drain, &mut cd, code);
+            }
+        }
         if drain.state == RUNNING
             && psx_rt::interrupts::vblank_count().wrapping_sub(drain.stamp) > drain.timeout
         {
@@ -334,6 +361,14 @@ pub fn poll() -> DrainState {
             _ => DrainState::Idle,
         }
     })
+}
+
+/// Interrupts [`poll`] has found waiting in the controller with the handler never run for
+/// them, since power-on. Zero on a healthy console; a count that climbs means CD interrupt
+/// edges are being lost between the controller and the CPU.
+#[must_use]
+pub fn lost_interrupts() -> u32 {
+    with_drain(|drain| drain.lost)
 }
 
 /// End the drain: the CD source is closed and the state goes back to
