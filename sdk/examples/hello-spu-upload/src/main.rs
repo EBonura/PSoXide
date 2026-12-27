@@ -13,6 +13,11 @@
 //!   cleared by its own DMA channel and the CD input is switched on until
 //!   `is_done`. The copy must be right and the CD input still on afterwards.
 //!
+//! Then WipEout's whole bank (470,544 bytes, the size hardware test 3.2's old
+//! path cut at 347 KB on a console) goes the same way with `upload_adpcm` and
+//! with `begin_upload` looked at once a frame, each read back in pieces and
+//! compared word for word (`SPU UPLOAD BANK ...`).
+//!
 //! The words around the destination must stay zero. The verdict goes to the
 //! TTY (`SPU UPLOAD PASS ...` or `SPU UPLOAD FAIL ...`), after one line for
 //! every length with the scanlines the program spent inside the calls: `wait`
@@ -38,6 +43,8 @@ use psx_spu::{Spu, SpuAddr, Upload};
 /// that are no power of two.
 const LENGTHS: [usize; 7] = [16, 48, 2048, 4096, 16 * 1024, 40_016, 65_520];
 const LONGEST: usize = 65_520;
+/// WipEout's sound bank, the length hardware test 3.2 sent (rows 0x9B1 to 0x9B5).
+const BANK: usize = 470_544;
 const DEST: u32 = 0x2000;
 /// Zeroed and checked on both sides of the destination.
 const MARGIN: usize = 64;
@@ -47,7 +54,7 @@ const DMA_OVERRIDE: u32 = 0x0200_0000;
 const HBLANK_CLOCK: u16 = 0x100;
 
 const WORDS: usize = (LONGEST + 2 * MARGIN) / 4;
-static mut SOURCE: [u32; LONGEST / 4] = [0; LONGEST / 4];
+static mut SOURCE: [u32; BANK / 4] = [0; BANK / 4];
 static mut BACK: [u32; WORDS] = [0; WORDS];
 static ZEROS: [u32; WORDS] = [0; WORDS];
 static mut COPY: [u32; 2048] = [0; 2048];
@@ -102,6 +109,29 @@ fn landed(sent: &[u32]) -> bool {
     let (before, rest) = back.split_at(MARGIN / 4);
     let (samples, after) = rest.split_at(sent.len());
     samples == sent && before.iter().chain(after).all(|&w| w == 0)
+}
+
+/// [`landed`] for a transfer longer than the readback buffer: read back and
+/// compared a piece at a time, margins included.
+fn landed_long(sent: &[u32]) -> bool {
+    // SAFETY: only this function and `landed` use it, never at once.
+    let back = unsafe { &mut *(&raw mut BACK) };
+    let margin = MARGIN / 4;
+    back[..margin].fill(0xdead_beef);
+    read_back(DEST - MARGIN as u32, &mut back[..margin]);
+    let mut right = back[..margin].iter().all(|&w| w == 0);
+    let piece = 4096;
+    for (n, part) in sent.chunks(piece).enumerate() {
+        // Whole blocks of four words, the readback's unit; BANK is one.
+        let out = &mut back[..part.len()];
+        out.fill(0xdead_beef);
+        read_back(DEST + (n * piece * 4) as u32, out);
+        right &= out == part;
+    }
+    let end = DEST + (sent.len() * 4) as u32;
+    back[..margin].fill(0xdead_beef);
+    read_back(end, &mut back[..margin]);
+    right && back[..margin].iter().all(|&w| w == 0)
 }
 
 fn line() -> u16 {
@@ -238,6 +268,52 @@ fn main() {
         number("frames", frames);
         tty::println("");
     }
+    // The whole bank, waited for and in the background, each into zeroed sound RAM.
+    let sent = &source[..BANK / 4];
+    let zero = |spu: &mut Spu| {
+        let mut right = true;
+        let mut at = DEST - MARGIN as u32;
+        let end = DEST + (BANK + MARGIN) as u32;
+        while at < end {
+            let len = ((end - at) as usize).min(ZEROS.len() * 4);
+            right &= spu.upload_adpcm(SpuAddr::new(at), bytes(&ZEROS[..len / 4])).is_ok();
+            at += len as u32;
+        }
+        right
+    };
+    check(zero(&mut spu), "clear", BANK);
+    let from = line();
+    let sound = spu.upload_adpcm(dest, bytes(sent)).is_ok();
+    let waited = line().wrapping_sub(from);
+    check(sound && landed_long(sent), "bank wait", BANK);
+    check(zero(&mut spu) && !landed_long(sent), "clear", BANK);
+    let from = line();
+    // SAFETY: `source` is static and nothing writes to it any more.
+    let upload = unsafe { spu.begin_upload(dest, bytes(sent)) };
+    let begun = line().wrapping_sub(from);
+    let mut frames = 0;
+    loop {
+        interrupts::wait_vblank();
+        interrupts::wait_vblank();
+        frames += 1;
+        if upload.is_done() || frames == 600 {
+            break;
+        }
+    }
+    let from = line();
+    let (back, result) = upload.finish();
+    let finished = line().wrapping_sub(from);
+    spu = back;
+    check(result.is_ok() && landed_long(sent), "bank frame", BANK);
+    tty::print("SPU UPLOAD BANK");
+    number("bytes", BANK as u32);
+    number("wait", waited.into());
+    number("begin", begun.into());
+    number("finish", finished.into());
+    number("frames", frames);
+    tty::println("");
+    let _ = &mut spu;
+
     check(psx_spu::first_upload_fault().is_none(), "timeout", 0);
     tty::print(if failures == 0 {
         "SPU UPLOAD PASS"
