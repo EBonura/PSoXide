@@ -477,29 +477,6 @@ impl<'a, D: Block> Fs<'a, D> {
         Ok(())
     }
 
-    #[inline(never)]
-    #[optimize(size)]
-    fn put(&mut self, bytes: &[u8]) -> Result<()> {
-        for &b in bytes {
-            self.frame[self.at % FRAME_SIZE] = b;
-            self.at += 1;
-            if self.at.is_multiple_of(FRAME_SIZE) {
-                self.flush()?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Write the payload frame holding the last byte put, and start the next one zeroed.
-    #[inline(never)]
-    #[optimize(size)]
-    fn flush(&mut self) -> Result<()> {
-        let frame = self.payload_frame(self.at - 1, Error::NoSpace)?;
-        self.store(frame)?;
-        self.frame.fill(0);
-        Ok(())
-    }
-
     // ---- operations ----
 
     #[inline(never)]
@@ -611,7 +588,7 @@ impl<'a, D: Block> Fs<'a, D> {
     #[optimize(size)]
     fn delete(dev: &mut D, name: &[u8]) -> Result<()> {
         let mut steps = WriteSteps::IDLE;
-        steps.phase = WritePhase::Scan; // of a file of no blocks, which only releases
+        steps.phase = phase::SCAN; // of a file of no blocks, which only releases
         steps.step(dev, name, &[], &[], &DEFAULT_ICON, u32::MAX)?;
         Ok(())
     }
@@ -627,22 +604,22 @@ impl<'a, D: Block> Fs<'a, D> {
         mask
     }
 
-    /// `stranded` without the entries that the file starting at entry `index` reaches, if one
-    /// does. A block's owner name alone is not proof: another file may reach it, and a chain that
-    /// cannot be followed may too, so with one of those on the card nothing is reclaimed.
+    /// Take the entries that the file starting at entry `index` reaches, if one does, out of
+    /// `stranded`. A block's owner name alone is not proof: another file may reach it, and a chain
+    /// that cannot be followed may too, so with one of those on the card nothing is reclaimed.
     #[inline(never)]
     #[optimize(size)]
-    fn unreached(&mut self, index: usize, stranded: u16) -> Result<u16> {
+    fn unreached(&mut self, index: usize, stranded: &mut u16) -> Result<()> {
         self.chain.len = 0;
         self.load_dir(index)?;
-        if self.frame[E_STATE] != ST_FIRST {
-            return Ok(stranded);
+        if self.frame[E_STATE] == ST_FIRST {
+            match self.load_chain(index) {
+                Ok(()) => *stranded &= !self.chain_mask(),
+                Err(Error::Corrupt) => *stranded = 0,
+                Err(e) => return Err(e),
+            }
         }
-        match self.load_chain(index) {
-            Ok(()) => Ok(stranded & !self.chain_mask()),
-            Err(Error::Corrupt) => Ok(0),
-            Err(e) => Err(e),
-        }
+        Ok(())
     }
 
     /// Write the directory entry of block `k` of the file `name` whose blocks are `self.chain`.
@@ -650,31 +627,27 @@ impl<'a, D: Block> Fs<'a, D> {
     #[optimize(size)]
     fn store_entry(&mut self, k: usize, name: &[u8]) -> Result<()> {
         let blocks = self.chain.len;
-        // The NEXT block's directory index.
-        let link = if k + 1 < blocks {
-            self.chain.blocks[k + 1] as u16 - 1
-        } else {
-            LINK_NONE
-        };
         self.frame.fill(0);
-        self.frame[E_STATE] = if k == 0 {
-            ST_FIRST // a single-block file is FIRST with a terminal link
-        } else if link == LINK_NONE {
-            ST_LAST
-        } else {
-            ST_MIDDLE
-        };
-        self.frame[E_LINK] = link as u8;
-        self.frame[E_LINK + 1] = (link >> 8) as u8;
-        let at = if k == 0 {
+        let (state, at) = if k == 0 {
             // Sony's directory field is allocated file size, not payload
             // length: one 0x2000-byte unit for every linked card block.
             let size = (blocks * BLOCK_CAP) as u32;
             self.frame[E_SIZE..E_SIZE + 4].copy_from_slice(&size.to_le_bytes());
-            E_NAME
+            (ST_FIRST, E_NAME) // a single-block file is FIRST with a terminal link
         } else {
-            E_OWNER
+            (ST_MIDDLE, E_OWNER)
         };
+        self.frame[E_STATE] = state;
+        if k + 1 < blocks {
+            // The NEXT block's directory index.
+            self.frame[E_LINK] = self.chain.blocks[k + 1] - 1;
+        } else {
+            self.frame[E_LINK] = LINK_NONE as u8;
+            self.frame[E_LINK + 1] = LINK_NONE as u8;
+            if k != 0 {
+                self.frame[E_STATE] = ST_LAST;
+            }
+        }
         self.frame[at..at + name.len()].copy_from_slice(name);
         self.store_dir(self.chain.blocks[k] as usize - 1)
     }
@@ -934,7 +907,8 @@ impl<'a, D: Block> Fs<'a, D> {
 /// All zero is [`WriteSteps::IDLE`], so a `static` job that holds one stays in `.bss`.
 #[repr(C)]
 pub(crate) struct WriteSteps {
-    phase: WritePhase,
+    /// One of [`phase`]'s.
+    phase: u32,
     cursor: u32,
     need: u32,
     stored_len: u32,
@@ -951,32 +925,32 @@ pub(crate) struct WriteSteps {
     blocks: [u8; DATA_BLOCKS + 1],
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[repr(u32)]
-enum WritePhase {
-    Idle = 0,
+/// What a [`WriteSteps`] does next. The phases run in this order, each for as many units as
+/// [`WriteSteps::step`] says; one with nothing to do has none.
+mod phase {
+    pub const IDLE: u32 = 0;
     /// Directory entry `cursor` is next.
-    Scan,
+    pub const SCAN: u32 = 1;
     /// Entry `cursor` is next to be asked whether its file reaches a stranded block.
-    Owners,
+    pub const OWNERS: u32 = 2;
     /// The new file's blocks are chosen from what the scan found.
-    Choose,
-    Title,
+    pub const CHOOSE: u32 = 3;
+    pub const TITLE: u32 = 4;
     /// Data frame `cursor` is next.
-    Data,
+    pub const DATA: u32 = 5;
     /// `cursor` entries of the new file are written, from the last.
-    Entries,
+    pub const ENTRIES: u32 = 6;
     /// Entries before `cursor` of the old copy's first entries are free.
-    ReleaseFirst,
+    pub const RELEASE_FIRST: u32 = 7;
     /// The same for the rest of the old copy.
-    ReleaseRest,
-    Done,
+    pub const RELEASE_REST: u32 = RELEASE_FIRST + 1;
+    pub const DONE: u32 = 9;
 }
 
 impl WriteSteps {
     /// Nothing started.
     pub(crate) const IDLE: WriteSteps = WriteSteps {
-        phase: WritePhase::Idle,
+        phase: phase::IDLE,
         cursor: 0,
         need: 0,
         stored_len: 0,
@@ -1006,7 +980,7 @@ impl WriteSteps {
             return Err(Error::NoSpace);
         }
         let mut steps = WriteSteps::IDLE;
-        steps.phase = WritePhase::Scan;
+        steps.phase = phase::SCAN;
         steps.need = need as u32;
         steps.stored_len = stored_len as u32;
         steps.raw_len = stored_len as u32;
@@ -1019,14 +993,7 @@ impl WriteSteps {
 
     /// Whether a write has been started and has not finished.
     pub(crate) fn is_started(&self) -> bool {
-        !matches!(self.phase, WritePhase::Idle | WritePhase::Done)
-    }
-
-    /// Go to the first unit of `phase`.
-    #[inline(always)]
-    fn enter(&mut self, phase: WritePhase) {
-        self.phase = phase;
-        self.cursor = 0;
+        !matches!(self.phase, phase::IDLE | phase::DONE)
     }
 
     /// Do at least one unit and at most `budget` (see the type), then say whether the write is
@@ -1043,155 +1010,153 @@ impl WriteSteps {
         icon: &SaveIcon,
         budget: u32,
     ) -> Result<bool> {
-        if self.phase == WritePhase::Idle || stored.len() != self.stored_len as usize {
+        if self.phase == phase::IDLE || stored.len() != self.stored_len as usize {
             return Err(Error::Protocol);
         }
-        let need = self.need as usize;
         let mut fs = Fs::new(dev);
-        // The scan walks other files' chains in `fs.chain`; from `Title` on it is the new file's.
+        let mut spent = 0;
+        while spent < budget.max(1) && self.phase != phase::DONE {
+            self.unit(&mut fs, name, title, stored, icon, &mut spent)?;
+        }
+        Ok(self.phase == phase::DONE)
+    }
+
+    /// One unit of the phase in hand, or the step to the next phase. Adds what it did to `spent`.
+    #[inline(never)]
+    #[optimize(size)]
+    fn unit<D: Block>(
+        &mut self,
+        fs: &mut Fs<'_, D>,
+        name: &[u8],
+        title: &[u8],
+        stored: &[u8],
+        icon: &SaveIcon,
+        spent: &mut u32,
+    ) -> Result<()> {
+        let need = self.need as usize;
+        let i = self.cursor as usize;
+        let units = match self.phase {
+            phase::CHOOSE | phase::TITLE => 1,
+            phase::DATA => (CONTAINER_LEN + stored.len()).div_ceil(FRAME_SIZE),
+            phase::ENTRIES => need,
+            _ => block_count(),
+        };
+        if i >= units {
+            self.phase += 1;
+            self.cursor = 0;
+            return Ok(());
+        }
+        self.cursor += 1;
+        // The scan walks other files' chains in `fs.chain`; from `TITLE` on it is the new
+        // file's.
         fs.chain.blocks.copy_from_slice(&self.blocks[..DATA_BLOCKS]);
         fs.chain.len = need;
-        let mut spent = 0u32;
-        while spent < budget.max(1) {
-            let i = self.cursor as usize;
-            match self.phase {
-                WritePhase::Scan => {
-                    if i == block_count() {
-                        self.stranded &= !self.all_entries;
-                        self.enter(if self.stranded == 0 {
-                            WritePhase::Choose
-                        } else {
-                            WritePhase::Owners
-                        });
-                        continue;
-                    }
-                    fs.load_dir(i)?;
-                    spent += 1;
-                    let bit = 1 << i;
-                    match fs.frame[E_STATE] {
-                        state if is_free(state) => self.free |= bit,
-                        ST_FIRST if dir::entry_matches(name, &fs.frame, E_NAME, false) => {
-                            fs.load_chain(i)?;
-                            spent += fs.chain.len as u32;
-                            self.first_entries |= bit;
-                            self.all_entries |= fs.chain_mask();
-                        }
-                        ST_MIDDLE | ST_LAST
-                            if dir::entry_matches(name, &fs.frame, E_OWNER, false) =>
-                        {
-                            self.stranded |= bit;
-                        }
-                        _ => {}
-                    }
-                    self.cursor += 1;
-                }
-                WritePhase::Owners => {
-                    if i == block_count() {
-                        self.enter(WritePhase::Choose);
-                        continue;
-                    }
-                    self.stranded = fs.unreached(i, self.stranded)?;
-                    spent += 1 + fs.chain.len as u32;
-                    self.cursor += 1;
-                }
-                // First the blocks a cut-off save of this name stranded, reused in place so
-                // recovering them costs no extra write, then those free now. The old file's blocks
-                // are not free, so a replacement needs room for both copies, and one that does not
-                // fit is refused before any write.
-                WritePhase::Choose => {
-                    fs.chain.len = 0;
-                    for from in [&mut self.stranded, &mut self.free] {
-                        for i in 0..block_count() {
-                            if *from & (1 << i) != 0 && fs.chain.len < need {
-                                fs.chain.blocks[fs.chain.len] = i as u8 + 1;
-                                fs.chain.len += 1;
-                                *from &= !(1 << i);
-                            }
-                        }
-                    }
-                    if fs.chain.len < need {
-                        return Err(Error::NoSpace);
-                    }
-                    self.blocks[..DATA_BLOCKS].copy_from_slice(&fs.chain.blocks);
-                    self.enter(if need == 0 {
-                        WritePhase::ReleaseFirst // a delete
+        let bit = 1u16 << i.min(15);
+        *spent += 1;
+        match self.phase {
+            phase::SCAN => {
+                fs.load_dir(i)?;
+                let state = fs.frame[E_STATE];
+                let first = state == ST_FIRST;
+                let at = if first { E_NAME } else { E_OWNER };
+                if is_free(state) {
+                    self.free |= bit;
+                } else if matches!(state, ST_FIRST | ST_MIDDLE | ST_LAST)
+                    && dir::entry_matches(name, &fs.frame, at, false)
+                {
+                    if first {
+                        fs.load_chain(i)?;
+                        *spent += fs.chain.len as u32;
+                        self.first_entries |= bit;
+                        self.all_entries |= fs.chain_mask();
                     } else {
-                        WritePhase::Title
-                    });
-                }
-                WritePhase::Title => {
-                    fs.write_title(title, icon)?;
-                    spent += 2;
-                    self.enter(WritePhase::Data);
-                }
-                // The container header and the payload, one frame of them.
-                WritePhase::Data => {
-                    let from = i * FRAME_SIZE;
-                    let end = CONTAINER_LEN + stored.len();
-                    if from >= end {
-                        self.enter(WritePhase::Entries);
-                        continue;
+                        self.stranded |= bit;
                     }
-                    fs.frame.fill(0);
-                    fs.at = from + 2 * FRAME_SIZE;
-                    if i == 0 {
-                        for word in [
-                            u32::from_le_bytes(CONTAINER_MAGIC),
-                            self.flags,
-                            self.raw_len,
-                            self.stored_len,
-                        ] {
-                            fs.put(&word.to_le_bytes())?;
-                        }
-                    }
-                    let to = (from + FRAME_SIZE).min(end) - CONTAINER_LEN;
-                    fs.put(&stored[from.saturating_sub(CONTAINER_LEN)..to])?;
-                    if !fs.at.is_multiple_of(FRAME_SIZE) {
-                        fs.flush()?; // the final partial frame, zero-padded
-                    }
-                    spent += 1;
-                    self.cursor += 1;
                 }
-                // Directory entries with the link chain, name + size in the first. The first entry
-                // goes last: a file appears only once its whole chain is in place, so a card
-                // pulled before then still holds the old save.
-                WritePhase::Entries => {
-                    if i == need {
-                        self.enter(WritePhase::ReleaseFirst);
-                        continue;
-                    }
-                    fs.store_entry(need - 1 - i, name)?;
-                    spent += 1;
-                    self.cursor += 1;
+                Ok(())
+            }
+            phase::OWNERS => {
+                self.stranded &= !self.all_entries;
+                if self.stranded == 0 {
+                    *spent -= 1;
+                    return Ok(());
                 }
-                // The new save is whole. Release the old one, first entry first so it disappears in
-                // one frame write.
-                WritePhase::ReleaseFirst | WritePhase::ReleaseRest => {
-                    let first = self.phase == WritePhase::ReleaseFirst;
-                    if i == block_count() {
-                        self.enter(if first {
-                            WritePhase::ReleaseRest
+                let done = fs.unreached(i, &mut self.stranded);
+                *spent += fs.chain.len as u32;
+                done
+            }
+            // First the blocks a cut-off save of this name stranded, reused in place so
+            // recovering them costs no extra write, then those free now. The old file's blocks
+            // are not free, so a replacement needs room for both copies, and one that does not
+            // fit is refused before any write.
+            phase::CHOOSE => {
+                *spent -= 1;
+                let from = u32::from(self.stranded) | u32::from(self.free) << DATA_BLOCKS;
+                let mut n = 0;
+                for k in 0..2 * block_count() {
+                    if from >> k & 1 != 0 && n < need {
+                        self.stranded &= !((1u32 << k) as u16);
+                        self.blocks[n] = if k < DATA_BLOCKS {
+                            k + 1
                         } else {
-                            WritePhase::Done
-                        });
-                        continue;
-                    }
-                    let mask = if first {
-                        self.first_entries
-                    } else {
-                        (self.all_entries | self.stranded) & !self.first_entries
-                    };
-                    self.cursor += 1;
-                    if mask & (1 << i) != 0 {
-                        fs.store_free(i)?;
-                        spent += 1;
+                            k + 1 - DATA_BLOCKS
+                        } as u8;
+                        n += 1;
                     }
                 }
-                WritePhase::Done => return Ok(true),
-                WritePhase::Idle => return Err(Error::Protocol),
+                if need == 0 {
+                    self.phase = phase::ENTRIES; // a delete: no title, data or entries
+                    self.cursor = 0;
+                }
+                if n < need {
+                    Err(Error::NoSpace)
+                } else {
+                    Ok(())
+                }
+            }
+            phase::TITLE => {
+                *spent += 1; // two frames
+                fs.write_title(title, icon)
+            }
+            // The container header and the payload, one frame of them.
+            phase::DATA => {
+                fs.frame.fill(0);
+                let mut room = &mut fs.frame[..];
+                if i == 0 {
+                    for word in [
+                        u32::from_le_bytes(CONTAINER_MAGIC),
+                        self.flags,
+                        self.raw_len,
+                        self.stored_len,
+                    ] {
+                        room[..4].copy_from_slice(&word.to_le_bytes());
+                        room = &mut room[4..];
+                    }
+                }
+                let rest = &stored[(i * FRAME_SIZE).saturating_sub(CONTAINER_LEN)..];
+                let n = rest.len().min(room.len());
+                room[..n].copy_from_slice(&rest[..n]);
+                fs.store(fs.payload_frame((i + 2) * FRAME_SIZE, Error::NoSpace)?)
+            }
+            // Directory entries with the link chain, name + size in the first. The first entry
+            // goes last: a file appears only once its whole chain is in place, so a card
+            // pulled before then still holds the old save.
+            phase::ENTRIES => fs.store_entry(need - 1 - i, name),
+            // The new save is whole. Release the old one, first entry first so it disappears in
+            // one frame write.
+            _ => {
+                let mask = if self.phase == phase::RELEASE_REST {
+                    (self.all_entries | self.stranded) & !self.first_entries
+                } else {
+                    self.first_entries
+                };
+                if mask & bit == 0 {
+                    *spent -= 1;
+                    return Ok(());
+                }
+                fs.store_free(i)
             }
         }
-        Ok(self.phase == WritePhase::Done)
     }
 }
 

@@ -15,6 +15,25 @@ struct Owned {
 }
 
 impl<D: Block> Fs<'_, D> {
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        for &b in bytes {
+            self.frame[self.at % FRAME_SIZE] = b;
+            self.at += 1;
+            if self.at.is_multiple_of(FRAME_SIZE) {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the payload frame holding the last byte put, and start the next one zeroed.
+    fn flush(&mut self) -> Result<()> {
+        let frame = self.payload_frame(self.at - 1, Error::NoSpace)?;
+        self.store(frame)?;
+        self.frame.fill(0);
+        Ok(())
+    }
+
     /// The entries of every file called `name`, and the ones a cut-off save or delete of it left
     /// behind. Normally one file, but a card pulled during a replacement can leave the old and
     /// new copies both.
@@ -45,7 +64,7 @@ impl<D: Block> Fs<'_, D> {
         // The name alone is not proof. Another file may reach the block, and a chain that cannot
         // be followed may too, so with one of those on the card nothing is reclaimed.
         for i in 0..block_count() {
-            owned.stranded = self.unreached(i, owned.stranded)?;
+            self.unreached(i, &mut owned.stranded)?;
         }
         Ok(owned)
     }
