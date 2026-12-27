@@ -118,6 +118,7 @@ impl TextureWindow {
     ///
     /// Under the window convention in [`crate::prim::window`] a face with
     /// this window needs no GP0(E2) at all.
+    #[must_use]
     pub const fn is_none(self) -> bool {
         self.mask_x == 0 && self.mask_y == 0 && self.offset_x == 0 && self.offset_y == 0
     }
@@ -213,6 +214,7 @@ impl TexturedPacketMaterial {
 
     /// True when the GP0(E2) word selects a window other than
     /// [`TextureWindow::NONE`]; see [`crate::prim::window`].
+    #[must_use]
     pub const fn has_window(self) -> bool {
         self.tex_window_word != TextureWindow::NONE.word()
     }
@@ -260,6 +262,7 @@ impl TexturedGouraudPacketMaterial {
 
     /// True when the GP0(E2) word selects a window other than
     /// [`TextureWindow::NONE`]; see [`crate::prim::window`].
+    #[must_use]
     pub const fn has_window(self) -> bool {
         self.tex_window_word != TextureWindow::NONE.word()
     }
@@ -375,6 +378,7 @@ impl TextureMaterial {
 
     /// True when the material repeats a sub-rectangle through a texture
     /// window, so its faces need GP0(E2); see [`crate::prim::window`].
+    #[must_use]
     pub const fn has_texture_window(self) -> bool {
         !self.texture_window.is_none()
     }

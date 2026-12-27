@@ -88,6 +88,7 @@ const fn retag(source_tag: u32, words: u8) -> u32 {
 /// window convention in force before the first face of a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C, align(4))]
+#[allow(clippy::exhaustive_structs)] // closed by hardware: the GP0 words of one node
 pub struct TextureWindowPacket {
     /// OT linkage.
     pub tag: u32,
@@ -103,6 +104,7 @@ impl TextureWindowPacket {
     pub const NONE: Self = Self::new(TextureWindow::NONE);
 
     /// A packet that sets `window`.
+    #[must_use]
     pub const fn new(window: TextureWindow) -> Self {
         Self {
             tag: 0,
@@ -115,6 +117,7 @@ impl ClassicTriTextured {
     /// Build a compact flat-tinted textured triangle from a material. The
     /// material's texture window is not encoded; see the
     /// [window convention](crate::prim::window).
+    #[must_use]
     pub const fn with_material(
         verts: [(i16, i16); 3],
         uvs: [(u8, u8); 3],
@@ -124,6 +127,7 @@ impl ClassicTriTextured {
     }
 
     /// Build a compact packet from UV words and prepacked material words.
+    #[must_use]
     pub const fn with_packet_material_packed_uv_words(
         verts: [(i16, i16); 3],
         uv_words: [u16; 3],
@@ -142,6 +146,7 @@ impl ClassicTriTextured {
     }
 
     /// The same face as `windowed`, without its GP0(E2) word.
+    #[must_use]
     pub const fn without_window(windowed: &TriTextured) -> Self {
         Self {
             tag: retag(windowed.tag, Self::WORDS),
@@ -174,6 +179,7 @@ impl ClassicTriTexturedGouraud {
     /// Build a compact textured Gouraud triangle from a material. The
     /// material's texture window is not encoded; see the
     /// [window convention](crate::prim::window).
+    #[must_use]
     pub const fn with_material(
         verts: [(i16, i16); 3],
         uvs: [(u8, u8); 3],
@@ -186,6 +192,7 @@ impl ClassicTriTexturedGouraud {
     }
 
     /// Build a compact packet from UV words and prepacked material words.
+    #[must_use]
     pub const fn with_packet_material_packed_uv_words(
         verts: [(i16, i16); 3],
         uv_words: [u16; 3],
@@ -210,6 +217,7 @@ impl ClassicTriTexturedGouraud {
     }
 
     /// The same face as `windowed`, without its GP0(E2) word.
+    #[must_use]
     pub const fn without_window(windowed: &TriTexturedGouraud) -> Self {
         Self {
             tag: retag(windowed.tag, Self::WORDS),
@@ -267,6 +275,7 @@ impl ClassicQuadTexturedGouraud {
     /// and the hardware split are as for [`QuadTexturedGouraud`]. The
     /// material's texture window is not encoded; see the
     /// [window convention](crate::prim::window).
+    #[must_use]
     pub const fn with_material(
         verts: [(i16, i16); 4],
         uvs: [(u8, u8); 4],
@@ -281,6 +290,7 @@ impl ClassicQuadTexturedGouraud {
     /// Build a compact packet from UV words and prepacked material words.
     /// `material` holds the triangle command, as
     /// [`QuadTexturedGouraud::with_packet_material_packed_uv_words`] expects.
+    #[must_use]
     pub const fn with_packet_material_packed_uv_words(
         verts: [(i16, i16); 4],
         uv_words: [u16; 4],
@@ -293,6 +303,7 @@ impl ClassicQuadTexturedGouraud {
     }
 
     /// The same face as `windowed`, without its GP0(E2) word.
+    #[must_use]
     pub const fn without_window(windowed: &QuadTexturedGouraud) -> Self {
         Self {
             tag: retag(windowed.tag, Self::WORDS),
@@ -339,6 +350,7 @@ impl QuadTextured {
     /// material words. `material` holds the triangle command (as
     /// [`TexturedPacketMaterial::from_texture`] builds it); the quad bit is
     /// added here.
+    #[must_use]
     pub const fn with_packet_material_packed_uv_words(
         verts: [(i16, i16); 4],
         uv_words: [u16; 4],
@@ -359,6 +371,7 @@ impl QuadTextured {
     }
 
     /// The same face as `windowed`, without its GP0(E2) word.
+    #[must_use]
     pub const fn without_window(windowed: &QuadTexturedMaterial) -> Self {
         Self {
             tag: retag(windowed.tag, Self::WORDS),
@@ -382,6 +395,7 @@ macro_rules! window_scoped {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(C, align(4))]
+        #[allow(clippy::exhaustive_structs)] // closed by hardware: the GP0 words of one node
         pub struct $name {
             /// OT linkage.
             pub tag: u32,
@@ -399,11 +413,13 @@ macro_rules! window_scoped {
 
             /// Wrap `face` in `window`. The face's staged slot or link is
             /// kept, and its word count replaced if it carried one.
+            #[must_use]
             pub const fn new(window: TextureWindow, face: &$face) -> Self {
                 Self::with_window_word(window.word(), face)
             }
 
             /// [`Self::new`] with an already encoded GP0(E2) word.
+            #[must_use]
             pub const fn with_window_word(tex_window: u32, face: &$face) -> Self {
                 // SAFETY: `$face` is `#[repr(C, align(4))]` with a `u32` tag
                 // followed by exactly `WORDS` `u32` fields (checked by the

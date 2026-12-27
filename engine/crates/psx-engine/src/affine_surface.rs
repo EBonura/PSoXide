@@ -214,6 +214,7 @@ impl SurfaceProfile {
     };
 
     /// This profile with [`Self::window_off_between_packets`] set to `on`.
+    #[must_use]
     pub const fn with_window_off_between_packets(mut self, on: bool) -> Self {
         self.window_off_between_packets = on;
         self
