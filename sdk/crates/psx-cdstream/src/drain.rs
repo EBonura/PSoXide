@@ -50,9 +50,11 @@ const FIFO_POLLS: u32 = 256;
 /// handler never ran for. The engine's value ([`crate::LOST_INTERRUPT_VBLANKS`]).
 pub const LOST_INTERRUPT_VBLANKS: u32 = crate::engine::LOST_INTERRUPT_VBLANKS;
 /// Bytes of the private stack the handler runs on: the dispatcher's, shared with
-/// every other handler. The handler is a flat loop with a small frame: the
-/// deepest call measured used 112 bytes (Half-Life, five weapon switches in the
-/// emulator), and the dispatcher's saved context takes 112 more.
+/// every other handler. The handler is a flat loop with a small frame: its
+/// deepest path in `hello-cddrain` is 64 bytes by `stack-guard`'s walk, and the
+/// deepest call measured used 112 (Half-Life, five weapon switches in the
+/// emulator, before sectors were fetched by DMA). The dispatcher's saved context
+/// takes 112 more.
 pub const DRAIN_STACK_BYTES: usize = psx_rt::dispatch::STACK_BYTES;
 
 /// Where a drain stands.

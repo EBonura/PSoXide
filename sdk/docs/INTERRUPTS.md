@@ -32,8 +32,9 @@ returns. Handlers never nest, so one stack serves all of them.
 ## The stack size, and how a program picks it
 
 The stack is 512 bytes in `.bss` because that fits the deepest handler known with room to spare
-(the CD transport's counted, lean and single handlers use 80 to 88 bytes of frames, the 112-byte
-context comes on top). A program short of RAM sets the size itself, with the build variable
+(the CD transport's counted, lean and single handlers used 80 to 88 bytes of frames before they
+fetched sectors by DMA, `drain` uses 64 with it, the 112-byte context comes on top; measure your own
+image, see below). A program short of RAM sets the size itself, with the build variable
 `PSX_DISPATCH_STACK_BYTES`, a multiple of 16 from 128 to 4096. `psx-rt`'s `build.rs` writes it
 into the crate's source, so a compiler cache keys on it; there is no cargo feature. Set it in the
 environment of the guest build or, as for `PSX_HAZARD_TRAMPOLINE_WORDS`, in the `[env]` table of

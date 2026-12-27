@@ -44,8 +44,9 @@ use crate::interrupts::__psx_rt_irq;
 /// `.cargo/config.toml`; `build.rs` writes it into the crate source, so a compiler cache keys on
 /// it, and no cargo feature is involved). The saved context takes the top [`CONTEXT_BYTES`]
 /// (112), which leaves 400 for the handler at the default. The deepest handler known used 248
-/// (psx-cdstream's transport in a Half-Life build, emulator); the transport's deepest path in
-/// `hello-cdstream` is 168 bytes and `drain`'s 32, by a static walk of the linked image (the
+/// (psx-cdstream's transport in a Half-Life build, emulator, before it fetched sectors by DMA).
+/// With the DMA fetch the transport used 204 in `hello-cdstream`'s emulator run and `drain` 44 in
+/// `hello-cddrain`'s, whose deepest path is 64 by a static walk of the linked image (the
 /// `stack-guard` tool's). The old per-wrapper stacks were 768 and the OoT music pump's 1,024.
 /// One stack serves all of them because handlers never nest; [`stack_unused_bytes`] tells a run
 /// how much it used.

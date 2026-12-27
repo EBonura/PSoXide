@@ -2,8 +2,9 @@
 
 Numbers from hardware test 3.2, run on one PAL SCPH-9002 in NTSC mode on 27 December 2026.
 Every figure is the console's own count in CPU clocks (33.87 MHz) for a whole drawing list,
-divided where it says so. The record number (four hex digits) finds the row in the test's
-`all-values.csv`. Anything that is only a reading of the numbers is marked **guess**.
+divided where it says so. The record number (four hex digits) is the test's own; the
+full list of values is not in this repository. Anything that is only a reading of the numbers
+is marked **guess**.
 
 The GPU draws while the CPU builds the next frame, so GPU time only costs frame rate when the
 frame waits for the GPU. Whole game views agree with the emulator to about 4 percent
