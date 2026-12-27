@@ -330,6 +330,10 @@ fn main() {
     let font = FontAtlas::upload(&BASIC, FONT_TPAGE, FONT_CLUT);
 
     let (cases, failures) = run_all();
+    // The SDK's own development check: how deep the stack went (feature `mem-watch`).
+    psx_rt::watch::report_stack();
+    static FAILURES: psx_rt::watch::Peak = psx_rt::watch::Peak::new("memprobe failures");
+    FAILURES.note(failures as usize, 1);
     if failures == 0 {
         tty::print("MEMPROBE PASS cases=");
         tty::print_hex_u32(cases);
