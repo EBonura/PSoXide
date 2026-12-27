@@ -276,7 +276,9 @@ fn main() {
         let end = DEST + (BANK + MARGIN) as u32;
         while at < end {
             let len = ((end - at) as usize).min(ZEROS.len() * 4);
-            right &= spu.upload_adpcm(SpuAddr::new(at), bytes(&ZEROS[..len / 4])).is_ok();
+            right &= spu
+                .upload_adpcm(SpuAddr::new(at), bytes(&ZEROS[..len / 4]))
+                .is_ok();
             at += len as u32;
         }
         right
