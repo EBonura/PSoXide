@@ -95,6 +95,8 @@ fn main() {
     spu::set_cd_volume(CdVolume::MAX, CdVolume::MAX);
     spu::enable_cd_audio(true);
 
+    // The lookup's time limit reads the VBlank count, which stands still until this.
+    psx_rt::interrupts::install_vblank_counter();
     let (file, cd) = find_songs(peripherals.cd);
     let mut player = Player::new(cd);
     let mut port = peripherals.controller_port;
