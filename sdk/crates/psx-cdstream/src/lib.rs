@@ -86,6 +86,36 @@
 //! }
 //! ```
 //!
+//! # Queue the next piece before this one ends
+//!
+//! The cheapest way to read several pieces is to have the next request queued while the one
+//! before it still runs. On the console (hardware test 3.2) a queued request that starts at the
+//! sector after the active one's last followed 12 of 12 times with no new seek, 102 to 104
+//! scanlines after it (`0x1A90`, `0x1A91`); 48 sectors in queued requests of 1, 2, 4 or 8 took
+//! 4,883, 4,784, 4,570 and 4,169 lines. Asked one by one, waiting for each to finish before
+//! submitting the next, every request paid a restart instead: 1,753, 2,157, 2,515 and 12,144
+//! lines a request (`0x1A9B`). So:
+//!
+//! - Submit every piece of a layout-ordered group up front (up to [`QUEUE_DEPTH`] behind the
+//!   active one), or keep two in flight and submit the next as each finishes, as Cortex
+//!   Ignition's staging ring does. Do not wait for [`RequestState::Finished`] before
+//!   submitting the next piece of the same run.
+//! - Keep calling [`service`] (or `state`, `is_idle`) once a frame while anything is queued:
+//!   it is what finds a lost answer (see above).
+//! - The single-transfer fronts ([`single`], [`lean`], [`counted`]) have no queue, so each of
+//!   their requests pays the restart. They suit a loader that decodes one piece while it lands
+//!   and then parks the head ([`Request::park`]) where the next one starts, which hides the
+//!   seek behind the decode; a loader that reads pieces back to back goes faster on the crate
+//!   root.
+//!
+//! Streamed music beside a room that loads (a 32 KB ring for one ear, ten seconds, console):
+//! one or two sectors a music request kept the ring at least 17,769 and 18,607 bytes full
+//! (`0x1AA1`, `0x1AA3`); four came within 2,780 bytes of running dry (`0x1AA5`); two music
+//! requests of two queued together ran dry for 894 lines (`0x1AA7`), which the emulator did not
+//! show. Ask for one or two music sectors at a time, one request queued. A music request with a
+//! more urgent [`Priority`] than the room's is taken before the room's queued pieces (the
+//! queue's order); whether that keeps the ring fuller on a console has not been measured.
+//!
 //! # One transfer at a time
 //!
 //! A program that reads one chunk at a time (a loader that decodes each chunk as its sectors land,
