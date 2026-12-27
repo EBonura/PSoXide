@@ -49,6 +49,13 @@
 //! directory, runs them against a staged copy, then sends the writes one per
 //! step with the commit waits spread over vblanks. See the [`job`] docs.
 //!
+//! One frame transaction still holds the CPU for its 140 bytes (130 to 150
+//! lines on a console, hardware test 3.2). A [`FrameTransfer`] (feature `hw`)
+//! moves the frame a byte at a time from a line interrupt or a bounded
+//! [`FrameTransfer::pump`], and [`CardJob::step_beside`] runs the whole job on
+//! it, so a save costs a picture only the filesystem's own work. See the
+//! [`beside`] docs.
+//!
 //! All logic below the transport is pure and covered by host unit tests
 //! (`cargo test --no-default-features`, optionally `--features compress`).
 
