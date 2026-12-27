@@ -764,31 +764,7 @@ impl PacketSink {
     /// `self.next` must have room for the polygon's packet.
     #[inline(always)]
     unsafe fn write(&mut self, surface: &AffineSurface, corners: &[&AffineVertex], otz: u16) {
-        // SAFETY: forwarded; the callers pass three or four corners.
-        unsafe {
-            match *corners {
-                [a, b, c, d] => self.write_corners(surface, [a, b, c, d], otz),
-                [a, b, c] => self.write_corners(surface, [a, b, c], otz),
-                _ => {}
-            }
-        }
-    }
-
-    /// [`Self::write`] for `N` corners. Every load comes before the first
-    /// store: on a console a load right behind a store waits about five
-    /// clocks for it (hardware test 3.2, records 0x1D01 to 0x1D0C), and
-    /// written by turns this packet paid that once per word.
-    ///
-    /// # Safety
-    /// As [`Self::write`].
-    #[inline(always)]
-    unsafe fn write_corners<const N: usize>(
-        &mut self,
-        surface: &AffineSurface,
-        corners: [&AffineVertex; N],
-        otz: u16,
-    ) {
-        let quad = N == 4;
+        let quad = corners.len() == 4;
         let raw_uv = surface.compact == 0;
         // A raw-UV surface whose window is `NONE` reads exactly the texels a
         // compact one does, so it takes the compact shape: one reset instead
@@ -800,31 +776,10 @@ impl PacketSink {
             command |= QUAD_COMMAND_BIT;
         }
         let uv_offset = if raw_uv { surface.uv_offset } else { [0, 0] };
-        let attribute = |index: usize| match index {
-            0 => u32::from(surface.clut) << 16,
-            1 => u32::from(surface.tpage) << 16,
-            _ => 0,
+        let uv = |vertex: &AffineVertex| {
+            u32::from(vertex.uv[0].wrapping_add(uv_offset[0]))
+                | (u32::from(vertex.uv[1].wrapping_add(uv_offset[1])) << 8)
         };
-        // Loads: every corner word, then the fade, before anything is stored.
-        let mut colors = corners.map(|corner| corner.color & 0x00ff_ffff);
-        let screens = corners.map(screen_word);
-        let mut uvs = [0u32; N];
-        for (index, corner) in corners.iter().enumerate() {
-            uvs[index] = u32::from(corner.uv[0].wrapping_add(uv_offset[0]))
-                | (u32::from(corner.uv[1].wrapping_add(uv_offset[1])) << 8)
-                | attribute(index);
-        }
-        // SAFETY: as in `set_depth_fade`.
-        let (fade_start, fade_rate) = unsafe { (DEPTH_FADE_START, DEPTH_FADE_RATE_Q16) };
-        if fade_start != u32::MAX {
-            for (color, corner) in colors.iter_mut().zip(corners) {
-                *color = faded(*color, corner.depth, fade_start, fade_rate);
-            }
-        }
-        colors[0] |= command;
-        let packets = self.packets + 1;
-        let triangles = self.triangles + if quad { 2 } else { 1 };
-        // Stores, back to back.
         let mut word = self.next;
         let mut put = |value: u32| {
             // SAFETY: the caller reserved room for the whole packet.
@@ -847,17 +802,28 @@ impl PacketSink {
             put(((polygon_words + 1) << 24) | u32::from(otz));
             put(TextureWindow::NONE.word());
         }
-        for index in 0..N {
-            put(colors[index]);
-            put(screens[index]);
-            put(uvs[index]);
+        // SAFETY: as in `set_depth_fade`.
+        let (fade_start, fade_rate) = unsafe { (DEPTH_FADE_START, DEPTH_FADE_RATE_Q16) };
+        for (index, corner) in corners.iter().enumerate() {
+            let mut color = corner.color & 0x00ff_ffff;
+            if fade_start != u32::MAX {
+                color = faded(color, corner.depth, fade_start, fade_rate);
+            }
+            put(if index == 0 { command | color } else { color });
+            put(screen_word(corner));
+            let attribute = match index {
+                0 => u32::from(surface.clut) << 16,
+                1 => u32::from(surface.tpage) << 16,
+                _ => 0,
+            };
+            put(uv(corner) | attribute);
         }
         if windowed {
             put(TextureWindow::NONE.word());
         }
         self.next = word;
-        self.packets = packets;
-        self.triangles = triangles;
+        self.packets += 1;
+        self.triangles += if quad { 2 } else { 1 };
     }
 }
 
