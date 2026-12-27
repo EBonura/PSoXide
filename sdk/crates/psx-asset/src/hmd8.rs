@@ -554,7 +554,9 @@ impl Model {
     /// `data` to it (every model but [`Model::EMPTY`] does). Borrows `data`
     /// only for the call, so [`Model::compact_visible_bodies`] can lay out a
     /// buffer it holds by `&mut`. The detached model never leaves this
-    /// module: its offsets describe a blob it does not hold.
+    /// module: its offsets describe a blob it does not hold. Runs once per loaded model, so it
+    /// is built for size.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     fn layout(data: &[u8], max_verts: usize) -> (Model, bool) {
         if data.len() < HMD7_HEADER_BYTES || data.get(0..4) != Some(b"HMD8") {
             return (Self::EMPTY, false);

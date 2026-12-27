@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `psx-asset`: the checks a model gets when it is loaded (`hmd8` and the track check of `hma1`) are compiled for size on the console. Decoding and drawing are unchanged.
 - `psx_residency::arena::Registry::bind_calls` checks the whole call table of an installed module once, and `invoke_bound` then takes a lease by table and selector: a few loads and two stores a call. Each lease still checks that the module is current and that every veneer is trapped. `invoke_veneered` is unchanged.
 - `psx-seq`: a player whose channels have not changed since the last update skips their volume and pan pass, a note whose channel asks for no vibrato stops stepping it until the channel does, and the steady path reads each note field once. Only the time changes: the notes and the register writes stay the same.
 - `psx-mc`: a card frame, blocking or beside the program, first ends a pad read that `AheadControllers` left on the port, with the pad's `/CS` gap after it. Forgetting `abandon` made every card frame fail on a console (hardware test 3.3, 20 of 20). `AheadControllers` begins no read while a card frame holds the port, and a read a card frame ended is not counted as a failure, so saving does not switch it off. New `Transport::end_held`.
