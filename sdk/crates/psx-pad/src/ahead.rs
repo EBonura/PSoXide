@@ -204,6 +204,9 @@ impl<const ANALOG: bool> AheadControllers<ANALOG> {
 
     /// Read `port` once, finishing the read [`pump`](Self::pump) began, and return its latest
     /// clean state.
+    ///
+    /// A game that reads both ports polls the one it pumps first: a poll of the other port gives
+    /// up the read under way, which counts as one of the [`STRIKES`].
     #[inline(never)]
     pub fn poll<T: Transport>(&mut self, bus: &mut T, port: Port) -> &PadState {
         if let Stage::Sent(sent) = self.stage {
