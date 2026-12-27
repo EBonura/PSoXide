@@ -1117,13 +1117,17 @@ pub const IRQ_ACK_READS: u32 = 256;
 /// dropped. Acknowledge the CPU's `I_STAT` bit 9 after this returns, so an
 /// edge raised before the address moved is not left pending.
 ///
+/// `next` must be another address than the block being played. Hardware test 3.3 took 25
+/// interrupts at once when it gave the same address again each time, and one per 1,263 to 1,268
+/// lines, as the ring should, when it moved between the ring's start and its middle.
+///
 /// Why: hardware test 3.2 (records `0xA2E`, `0x1AE0`, `0x1AE1`). After the
 /// enable bit was cleared SPUSTAT's flag still read set, and a handler that
 /// disabled and enabled back to back with the voice still on the address took
 /// 61 interrupts at once on the console, one per 2,535 lines in the emulator.
 /// Whether the flag only drops late or the voice raises it again is not known
-/// yet; this order covers both. Proven in host tests and the emulator only, not
-/// on a console.
+/// yet; this order covers both. In test 3.3 the flag always dropped in time and
+/// [`try_rearm_irq`] was never needed.
 #[must_use = "`false` means the IRQ was left off; call `try_rearm_irq` later"]
 pub fn acknowledge_irq(next: SpuAddr) -> bool {
     let control = read_reg16(SPUCNT) & !spucnt_bits::IRQ_ENABLE;
