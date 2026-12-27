@@ -490,11 +490,13 @@ fn deleting_through_a_cross_linked_entry_does_not_free_the_other_save() {
 
 /// A card that stops answering reads of one frame, as when it is pulled while
 /// a save streams in.
+#[cfg(feature = "compress")]
 struct FailRead {
     inner: RamCard,
     frame: u16,
 }
 
+#[cfg(feature = "compress")]
 impl Block for FailRead {
     fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> crate::Result<()> {
         if frame == self.frame {
