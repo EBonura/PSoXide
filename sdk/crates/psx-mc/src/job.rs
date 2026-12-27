@@ -15,7 +15,8 @@
 //!    (`format`, `write`, `delete`, ...) against a [`Staged`] card, which serves
 //!    reads from the cached directory and the writes already queued, and queues
 //!    every write instead of sending it. No card is touched and the cost is
-//!    CPU only, in one step.
+//!    CPU only, in one step; for a save, [`CardJob::plan_write`] spreads it
+//!    over as many steps as a per-call budget needs.
 //! 3. **Write**: the queued frames are sent in the order the filesystem code
 //!    wrote them, one per step. After each, the card is left alone for
 //!    [`SETTLE_VBLANKS`] while it commits to flash; steps that land inside the
@@ -27,6 +28,11 @@
 //! one is complete, and the new file appears with its first directory entry
 //! last. A card pulled between steps is in the same state it would be in if it
 //! had been pulled during the blocking call.
+//!
+//! Each card transaction inside a step is still the blocking 140-byte
+//! exchange. [`step_beside`](CardJob::step_beside) runs the same phases on a
+//! [`FrameTransfer`] instead, which moves the bytes beside
+//! the program; the step itself then never waits.
 //!
 //! The job does not own the port. Each [`step`](CardJob::step) is handed the
 //! device for that call alone, so a game keeps polling its pads between steps:
@@ -44,8 +50,11 @@
 //! }
 //! ```
 
-use crate::fs::blocks_for;
+use crate::fs::{blocks_for, WriteSteps, DEFAULT_ICON};
 use crate::{Block, Card, Error, Result, CONTAINER_LEN, FRAME_COUNT, FRAME_SIZE};
+#[cfg(feature = "hw")]
+use crate::{FrameTransfer, Progress};
+use core::task::Poll;
 
 /// Directory frames a job reads before it plans: the `MC` header and the
 /// fifteen entries.
@@ -82,7 +91,9 @@ pub const fn queue_frames(payload_len: usize) -> usize {
 pub enum Step {
     /// No operation is in progress ([`CardJob::begin`] starts one).
     Idle,
-    /// The card is committing its last write; the port was not touched.
+    /// The card is committing its last write, or (with
+    /// [`CardJob::step_beside`]) a frame is still on its way; the port was not
+    /// touched.
     Waiting,
     /// One directory frame was read, or a committed frame was verified.
     Probing,
@@ -179,6 +190,8 @@ pub struct CardJob<const N: usize> {
     ready_at: u32,
     /// Commit wait in vblanks; 0 is [`SETTLE_VBLANKS`].
     settle: u32,
+    /// A save [`plan_write`](Self::plan_write) has begun planning.
+    writer: WriteSteps,
     stage: Stage<N>,
 }
 
@@ -190,6 +203,7 @@ impl<const N: usize> CardJob<N> {
             cursor: 0,
             ready_at: 0,
             settle: 0,
+            writer: WriteSteps::IDLE,
             stage: Stage {
                 len: 0,
                 frame: [0; N],
@@ -217,6 +231,7 @@ impl<const N: usize> CardJob<N> {
     /// Start an operation: the next steps read the directory. Anything in
     /// progress is dropped (what it had already written stays written).
     pub fn begin(&mut self) {
+        self.writer = WriteSteps::IDLE;
         self.stage.len = 0;
         self.cursor = 0;
         self.phase = Phase::Probe;
@@ -224,6 +239,7 @@ impl<const N: usize> CardJob<N> {
 
     /// Drop the operation in progress. Frames already sent stay on the card.
     pub fn abort(&mut self) {
+        self.writer = WriteSteps::IDLE;
         self.stage.len = 0;
         self.phase = Phase::Idle;
     }
@@ -266,6 +282,42 @@ impl<const N: usize> CardJob<N> {
     /// What the device reports, or [`Error::BadChecksum`] when a committed
     /// frame differs from the staged bytes.
     pub fn step<B: Block>(&mut self, dev: &mut B, now: u32) -> Result<Step> {
+        self.drive::<true>(now, &mut Blocking(dev))
+    }
+
+    /// Advance with the card transfers running beside the program on `io`,
+    /// which the program services meanwhile ([`FrameTransfer::service`] from a
+    /// line interrupt, or [`FrameTransfer::pump`]). This call never touches the
+    /// port and never waits: it starts the next frame when `io` is free and
+    /// collects it once `io` has finished, so the same operation as
+    /// [`step`](Self::step) costs a picture only the filesystem's own work.
+    /// Without `verify` the frames are not read back.
+    ///
+    /// While a frame is on its way the step is [`Step::Waiting`], as during the
+    /// commit wait. `io` must not be used for anything else while the job is
+    /// busy; a result on it that the job did not ask for fails the job with
+    /// [`Error::Protocol`].
+    ///
+    /// # Errors
+    /// As [`step`](Self::step), with the errors of
+    /// [`FrameTransfer::take_read`] and [`FrameTransfer::take_write`].
+    #[cfg(feature = "hw")]
+    pub fn step_beside(
+        &mut self,
+        mut io: &mut FrameTransfer,
+        now: u32,
+        verify: bool,
+    ) -> Result<Step> {
+        if verify {
+            self.drive::<true>(now, &mut io)
+        } else {
+            self.drive::<false>(now, &mut io)
+        }
+    }
+
+    /// The job's one state machine. A pending move changes nothing and is
+    /// asked again by the next call.
+    fn drive<const VERIFY: bool>(&mut self, now: u32, io: &mut impl Mover) -> Result<Step> {
         match self.phase {
             Phase::Idle => return Ok(Step::Idle),
             Phase::NeedsPlan => return Ok(Step::NeedsPlan),
@@ -275,7 +327,10 @@ impl<const N: usize> CardJob<N> {
         match self.phase {
             Phase::Probe | Phase::Reprobe => {
                 let n = self.cursor as usize;
-                if let Err(e) = dev.read_frame(n as u16, &mut self.stage.dir[n]) {
+                let Poll::Ready(result) = io.read(n as u16, &mut self.stage.dir[n]) else {
+                    return Ok(Step::Waiting);
+                };
+                if let Err(e) = result {
                     self.abort();
                     return Err(e);
                 }
@@ -293,20 +348,33 @@ impl<const N: usize> CardJob<N> {
             }
             Phase::Write => {
                 let i = self.cursor as usize;
-                let sent =
-                    dev.write_frame_unsettled(self.stage.frame[i] as u16, &self.stage.data[i]);
+                let Poll::Ready(sent) = io.write(self.stage.frame[i] as u16, &self.stage.data[i])
+                else {
+                    return Ok(Step::Waiting);
+                };
                 if let Err(e) = sent {
                     self.abort();
                     return Err(e);
                 }
+                // The commit starts when the transfer ends, which for a frame sent
+                // beside the program is no earlier than this call.
                 self.ready_at = now.wrapping_add(self.settle_vblanks());
-                self.phase = Phase::Verify;
+                if VERIFY {
+                    self.phase = Phase::Verify;
+                } else if i + 1 < self.stage.len as usize {
+                    self.cursor += 1;
+                } else {
+                    self.phase = Phase::Drain;
+                }
                 Ok(Step::Writing)
             }
             Phase::Verify => {
                 let i = self.cursor as usize;
                 let mut bytes = [0; FRAME_SIZE];
-                if let Err(e) = dev.read_frame(self.stage.frame[i] as u16, &mut bytes) {
+                let Poll::Ready(result) = io.read(self.stage.frame[i] as u16, &mut bytes) else {
+                    return Ok(Step::Waiting);
+                };
+                if let Err(e) = result {
                     self.abort();
                     return Err(e);
                 }
@@ -359,16 +427,12 @@ impl<const N: usize> CardJob<N> {
         if self.phase != Phase::NeedsPlan {
             return Err(Error::Protocol);
         }
+        self.writer = WriteSteps::IDLE;
         self.stage.len = 0;
         let mut card = Card::new(Staged(&mut self.stage));
         match build(&mut card) {
             Ok(value) => {
-                self.cursor = 0;
-                self.phase = if self.stage.len == 0 {
-                    Phase::Drain
-                } else {
-                    Phase::Write
-                };
+                self.planned();
                 Ok(value)
             }
             Err(e) => {
@@ -376,6 +440,126 @@ impl<const N: usize> CardJob<N> {
                 Err(e)
             }
         }
+    }
+
+    /// Plan `Card::write(name, title, data)` a few frames at a time, after a
+    /// step has returned [`Step::NeedsPlan`]: call it once a picture until it
+    /// returns `Ok(true)`, with the same arguments each time. Each call does
+    /// at most `budget` units of the write (one directory entry looked at, or
+    /// one frame queued; see below), so a save never takes one picture's worth
+    /// of CPU the way [`plan`](Self::plan) does. The frames queued, and so the
+    /// card afterwards, are the ones `plan(|c| c.write(name, title, data))`
+    /// queues.
+    ///
+    /// A unit is a 128-byte frame read, checked or copied in RAM: about one
+    /// scanline for a directory entry, less for a data frame, in the emulator
+    /// (hello-card-beside). A save of `n` bytes is about `16 + n / 128 + 2 *
+    /// blocks` units, the old copy's chain on top. 0 counts as 1.
+    ///
+    /// While it returns `Ok(false)` the job stays at [`Step::NeedsPlan`] and
+    /// sends nothing. On `Err` the job is idle again and nothing was written,
+    /// as with [`plan`](Self::plan). A `data` of another length than the first
+    /// call's fails with [`Error::Protocol`]; the bytes themselves must not
+    /// change either, which the job cannot see.
+    ///
+    /// # Errors
+    /// [`Card::write`]'s, and [`Error::Protocol`] out of order.
+    pub fn plan_write(
+        &mut self,
+        name: &str,
+        title: &str,
+        data: &[u8],
+        budget: u32,
+    ) -> Result<bool> {
+        if self.phase != Phase::NeedsPlan {
+            return Err(Error::Protocol);
+        }
+        if !self.writer.is_started() {
+            self.stage.len = 0;
+            match WriteSteps::new(name.as_bytes(), title.as_bytes(), data.len(), None) {
+                Ok(writer) => self.writer = writer,
+                Err(e) => {
+                    self.abort();
+                    return Err(e);
+                }
+            }
+        }
+        let (name, title) = (name.as_bytes(), title.as_bytes());
+        let mut stage = Staged(&mut self.stage);
+        let step = self
+            .writer
+            .step(&mut stage, name, title, data, &DEFAULT_ICON, budget);
+        match step {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                self.writer = WriteSteps::IDLE;
+                self.planned();
+                Ok(true)
+            }
+            Err(e) => {
+                self.abort();
+                Err(e)
+            }
+        }
+    }
+
+    /// The plan is queued: send it.
+    fn planned(&mut self) {
+        self.cursor = 0;
+        self.phase = if self.stage.len == 0 {
+            Phase::Drain
+        } else {
+            Phase::Write
+        };
+    }
+}
+
+/// How a job moves a frame: at once, or started now and collected later.
+trait Mover {
+    /// Read `frame` into `out`, or say it is still on its way.
+    fn read(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Poll<Result<()>>;
+    /// Write `data` to `frame` without the commit wait, or say it is still on
+    /// its way.
+    fn write(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Poll<Result<()>>;
+}
+
+/// A device that answers every request in the call.
+struct Blocking<'a, B>(&'a mut B);
+
+impl<B: Block> Mover for Blocking<'_, B> {
+    fn read(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        Poll::Ready(self.0.read_frame(frame, out))
+    }
+    fn write(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        Poll::Ready(self.0.write_frame_unsettled(frame, data))
+    }
+}
+
+/// A transfer beside the program: started when it is free, pending while it
+/// runs, taken once it has ended.
+#[cfg(feature = "hw")]
+impl Mover for &mut FrameTransfer {
+    fn read(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        match self.progress() {
+            Progress::Idle => started(self.start_read(frame)),
+            Progress::Running => Poll::Pending,
+            Progress::Finished => Poll::Ready(self.take_read(frame, out)),
+        }
+    }
+    fn write(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> Poll<Result<()>> {
+        match self.progress() {
+            Progress::Idle => started(self.start_write(frame, data)),
+            Progress::Running => Poll::Pending,
+            Progress::Finished => Poll::Ready(self.take_write(frame)),
+        }
+    }
+}
+
+#[cfg(feature = "hw")]
+fn started(result: Result<()>) -> Poll<Result<()>> {
+    match result {
+        Ok(()) => Poll::Pending,
+        Err(e) => Poll::Ready(Err(e)),
     }
 }
 

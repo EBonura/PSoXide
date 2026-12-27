@@ -361,6 +361,51 @@ pub fn json_report(ram: &Ram) -> Value {
     })
 }
 
+/// Main RAM on every PS1: 2 MB.
+pub const RAM_BYTES: u32 = 0x20_0000;
+
+/// One line for the end of every build: code, data, zeroed statics, the
+/// stack reserve, a module pool, the heap left and that figure as a share of
+/// the 2 MB. The heap left is [`Ram::free`], the same number a floor gate
+/// compares, or the deficit when the link overran. Everything comes from the
+/// map; the runtime use of the stack and the pools is the program's own
+/// report (`psx_rt::watch`).
+#[must_use]
+pub fn summary(ram: &Ram) -> String {
+    let mut out = format!(
+        "size: code {} B, data {} B, bss {} B",
+        ram.text_total, ram.data_total, ram.bss_total
+    );
+    if ram.overlay_host != 0 {
+        let _ = write!(out, ", overlay buffers {} B", ram.overlay_host);
+    }
+    let reserve = ram.stack_reserve.unwrap_or(SDK_STACK_RESERVE);
+    let _ = write!(out, ", stack reserve {reserve} B");
+    let pool = match (ram.stack_init, ram.heap_end) {
+        (Some(init), Some(end)) => init.saturating_sub(reserve).saturating_sub(end),
+        _ => 0,
+    };
+    if pool != 0 {
+        let _ = write!(out, ", pool {pool} B");
+    }
+    match ram.headroom() {
+        Some(left) if left >= 0 => {
+            let tenths = left * 1000 / i64::from(RAM_BYTES);
+            let _ = write!(
+                out,
+                ", heap left {left} B ({}.{}% of 2 MB)",
+                tenths / 10,
+                tenths % 10
+            );
+        }
+        Some(left) => {
+            let _ = write!(out, ", OVER the RAM budget by {} B", -left);
+        }
+        None => out.push_str(", heap left unknown (no __heap_start/__heap_end in the map)"),
+    }
+    out
+}
+
 /// Every placed input section, one per line: `kind size crate name`, largest
 /// first, tab separated. For diffing two links or finding a symbol the report
 /// folded away.
@@ -471,6 +516,23 @@ mod tests {
         let report = json_report(&read(&map));
         assert_eq!(report["resident"]["text"], 0x18000 + 0x46c54);
         assert_eq!(report["resident"]["unattributed"], 0xe18);
+    }
+
+    #[test]
+    fn summary_names_every_part_and_the_share_of_ram_left() {
+        let line = summary(&read(&parse(MAP)));
+        let free = 0x801f_ff00u32 - 0xd000 - 0x8001_0600;
+        assert_eq!(
+            line,
+            format!(
+                "size: code 256 B, data 32 B, bss 1024 B, stack reserve 53248 B, heap left {free} B \
+                 ({}.{}% of 2 MB)",
+                free * 100 / RAM_BYTES,
+                free * 1000 / RAM_BYTES % 10
+            )
+        );
+        let over = MAP.replace("80010600", "801f3000");
+        assert!(summary(&read(&parse(&over))).ends_with("OVER the RAM budget by 256 B"));
     }
 
     #[test]

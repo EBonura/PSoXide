@@ -1,0 +1,29 @@
+# `trim-paths` is a nightly cargo feature; these crates are nightly-pinned anyway (bare-metal MIPS
+# needs build-std). It keeps the checkout path out of the panic locations in .rodata.
+cargo-features = ["trim-paths"]
+
+[package]
+name    = "window-parity"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[workspace]
+
+[[bin]]
+name = "window-parity"
+path = "src/main.rs"
+
+[profile.release]
+trim-paths = "all"
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[dependencies]
+psx-engine = { path = "../../crates/psx-engine" }
+psx-gpu    = { path = "../../../sdk/crates/psx-gpu" }
+psx-gte    = { path = "../../../sdk/crates/psx-gte" }
+psx-io     = { path = "../../../sdk/crates/psx-io" }
+psx-rt     = { path = "../../../sdk/crates/psx-rt", features = ["host-tty"] }
+psx-vram   = { path = "../../../sdk/crates/psx-vram" }

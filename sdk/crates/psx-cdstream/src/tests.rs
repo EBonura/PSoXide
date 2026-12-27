@@ -740,7 +740,7 @@ fn resuming_works_even_with_a_full_queue() {
 }
 
 #[test]
-fn a_lost_pause_acknowledge_is_caught_by_the_watchdog() {
+fn a_lost_pause_answer_is_caught_within_the_answer_deadline_and_counted() {
     let mut engine = engine();
     engine.hw_mut().swallow_pause = true;
     let buf = Buf::new(1);
@@ -749,19 +749,25 @@ fn a_lost_pause_acknowledge_is_caught_by_the_watchdog() {
     // The sector landed; the drive never answers the Pause.
     assert_eq!(finished(&mut engine, ticket).outcome, Outcome::Done);
     assert_eq!(engine.phase(), Phase::Stopping);
-    engine.hw_mut().vblank = 600;
-    engine.service();
-    assert_eq!(engine.phase(), Phase::Stopping, "not yet past the limit");
-    engine.hw_mut().vblank = 601;
-    engine.service();
-    assert_eq!(engine.phase(), Phase::Failed);
-    assert_eq!(Failure(engine.stats().error).kind(), FailureKind::Watchdog);
-    // The next transfer begins with a recovery pause.
+    // A request queued behind the Pause waits for it.
     engine.hw_mut().swallow_pause = false;
     let next = Buf::new(1);
-    let ticket = submit(&mut engine, request(20, 1, &next));
+    let behind = submit(&mut engine, request(20, 1, &next));
+    assert_eq!(engine.state(behind), RequestState::Queued);
+    engine.hw_mut().vblank = ANSWER_VBLANKS;
+    engine.service();
+    assert_eq!(engine.phase(), Phase::Stopping, "not yet past the deadline");
+    // Past it: half a second, where the watchdog took Config::timeout_vblanks (ten seconds
+    // by default, four in the hardware test) and counted nothing.
+    engine.hw_mut().vblank = ANSWER_VBLANKS + 1;
+    assert_eq!(engine.state(behind), RequestState::Active { received: 0 });
+    let stats = engine.stats();
+    assert_eq!(stats.lost_answers, 1);
+    assert_eq!((stats.requests_failed, stats.resumed), (0, 0));
+    // The request behind it begins with a recovery pause, then reads.
     run(&mut engine);
-    assert_eq!(finished(&mut engine, ticket).outcome, Outcome::Done);
+    assert_eq!(finished(&mut engine, behind).outcome, Outcome::Done);
+    next.assert_sectors(20, 1);
     let log = engine.hw().commands();
     assert_eq!(
         &log[BRACKET.len()..BRACKET.len() + 2],
@@ -770,11 +776,144 @@ fn a_lost_pause_acknowledge_is_caught_by_the_watchdog() {
 }
 
 #[test]
-fn the_watchdog_ends_a_request_the_drive_never_answers() {
+fn a_drive_that_ignores_the_pause_and_reads_on_cannot_hold_the_transfer_open() {
     let mut engine = engine();
+    engine.hw_mut().swallow_pause = true;
     let buf = Buf::new(1);
     let ticket = submit(&mut engine, request(10, 1, &buf));
-    engine.hw_mut().vblank = 700;
+    run(&mut engine);
+    assert_eq!(finished(&mut engine, ticket).outcome, Outcome::Done);
+    assert_eq!(engine.phase(), Phase::Stopping);
+    // Sectors keep coming after the Pause, one a VBlank: each is a sign of life, none an
+    // answer to the Pause.
+    for _ in 0..=ANSWER_VBLANKS {
+        engine.hw_mut().vblank += 1;
+        engine.hw_mut().events_push_sector();
+        assert!(engine.hw_mut().raise());
+        engine.on_interrupt();
+        engine.service();
+    }
+    assert_eq!(engine.phase(), Phase::Failed);
+    assert_eq!(engine.stats().lost_answers, 1);
+}
+
+#[test]
+fn a_lost_interrupt_is_picked_up_by_service_without_a_restart() {
+    let mut engine = engine();
+    let buf = Buf::new(3);
+    let ticket = submit(&mut engine, request(40, 3, &buf));
+    // The Setloc acknowledge is pending in the controller, but its interrupt never reaches
+    // the CPU: the harness does not deliver it.
+    engine.hw_mut().vblank = LOST_INTERRUPT_VBLANKS - 1;
+    engine.service();
+    assert_eq!(
+        engine.phase(),
+        Phase::SettingTarget,
+        "too soon to call it lost"
+    );
+    engine.hw_mut().vblank = LOST_INTERRUPT_VBLANKS;
+    engine.service();
+    assert_eq!(
+        engine.phase(),
+        Phase::StartingSeek,
+        "taken from the foreground"
+    );
+    run(&mut engine);
+    assert_eq!(finished(&mut engine, ticket).outcome, Outcome::Done);
+    buf.assert_sectors(40, 3);
+    let stats = engine.stats();
+    assert_eq!(stats.lost_interrupts, 1);
+    assert_eq!(
+        (stats.lost_answers, stats.resumed, stats.watchdogs),
+        (0, 0, 0)
+    );
+    assert_eq!(engine.hw().commands(), BRACKET, "one bracket, no restart");
+}
+
+#[test]
+fn a_lost_sector_interrupt_mid_read_is_picked_up_and_the_read_goes_on() {
+    let mut engine = engine();
+    let buf = Buf::new(6);
+    let ticket = submit(&mut engine, request(70, 6, &buf));
+    step_until_received(&mut engine, ticket, 2);
+    // The third sector's interrupt is lost: the flag waits in the controller.
+    assert!(engine.hw_mut().raise());
+    engine.hw_mut().vblank += LOST_INTERRUPT_VBLANKS;
+    engine.service();
+    assert_eq!(engine.state(ticket), RequestState::Active { received: 3 });
+    run(&mut engine);
+    assert_eq!(finished(&mut engine, ticket).outcome, Outcome::Done);
+    buf.assert_sectors(70, 6);
+    assert_eq!(engine.stats().lost_interrupts, 1);
+}
+
+#[test]
+fn a_lost_command_answer_restarts_the_request_in_place_once_without_a_resume() {
+    let mut engine = engine();
+    engine.hw_mut().swallow = Some(CMD_SEEKL);
+    let buf = Buf::new(4);
+    let ticket = submit(&mut engine, request(100, 4, &buf));
+    run(&mut engine);
+    assert_eq!(engine.phase(), Phase::StartingSeek);
+    // The drive answers the next SeekL.
+    engine.hw_mut().swallow = None;
+    engine.hw_mut().vblank = ANSWER_VBLANKS + 1;
+    engine.service();
+    run(&mut engine);
+    let done = finished(&mut engine, ticket);
+    assert_eq!((done.outcome, done.received), (Outcome::Done, 4));
+    buf.assert_sectors(100, 4);
+    let log = engine.hw().commands();
+    assert_eq!(
+        &log[..3],
+        [CMD_SETLOC, CMD_SEEKL, CMD_PAUSE],
+        "recovery Pause"
+    );
+    assert_eq!(&log[3..], BRACKET, "then the whole bracket again");
+    let stats = engine.stats();
+    assert_eq!(stats.lost_answers, 1);
+    assert_eq!(
+        (stats.resumed, stats.requests_failed),
+        (0, 0),
+        "no resume spent"
+    );
+}
+
+#[test]
+fn a_lost_answer_in_a_resumed_request_keeps_what_had_landed() {
+    let mut engine = engine();
+    engine.hw_mut().error_at.push(203);
+    let buf = Buf::new(6);
+    let ticket = submit(&mut engine, request(200, 6, &buf).with_resumes(1));
+    // Three sectors, the drive error, the resume's recovery Pause: its answer is lost.
+    engine.hw_mut().swallow_pause = true;
+    run(&mut engine);
+    assert_eq!(engine.state(ticket), RequestState::Active { received: 3 });
+    assert_eq!(engine.phase(), Phase::Stopping);
+    engine.hw_mut().swallow_pause = false;
+    engine.hw_mut().vblank = ANSWER_VBLANKS + 1;
+    engine.service();
+    run(&mut engine);
+    let done = finished(&mut engine, ticket);
+    assert_eq!((done.outcome, done.received), (Outcome::Done, 6));
+    buf.assert_sectors(200, 6);
+    assert_eq!(engine.hw().setloc_targets().last(), Some(&203));
+    let stats = engine.stats();
+    assert_eq!((stats.resumed, stats.lost_answers), (1, 1));
+}
+
+#[test]
+fn the_watchdog_ends_a_request_the_drive_never_answers() {
+    let mut engine = engine();
+    engine.hw_mut().swallow = Some(CMD_SETLOC);
+    let buf = Buf::new(1);
+    let ticket = submit(&mut engine, request(10, 1, &buf));
+    // The first loss restarts the request from a Pause; the Setloc after it is lost too.
+    engine.hw_mut().vblank = ANSWER_VBLANKS + 1;
+    engine.service();
+    run(&mut engine);
+    assert_eq!(engine.phase(), Phase::SettingTarget);
+    engine.hw_mut().vblank = 2 * (ANSWER_VBLANKS + 1);
     let state = engine.state(ticket);
     let RequestState::Finished(done) = state else {
         panic!("{state:?}");
@@ -784,6 +923,8 @@ fn the_watchdog_ends_a_request_the_drive_never_answers() {
     };
     assert_eq!(failure.kind(), FailureKind::Watchdog);
     assert_eq!(failure.code() & 0xff, Phase::SettingTarget as u32);
+    assert_eq!(engine.stats().lost_answers, 2);
+    assert_eq!(engine.stats().requests_failed, 1);
 }
 
 #[test]
@@ -904,8 +1045,13 @@ fn a_custom_timeout_applies() {
         ..Config::DEFAULT
     };
     let mut engine = engine_with(config);
+    engine.hw_mut().hold_seek = true;
     let buf = Buf::new(1);
     let ticket = submit(&mut engine, request(0, 1, &buf));
+    run(&mut engine);
+    assert_eq!(engine.phase(), Phase::Seeking);
+    engine.hw_mut().vblank = 10;
+    assert_eq!(engine.state(ticket), RequestState::Active { received: 0 });
     engine.hw_mut().vblank = 11;
     assert!(matches!(
         engine.state(ticket),
@@ -914,6 +1060,23 @@ fn a_custom_timeout_applies() {
             ..
         })
     ));
+    assert_eq!(engine.stats().watchdogs, 1);
+}
+
+#[test]
+fn the_answer_deadline_is_never_longer_than_the_watchdog() {
+    let mut engine = engine_with(Config {
+        timeout_vblanks: 10,
+        ..Config::DEFAULT
+    });
+    engine.hw_mut().swallow_pause = true;
+    let buf = Buf::new(1);
+    let _ = submit(&mut engine, request(0, 1, &buf));
+    run(&mut engine);
+    assert_eq!(engine.phase(), Phase::Stopping);
+    engine.hw_mut().vblank = 11;
+    engine.service();
+    assert_eq!(engine.phase(), Phase::Failed);
 }
 
 #[test]
@@ -1866,7 +2029,9 @@ fn a_lean_engine_reports_a_cancel_and_a_drive_error_as_failed_and_recovers() {
 fn a_lean_engine_fails_a_stalled_transfer_by_the_watchdog() {
     let mut engine = lean();
     let buf = Buf::new(4);
+    engine.hw_mut().hold_seek = true;
     engine.submit(request(5, 4, &buf)).expect("accepted");
+    run_lean(&mut engine);
     assert_eq!(engine.status(), Status::Busy);
     engine.hw_mut().vblank += Config::DEFAULT.timeout_vblanks + 1;
     assert_eq!(engine.status(), Status::Failed);
@@ -2063,20 +2228,20 @@ fn a_zeroed_engine_is_the_engine_before_attach() {
 fn an_engine_without_statistics_holds_no_statistics_block() {
     use core::mem::size_of;
     type Stats = Engine<NullDrive, 0, 0, false, true, false>;
-    // The lean engine drops the 48 bytes of `StreamStats`; the counted one keeps one word of it.
+    // The lean engine drops the `StreamStats` block (padding may take up its last word); the
+    // counted one keeps one word of it.
     let (lean, counted, stats) = (
         size_of::<LeanEngine<NullDrive>>(),
         size_of::<CountedEngine<NullDrive>>(),
         size_of::<Stats>(),
     );
-    assert_eq!(
-        lean + size_of::<StreamStats>(),
-        stats,
+    assert!(
+        (lean + size_of::<StreamStats>() - 4..=lean + size_of::<StreamStats>()).contains(&stats),
         "{lean} {counted} {stats}"
     );
-    // One word, which padding may round up on a host with 8-byte pointers.
+    // One word, which padding may absorb or round up on a host with 8-byte pointers.
     assert!(
-        (lean + 4..=lean + 8).contains(&counted),
+        (lean..=lean + 8).contains(&counted),
         "{lean} {counted} {stats}"
     );
 }

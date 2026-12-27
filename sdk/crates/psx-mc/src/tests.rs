@@ -1137,3 +1137,88 @@ fn recovering_a_stranded_block_needs_no_longer_job_queue() {
         assert_eq!(files_on(&after), 3);
     }
 }
+
+/// `write` against the one-pass, byte-at-a-time writer it replaced, around
+/// every frame and block edge, onto a fresh card and over an older copy.
+#[test]
+fn write_sends_what_the_one_pass_writer_sent() {
+    extern crate std;
+    let mut data = std::vec![0u8; 3 * 8192];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i * 7 + 1) as u8;
+    }
+    // Container header 16 bytes, two title frames, 128-byte frames, 8 KiB blocks.
+    for len in [
+        0,
+        1,
+        111,
+        112,
+        113,
+        240,
+        7920,
+        7921,
+        7936,
+        16_112,
+        16_113,
+        3 * 8192,
+    ] {
+        for older in [None, Some(5_000usize)] {
+            let mut stepped = std::boxed::Box::new(fresh());
+            stepped.write(NAME2, "other", b"kept").unwrap();
+            if let Some(n) = older {
+                stepped.write(NAME, "T", &data[..n]).unwrap();
+            }
+            let mut reference =
+                std::boxed::Box::new(Card::new(RamCard::from_image(stepped.dev.image()).unwrap()));
+            stepped.write(NAME, "title", &data[..len]).unwrap();
+            reference
+                .reference_write(NAME, "title", &data[..len])
+                .unwrap();
+            assert!(
+                stepped.dev.image() == reference.dev.image(),
+                "{len} {older:?}"
+            );
+        }
+    }
+}
+
+/// A card that keeps the frames written to it in order.
+struct WriteLog(RamCard, std::vec::Vec<(u16, [u8; FRAME_SIZE])>);
+
+impl Block for WriteLog {
+    fn read_frame(&mut self, frame: u16, out: &mut [u8; FRAME_SIZE]) -> crate::Result<()> {
+        self.0.read_frame(frame, out)
+    }
+    fn write_frame(&mut self, frame: u16, data: &[u8; FRAME_SIZE]) -> crate::Result<()> {
+        self.1.push((frame, *data));
+        self.0.write_frame(frame, data)
+    }
+}
+
+/// The same frames in the same order as the one-pass forms, on the card every cut of a save
+/// leaves: two copies, stranded blocks and none.
+#[test]
+fn write_and_delete_recover_a_cut_save_with_the_frames_of_the_one_pass_forms() {
+    let (old, new) = ([0x11u8; 9_000], [0x22u8; 18_000]);
+    let mut seen = 0;
+    for card in cut_saves(&shared_card(&old), |c| c.write(NAME, "T", &new)) {
+        seen = seen.max(stranded(&card).len());
+        // `None` deletes the save.
+        for data in [Some(&new[..]), Some(&old[..700]), None] {
+            let log = |reference: bool| {
+                let device = WriteLog(RamCard::from_image(&card).unwrap(), std::vec::Vec::new());
+                let mut c = Card::new(device);
+                match (data, reference) {
+                    (Some(data), false) => c.write(NAME, "T", data),
+                    (Some(data), true) => c.reference_write(NAME, "T", data),
+                    (None, false) => c.delete(NAME),
+                    (None, true) => c.reference_delete(NAME),
+                }
+                .unwrap();
+                c.into_inner().1
+            };
+            assert!(log(false) == log(true));
+        }
+    }
+    assert!(seen >= 2, "{seen} stranded");
+}

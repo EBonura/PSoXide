@@ -14,6 +14,12 @@ use crate::material::{
 use psx_hw::gpu::packet::{self, SEMI_TRANSPARENT};
 use psx_hw::gpu::{gp0, pack_color, pack_texcoord, pack_vertex, pack_xy};
 
+pub mod window;
+pub use window::{
+    TextureWindowPacket, WindowScopedQuadTextured, WindowScopedQuadTexturedGouraud,
+    WindowScopedTriTextured, WindowScopedTriTexturedGouraud,
+};
+
 /// Flat-shaded triangle. 5 words (tag + 4 data).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C, align(4))]
@@ -1788,6 +1794,11 @@ impl_gpu_packet!(
     QuadTextured,
     QuadTexturedMaterial,
     Sprite,
+    TextureWindowPacket,
+    WindowScopedTriTextured,
+    WindowScopedTriTexturedGouraud,
+    WindowScopedQuadTextured,
+    WindowScopedQuadTexturedGouraud,
 );
 
 // Every packet here fits one linked-list node (see `crate::chain::MAX_NODE_WORDS`).
@@ -1816,6 +1827,11 @@ const _: () = {
         QuadTextured::WORDS,
         QuadTexturedMaterial::WORDS,
         Sprite::WORDS,
+        TextureWindowPacket::WORDS,
+        WindowScopedTriTextured::WORDS,
+        WindowScopedTriTexturedGouraud::WORDS,
+        WindowScopedQuadTextured::WORDS,
+        WindowScopedQuadTexturedGouraud::WORDS,
     ];
     let mut i = 0;
     while i < words.len() {

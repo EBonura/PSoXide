@@ -34,8 +34,9 @@ pub const ROOM_CATEGORY: Category = Category::WORLD_REGION;
 /// Reads the streamer keeps in flight at most (the residency engine's own
 /// `max_in_flight` is 2; the transport queue holds 4).
 const FLIGHT: usize = 4;
-/// Evictions one step reports.
-const EVICTIONS: usize = 8;
+/// Evictions one step reports, and so the most it makes to clear one run. A large
+/// room may lie where a dozen small chunks were.
+const EVICTIONS: usize = 24;
 
 /// How a request ended, as the transport reports it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

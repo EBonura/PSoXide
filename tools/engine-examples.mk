@@ -46,6 +46,10 @@ hello-engine:
 	cd engine/examples/hello-engine && $(ENGINE_EXAMPLE_CARGO_ENV) cargo build --release $(PSX_BUILD_FLAGS)
 
 
+# Old windowed packets against the window convention, pixel for pixel; prints `window-parity: PASS`.
+window-parity:
+	cd engine/examples/window-parity && $(ENGINE_EXAMPLE_CARGO_ENV) cargo build --release $(PSX_BUILD_FLAGS)
+
 showcase-text:
 	cd engine/examples/showcase-text && $(ENGINE_EXAMPLE_CARGO_ENV) cargo build --release $(PSX_BUILD_FLAGS)
 
@@ -101,7 +105,7 @@ HWTEST_FEATURES ?=
 repro-rustc:
 	cargo build -q --release --manifest-path tools/psoxide-pgo/Cargo.toml --target-dir "$(REPRO_TARGET)" --bin psoxide-rustc
 hello-engine showcase-text game-pong game-magikaaaaaarp-pong game-breakout game-invaders showcase-3d showcase-model showcase-lights showcase-fog showcase-particles hardware-tests: repro-rustc
-.PHONY: hardware-tests hardware-tests-disc hwtest-session-audio hwtest-radius-disc hwtest-verify-code hello-engine showcase-text game-pong game-breakout game-invaders showcase-3d showcase-model showcase-lights showcase-fog showcase-particles game-magikaaaaaarp-pong game-magikaaaaaarp-pong-disc magikaaaaaarp-pong-spectrum assets psxed engine-examples
+.PHONY: hardware-tests hardware-tests-disc hwtest-session-audio hwtest-radius-disc hwtest-verify-code hello-engine window-parity showcase-text game-pong game-breakout game-invaders showcase-3d showcase-model showcase-lights showcase-fog showcase-particles game-magikaaaaaarp-pong game-magikaaaaaarp-pong-disc magikaaaaaarp-pong-spectrum assets psxed engine-examples
 hardware-tests:
 	cd engine/examples/hardware-tests && PSX_GATE_PROGRAM=hardware-tests $(ENGINE_EXAMPLE_CARGO_ENV) cargo build --release $(EDITOR_PLAYTEST_PSX_BUILD_FLAGS) $(if $(HWTEST_FEATURES),--features "$(HWTEST_FEATURES)")
 	cargo run -q --release --locked -p psoxide-hazard --bin hazard-scan -- $(EXAMPLE_OUT)/hardware-tests.exe

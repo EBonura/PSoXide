@@ -13,6 +13,7 @@
 //! and status bits live in [`psx_hw::cd`].
 
 pub mod audio;
+pub mod fetch;
 pub mod pause;
 pub mod reader;
 pub mod wait;

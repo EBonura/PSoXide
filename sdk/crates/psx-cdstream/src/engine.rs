@@ -14,6 +14,25 @@ pub const QUEUE_DEPTH: usize = 4;
 /// Finished requests whose results [`Engine::state`] still remembers.
 pub const RECENT_RESULTS: usize = 8;
 
+/// VBlanks the drive gets for an answer it always gives at once: a command's acknowledge
+/// (INT3) and the completion of a Pause (INT2). Past it the answer is taken as lost and the
+/// transfer is recovered ([`Engine::service`]), instead of waiting out
+/// [`Config::timeout_vblanks`].
+///
+/// On the console a first answer comes in well under a millisecond (hardware tests `0x40`:
+/// 2,519 to about 30,100 clocks) and the slowest Pause completion recorded is 123 ms, after
+/// CD-DA (hardware tests v1.28). 30 VBlanks is half a second at 60 Hz, four times that.
+/// Never longer than [`Config::timeout_vblanks`].
+pub const ANSWER_VBLANKS: u32 = 30;
+
+/// VBlanks with no event after which a flag the controller holds is handled from the
+/// foreground ([`Engine::service`]). A pending flag the handler has not taken by then has lost
+/// its interrupt: the CPU latches the CD source on an edge, and an edge that falls between the
+/// controller's acknowledge and the `I_STAT` acknowledge is never seen, so the drive waits for
+/// an acknowledge nobody sends. A flag that is merely pending is handled within microseconds of
+/// the source opening, far inside this.
+pub const LOST_INTERRUPT_VBLANKS: u32 = 2;
+
 /// Where the controller is in a transfer. The numbers are published in
 /// `PSX_CD_STATS` and match the earlier game-local transports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +70,21 @@ pub enum Phase {
 impl Phase {
     const fn is_terminal(self) -> bool {
         matches!(self, Phase::Idle | Phase::Done | Phase::Failed)
+    }
+
+    /// Whether the drive owes an answer it always gives at once (see [`ANSWER_VBLANKS`]): a
+    /// command's acknowledge, or a Pause's completion. A seek, a read and a refused Pause
+    /// waiting for its seek can take seconds and keep [`Config::timeout_vblanks`].
+    const fn owes_prompt_answer(self) -> bool {
+        matches!(
+            self,
+            Phase::SettingTarget
+                | Phase::StartingSeek
+                | Phase::SettingMode
+                | Phase::StartingRead
+                | Phase::Stopping
+                | Phase::WaitingForStop
+        )
     }
 }
 
@@ -176,6 +210,17 @@ pub struct StreamStats {
     pub resumed: u32,
     /// Submissions refused because the queue was full.
     pub rejected: u32,
+    /// Answers the controller held but whose interrupt never reached the CPU, handled by
+    /// [`Engine::service`] instead (see [`LOST_INTERRUPT_VBLANKS`]). The transfer carried on.
+    pub lost_interrupts: u32,
+    /// Answers the drive never gave within [`ANSWER_VBLANKS`] (see [`Engine::service`]),
+    /// whether or not a request was active. Each one restarted the transfer from a Pause, or
+    /// ended it when it had already been restarted once.
+    pub lost_answers: u32,
+    /// Transfers ended by the no-progress watchdog ([`Config::timeout_vblanks`]), whether or
+    /// not a request was active: a request that resumed or failed by it is also counted in
+    /// `resumed` or `requests_failed`, a stall after the last sector of a request only here.
+    pub watchdogs: u32,
 }
 
 /// The one counter a [`CountedEngine`] keeps: sectors stored at a destination.
@@ -188,7 +233,7 @@ pub struct SectorCount {
 }
 
 /// Picks what an [`Engine`] keeps of the counters from its `STATS` and `COUNT` parameters, so an
-/// engine that keeps no statistics has no statistics block in its static (the 48 bytes of
+/// engine that keeps no statistics has no statistics block in its static (the 60 bytes of
 /// [`StreamStats`] it never reads), and one that only counts sectors has one word. Type-level, no
 /// cargo feature.
 #[doc(hidden)]
@@ -254,6 +299,9 @@ impl Block for StreamStats {
         chained: 0,
         resumed: 0,
         rejected: 0,
+        lost_interrupts: 0,
+        lost_answers: 0,
+        watchdogs: 0,
     };
     #[inline(always)]
     fn full(&mut self) -> Option<&mut StreamStats> {
@@ -349,6 +397,9 @@ struct Active {
     /// and its `None` is the zero tag.
     cancelled: u8,
     resumes_left: u8,
+    /// 1 once a lost answer restarted this activation in place, else 0 (a `u8` for the same
+    /// reason as `cancelled`). A second lost answer ends it like the watchdog does.
+    retried: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +481,10 @@ pub struct Engine<
     error: u32,
     /// VBlank count at the last sign of life.
     stamp: u32,
+    /// VBlank count when the phase last changed: when the answer the phase waits for was
+    /// asked for. Sectors that keep arriving after a Pause move `stamp`, not this, so a
+    /// drive that ignores the Pause cannot hold the transfer open by reading on.
+    asked: u32,
     /// Absolute BCD Setloc parameters of the active request.
     location: [u8; 3],
     /// Its `None` is a zero tag byte, which keeps the engine's initial bytes zero: `Active` holds no
@@ -465,7 +520,7 @@ pub struct Engine<
 ///   [`Engine::is_idle`]) and closes the source itself ([`Engine::detach`]);
 /// - one remembered result: [`Engine::state`] knows the latest finished request only.
 ///
-/// Everything else behaves as in [`Engine`]: the seek-first bracket, one PIO sector per
+/// Everything else behaves as in [`Engine`]: the seek-first bracket, one sector per
 /// interrupt, cancel at the next sector, [`Request::park`], the exact byte bound, the
 /// watchdog, the CD source open only while busy.
 pub type SingleEngine<H> = Engine<H, 0, 1, false>;
@@ -631,6 +686,7 @@ where
             recovering: false,
             error: 0,
             stamp: 0,
+            asked: 0,
             location: [0; 3],
             active: None,
             queue: [None; SLOTS],
@@ -689,6 +745,9 @@ where
             (&raw mut (*out).chained).write_volatile(s.chained);
             (&raw mut (*out).resumed).write_volatile(s.resumed);
             (&raw mut (*out).rejected).write_volatile(s.rejected);
+            (&raw mut (*out).lost_interrupts).write_volatile(s.lost_interrupts);
+            (&raw mut (*out).lost_answers).write_volatile(s.lost_answers);
+            (&raw mut (*out).watchdogs).write_volatile(s.watchdogs);
         }
     }
 
@@ -1086,18 +1145,108 @@ where
         RequestState::Unknown
     }
 
-    /// Foreground upkeep: fail a transfer that has made no progress for
-    /// [`Config::timeout_vblanks`]. [`state`](Self::state) calls this; a main
-    /// loop that never asks about a ticket should call it once per frame.
+    /// Foreground upkeep, the transport's only clock. [`state`](Self::state) and
+    /// [`status`](Self::status) call it, and so do the console's `is_idle` and the waits of
+    /// `stop_and_wait`; a main loop that never asks about a ticket should call it once per
+    /// frame. With nothing in flight it costs a compare.
+    ///
+    /// In order, after [`LOST_INTERRUPT_VBLANKS`] without an event:
+    ///
+    /// 1. **A lost interrupt.** If the controller holds a flag the handler never took, it is
+    ///    handled here as the handler would have, and counted in
+    ///    [`StreamStats::lost_interrupts`]. The transfer carries on; nothing is restarted.
+    /// 2. **A lost answer.** In a phase where the drive answers at once (a command's
+    ///    acknowledge, a Pause's completion) and nothing came for [`ANSWER_VBLANKS`], the
+    ///    answer is taken as lost and counted in [`StreamStats::lost_answers`]. An active
+    ///    request is restarted in place from a recovery Pause at its first missing sector,
+    ///    once per activation and without spending a resume
+    ///    ([`Request::with_resumes`]); a second loss ends it as the watchdog does. With no
+    ///    request active (the Pause after a request's last sector) the transfer ends
+    ///    [`Phase::Failed`] at once and the next request opens with a recovery Pause; before,
+    ///    a request queued behind such a Pause waited out the whole watchdog, uncounted.
+    /// 3. **No progress** for [`Config::timeout_vblanks`] in a seek, a read or a refused
+    ///    Pause fails the transfer ([`FailureKind::Watchdog`](crate::FailureKind)), counted in
+    ///    [`StreamStats::watchdogs`]; the active request resumes or fails as before.
     pub fn service(&mut self) {
         if self.owner != Owner::Data || self.phase.is_terminal() {
             return;
         }
+        self.service_transfer();
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn service_transfer(&mut self) {
         let now = self.hw.vblank_count();
-        if now.wrapping_sub(self.stamp) > self.config.timeout_vblanks {
-            self.fail(Failure::watchdog(self.phase as u32));
-            self.sync_source();
+        // `stamp` moves with every event, `asked` only with the phase (see `asked`).
+        let quiet = now.wrapping_sub(self.stamp);
+        let waited = now.wrapping_sub(self.asked);
+        if quiet >= LOST_INTERRUPT_VBLANKS {
+            let code = self.hw.interrupt_code();
+            if code != 0 {
+                if let Some(stats) = self.stats.full() {
+                    stats.lost_interrupts = stats.lost_interrupts.wrapping_add(1);
+                }
+                self.trace(7, code);
+                self.dispatch(code);
+                self.sync_source();
+                return;
+            }
         }
+        if self.phase.owes_prompt_answer()
+            && waited > ANSWER_VBLANKS.min(self.config.timeout_vblanks)
+        {
+            self.lost_answer();
+        } else if quiet > self.config.timeout_vblanks {
+            if let Some(stats) = self.stats.full() {
+                stats.watchdogs = stats.watchdogs.wrapping_add(1);
+            }
+            self.fail(Failure::watchdog(self.phase as u32));
+        } else {
+            return;
+        }
+        self.sync_source();
+    }
+
+    /// The drive never gave an answer it always gives at once: restart the active request in
+    /// place from a recovery Pause (once per activation), or end the transfer.
+    #[inline(never)]
+    #[optimize(size)]
+    fn lost_answer(&mut self) {
+        if let Some(stats) = self.stats.full() {
+            stats.lost_answers = stats.lost_answers.wrapping_add(1);
+        }
+        let failure = Failure::watchdog(self.phase as u32);
+        let Some(active) = self.active else {
+            // The Pause after a request's last sector: nothing to restart. The next transfer
+            // opens with a recovery Pause because the phase is `Failed`.
+            self.fail(failure);
+            return;
+        };
+        if active.cancelled != 0 || active.retried != 0 {
+            self.fail(failure);
+            return;
+        }
+        // SAFETY: `received` is what this activation stored, so the rest begins inside the
+        // request's destination (`Request::new_raw`).
+        let Some(rest) = (unsafe { active.request.remaining_after(active.received) }) else {
+            self.fail(failure);
+            return;
+        };
+        if STATS || COUNT {
+            self.error = failure.0;
+        }
+        self.active = Some(Active {
+            request: rest,
+            base: active.base + active.received,
+            received: 0,
+            retried: 1,
+            ..active
+        });
+        self.location = location(rest.lba);
+        self.trace(8, 0);
+        self.recovering = true;
+        self.pause();
     }
 
     // ------------------------------------------------------------- interrupt
@@ -1306,6 +1455,7 @@ where
     fn change(&mut self, phase: Phase) {
         self.phase = phase;
         self.stamp = self.hw.vblank_count();
+        self.asked = self.stamp;
     }
 
     /// Send a command; its acknowledge and completion arrive as interrupts.
@@ -1402,6 +1552,7 @@ where
             received: 0,
             cancelled: 0,
             resumes_left: queued.resumes_left,
+            retried: 0,
         });
         self.location = location(queued.request.lba);
         self.trace(3, 0);
@@ -1424,6 +1575,7 @@ where
             received: 0,
             cancelled: 0,
             resumes_left: queued.resumes_left,
+            retried: 0,
         });
         self.stamp = self.hw.vblank_count();
     }

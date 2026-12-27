@@ -371,6 +371,14 @@ pub fn main(mode: &str, args: &[String]) -> Result<()> {
             let variant = one_variant(&options, "apply")?;
             let (shipped, linked) = apply_within_floor(&guest, &options, variant)?;
             println!("psoxide-pgo: {shipped} -> {}", linked.exe.display());
+            // Every build says where its RAM went, from the map it just linked.
+            if let Some(map) = linked.map.as_deref() {
+                let map = psoxide_size::map::parse(&fs::read_to_string(map)?);
+                println!(
+                    "psoxide-pgo: {}",
+                    psoxide_size::ram::summary(&psoxide_size::ram::read(&map))
+                );
+            }
             Ok(())
         }
         "choose" => choose(&guest, &options),

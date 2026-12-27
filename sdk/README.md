@@ -15,7 +15,7 @@ the editor and emulator share one simulation.
 |-------|---------|
 | [`psx-rt`](crates/psx-rt) | Bare-metal runtime: `_start`, BIOS calls, panic, heap, VBlank IRQ counter, corrected i64 builtins, scratchpad regions and scratchpad stacks. |
 | [`psx-io`](crates/psx-io) | Volatile MMIO primitives for target code, plus the CD-ROM command surface and the lookup of a file on the disc by name (`psx_io::iso`). |
-| [`psx-gpu`](crates/psx-gpu) | High-level GPU API: init, primitives, framebuffers, display-window shifting. |
+| [`psx-gpu`](crates/psx-gpu) | High-level GPU API: init, primitives, framebuffers, display-window shifting. What each kind of drawing costs on a console: [DRAWING-COST](docs/DRAWING-COST.md). |
 | [`psx-vram`](crates/psx-vram) | Typed VRAM layout primitives: color, rect, tpage, CLUT, upload helpers. |
 | [`psx-spu`](crates/psx-spu) | High-level SPU API: typed voices, volume, pitch, ADSR, ADPCM upload, key-on/off, loop chaining, noise. |
 | [`psx-sfx`](crates/psx-sfx) | SPU effects: sample banks, the length-based one-shot cutoff, a host-testable voice mixer (lanes, priorities, handles, virtual loops), spatial gains and master volumes. |
@@ -73,6 +73,7 @@ Build and run them via the top-level `Makefile` (see the
 | `hello-xa-resume` | An XA song surviving a data read: suspends it, reads sectors through the polled reader, resumes, and checks the head, the song clock, the drive command log and the audio (`make hello-xa-resume-gate`). |
 | `hello-spstack` | A call tree run on a scratchpad stack under VBlank IRQs, checked against the RAM stack; `stack-guard` (`tools/psoxide-hazard`) proves it fits. |
 | `hello-gteirq` | RTPS run under VBlank IRQs, checking that psx-rt's handler never runs a GTE command twice. The emulator models this since its commit c7e3ea8; a console run remains the reference. |
+| `hello-spu-upload` | Samples sent with `Spu::begin_upload` while the program copies RAM, clears a table by DMA and switches the CD input, read back from sound RAM and compared with `Spu::upload_adpcm` (`make hello-spu-upload-gate`). The emulator only so far; the drain at the end of a transfer is a console's to prove. |
 | `hello-present` | Frames drawn through the GP0 port and handed to `psx_rt::present::Presenter::present_drawn`, mixed with chain frames: each flips once, only after its closing GP0(1Fh) set GPUSTAT bit 24, never sooner than the cap. |
 | `hello-diag` | The console stop-panel (`psx-rt` feature `console-diag`) shown on purpose: a stall, a fault, a panic, a failed CD read, an oversized GPU list node or a jump to nowhere (`wild`), chosen by `HELLO_DIAG_MODE`. See [CONSOLE-STOP-PANEL](docs/CONSOLE-STOP-PANEL.md). |
 | `hello-fault` | Panics on purpose (an out-of-range index) so `tools/abort_gate.sh` can prove a `panic=immediate-abort` guest records the `break` in `__psx_rt_fault_*` and that `psoxide-size faults` names `main`; the shared panic policy lives in `tools/psoxide-size`. |
