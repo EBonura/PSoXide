@@ -331,3 +331,19 @@ fn the_select_waits_out_the_pad_gap_from_the_first_call() {
     }
     assert!(bus.now - first >= u64::from(PAD_CS_HIGH_CYCLES));
 }
+
+/// An interrupt between two of the budget's clock reads can take more clocks than the 16-bit
+/// clock has left above the budget. The time still counts, so the slice does not start over.
+#[test]
+fn an_interrupt_that_carries_the_clock_past_its_end_does_not_restart_the_budget() {
+    const BUDGET: u16 = 43_000;
+    const INTERRUPT: u64 = 27_240; // a CD sector by the byte loop
+    let mut bus = card(Behaviour::Normal);
+    let mut xfer = FrameTransfer::new(Slot::One);
+    xfer.start_read(2).unwrap();
+    let before = bus.now;
+    bus.interrupt_at = Some((before + u64::from(BUDGET) - 1_000, INTERRUPT));
+    assert_eq!(xfer.pump(&mut bus, 0, BUDGET), Progress::Running);
+    let took = bus.now - before;
+    assert!(took < u64::from(BUDGET) + INTERRUPT, "{took}");
+}

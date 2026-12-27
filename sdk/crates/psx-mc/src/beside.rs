@@ -472,10 +472,16 @@ impl FrameTransfer {
     /// about half a line, so a budget of 20 lines (about 43,000 clocks) moves
     /// some 40 bytes.
     pub fn pump<T: Transport>(&mut self, bus: &mut T, vblanks: u32, budget: u16) -> Progress {
-        let from = bus.clock();
+        // Added up look by look: an interrupt can carry the 16-bit clock past the point where
+        // one difference from the start would wrap below the budget again.
+        let mut last = bus.clock();
+        let mut spent = 0u32;
         loop {
             let progress = self.service(bus, vblanks);
-            if progress != Progress::Running || bus.clock().wrapping_sub(from) >= budget {
+            let now = bus.clock();
+            spent += u32::from(now.wrapping_sub(last));
+            last = now;
+            if progress != Progress::Running || spent >= u32::from(budget) {
                 return progress;
             }
         }

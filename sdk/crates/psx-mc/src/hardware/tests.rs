@@ -35,6 +35,8 @@ pub(crate) struct CardBus {
     pub(crate) now: u64,
     /// Extra ticks before the `/ACK` of the byte at this packet position.
     pub(crate) slow_ack: Option<(usize, u64)>,
+    /// Once the time reaches the first number, an interrupt takes the second from the program.
+    pub(crate) interrupt_at: Option<(u64, u64)>,
     /// The clock reads this constant (a stopped root counter).
     pub(crate) clock_stopped: bool,
     index: usize,
@@ -70,6 +72,7 @@ impl CardBus {
             selected: false,
             now: 0,
             slow_ack: None,
+            interrupt_at: None,
             clock_stopped: false,
             index: 0,
             command: 0,
@@ -253,6 +256,12 @@ impl Transport for CardBus {
         // The blocking card path never waits on the clock; the pad driver and
         // the transfer beside the program do. A read takes time like any other.
         self.now += 1;
+        if let Some((at, clocks)) = self.interrupt_at {
+            if self.now >= at {
+                self.now += clocks;
+                self.interrupt_at = None;
+            }
+        }
         if self.clock_stopped {
             0
         } else {
