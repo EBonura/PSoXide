@@ -531,7 +531,7 @@ mod tests {
             assert_eq!(got.buttons.bits(), button::CROSS);
         }
         mock::with(|m| m.sends = 0);
-        pump_through(&mut pads, 12);
+        pump_through(&mut pads, 40);
         mock::with(|m| assert_eq!(m.sends, 7));
     }
 
