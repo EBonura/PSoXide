@@ -10,8 +10,9 @@
 //! [`Status::Busy`] through all of that and [`received`] only ever grows, so code that decodes a
 //! read while it lands needs no change. [`notice`] is what to tell the player meanwhile.
 //!
-//! The destination stays the read's until [`status`] says [`Status::Done`] or another read starts:
-//! after a [`Status::Failed`] a call of [`retry`] still writes to it.
+//! The destination is the program's again once [`status`] says [`Status::Done`] or
+//! [`Status::Failed`]. A failure that was handed out is final: [`retry`] leaves that read alone,
+//! and a program that wants it after all starts it again.
 //!
 //! Foreground only. A program that uses this module starts all its reads and parks here.
 
@@ -74,6 +75,8 @@ pub(crate) struct Job {
     /// Nothing follows the transfer in flight: the read was cancelled, or its last sector landed
     /// before a failure.
     over: bool,
+    /// The program was told that the read failed, and may have reused its memory.
+    dropped: bool,
 }
 
 impl Job {
@@ -89,6 +92,7 @@ impl Job {
             retry: Retry::REQUIRED,
             counting: false,
             over: false,
+            dropped: false,
         }
     }
 
@@ -135,15 +139,16 @@ impl Job {
 
     /// How the read is going. `required`: the program cannot go on without it, and calls
     /// [`Self::retry`].
-    pub(crate) fn status<D: Drive>(&self, d: &mut D, required: bool) -> Status {
+    pub(crate) fn status<D: Drive>(&mut self, d: &mut D, required: bool) -> Status {
         let status = d.status();
         if status == Status::Busy || self.between() {
             Status::Busy
         } else if self.over {
             Status::Done
-        } else if required && status == Status::Failed {
+        } else if status == Status::Failed && required && !self.dropped {
             Status::Busy
         } else {
+            self.dropped |= status == Status::Failed;
             status
         }
     }
@@ -151,7 +156,7 @@ impl Job {
     /// Take the next step of a failed read's retries, if one is due.
     #[optimize(size)]
     pub(crate) fn retry<D: Drive>(&mut self, d: &mut D) {
-        if self.over || !d.idle() {
+        if self.over || self.dropped || !d.idle() {
             return;
         }
         let now = d.vblank();
@@ -210,7 +215,7 @@ impl Job {
 
     pub(crate) fn notice<D: Drive>(&self, d: &mut D) -> Notice {
         // The policy's last word stands until the read is over.
-        if self.over || (!self.between() && d.last_error() == 0 && d.idle()) {
+        if self.over || self.dropped || (!self.between() && d.last_error() == 0 && d.idle()) {
             Notice::None
         } else {
             self.retry.notice()
@@ -320,7 +325,9 @@ mod console {
 
     /// How the latest read is going. With `required` a failed one is still [`Status::Busy`]: the
     /// caller waits for it and calls [`retry`]. Without, it is [`Status::Failed`] and
-    /// [`counted::last_error`] says why. A cancelled read is [`Status::Done`].
+    /// [`counted::last_error`] says why; it then stays `Failed`, `required` or not, until the next
+    /// [`start`]. A cancelled read is [`Status::Done`]. A read that is being retried ends whole or
+    /// by [`cancel`], so a program that no longer needs it cancels it.
     #[must_use]
     pub fn status(required: bool) -> Status {
         job().status(&mut Counted, required)
@@ -594,15 +601,41 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_is_not_required_fails_at_once_and_can_become_required() {
+    fn a_read_can_become_required_until_its_failure_is_handed_out() {
+        let mut f = Fake::new(&[(4, BAD)]);
+        let mut job = started(&mut f);
+        // Over after this look, but the program has only heard that it runs.
+        assert_eq!(job.status(&mut f, false), Status::Busy);
+        assert_eq!(f.status, Status::Failed);
+        run(&mut job, &mut f);
+        assert_eq!(f.requests.last().unwrap(), &(9004, 6, true));
+    }
+
+    #[test]
+    fn a_read_the_program_was_told_failed_is_never_retried() {
         let mut f = Fake::new(&[(4, BAD)]);
         let mut job = started(&mut f);
         while job.status(&mut f, false) == Status::Busy {}
         assert_eq!(job.status(&mut f, false), Status::Failed);
         assert_eq!(job.received(&mut f), 4);
+        // Its memory may hold something else by now, whatever the program waits for next.
+        for _ in 0..100 {
+            assert_eq!(ask(&mut job, &mut f), Status::Failed);
+            f.now += 1;
+        }
         assert_eq!(f.requests.len(), 1);
-        run(&mut job, &mut f);
-        assert_eq!(f.requests.last().unwrap(), &(9004, 6, true));
+        assert_eq!(job.notice(&mut f), Notice::None);
+        // The next read is retried as any other.
+        f.script = [(0, BAD)].into();
+        let buffer = vec![0u32; 2 * 512].leak();
+        // SAFETY: as in `started`.
+        let request = unsafe { Request::new_raw(50, 2, buffer.as_mut_ptr()) };
+        job.start(&mut f, request).unwrap();
+        while ask(&mut job, &mut f) == Status::Busy {
+            f.now += 1;
+        }
+        assert_eq!(f.requests.last().unwrap(), &(50, 2, true));
+        assert_eq!(f.requests.len(), 4);
     }
 
     #[test]
