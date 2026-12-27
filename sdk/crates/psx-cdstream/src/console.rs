@@ -49,8 +49,8 @@ const FIFO_POLLS: u32 = 256;
 /// were fetched by DMA; `hello-cdstream` with the DMA fetch used 204), and the
 /// dispatcher's saved context takes 112 more. A program that sets a smaller
 /// `PSX_DISPATCH_STACK_BYTES` proves its handlers fit with `stack-guard`
-/// (`stack-guard EXE MAP`; the counted, lean and single handlers used 80 to
-/// 88 bytes of frames before the DMA fetch, the full engine's recursion cannot be bounded statically).
+/// (`stack-guard EXE MAP`; in their examples the counted and lean handlers use
+/// 96 bytes of frames and the single one 168, the full engine's recursion cannot be bounded statically).
 pub const HANDLER_STACK_BYTES: usize = psx_rt::dispatch::STACK_BYTES;
 
 // -------------------------------------------------------------------- drive

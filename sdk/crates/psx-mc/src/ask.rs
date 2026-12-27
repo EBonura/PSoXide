@@ -22,11 +22,13 @@ pub struct FormatQuestion {
 
 impl FormatQuestion {
     /// The question as it opens, on No.
+    #[must_use]
     pub const fn new() -> Self {
         FormatQuestion { yes: false }
     }
 
     /// The highlighted row of [`ANSWERS`].
+    #[must_use]
     pub const fn row(self) -> usize {
         self.yes as usize
     }

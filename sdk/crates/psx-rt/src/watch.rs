@@ -40,6 +40,7 @@ pub const PAINT: u32 = 0x57ac_0b0e;
 
 /// Stack use measured against the paint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StackUse {
     /// Bytes from the top of the stack down to the deepest word written.
     pub used: u32,
@@ -92,6 +93,7 @@ pub fn report_stack() {
 /// frame for a per-frame packet arena, after an allocation for a heap). The
 /// counter is plain memory, not atomic: note from the main program only,
 /// never from an interrupt handler.
+#[non_exhaustive]
 pub struct Peak {
     #[cfg(feature = "mem-watch")]
     name: &'static str,
