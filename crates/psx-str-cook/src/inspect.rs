@@ -111,6 +111,7 @@ pub fn layout(raw: &[u8]) -> Result<Layout, String> {
 
 /// What a player has to know of a movie before it starts, and what the cook of one logs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Movie {
     /// Frames, numbered from 1 without a gap.
     pub frames: u32,
