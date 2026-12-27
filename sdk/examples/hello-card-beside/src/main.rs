@@ -136,9 +136,9 @@ struct Cost {
 impl Cost {
     /// Time `run` against the HBlank counter.
     fn take(&mut self, run: impl FnOnce() -> bool) {
-        let from = timers::counter(Timer::Timer1);
+        let mut clock = timers::LineClock::start();
         let planned = run();
-        let lines = u32::from(timers::counter(Timer::Timer1).wrapping_sub(from));
+        let lines = clock.lines();
         if planned {
             self.plan_lines = self.plan_lines.max(lines);
         } else {
