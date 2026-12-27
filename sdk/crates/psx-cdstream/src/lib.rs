@@ -35,6 +35,16 @@
 //! - **A watchdog.** [`Config::timeout_vblanks`] ends a transfer with no progress as
 //!   [`FailureKind::Watchdog`], and [`IrqMaskPolicy::OnlyWhileBusy`] keeps the CD source
 //!   closed between requests so the polled reader and the handler never share the controller.
+//! - **Lost answers, found fast.** An answer the controller holds but whose interrupt never
+//!   reached the CPU is handled from the foreground after [`LOST_INTERRUPT_VBLANKS`]; an answer
+//!   the drive always gives at once (an acknowledge, a Pause's completion) that has not come
+//!   after [`ANSWER_VBLANKS`] restarts the transfer from a Pause. Both are counted
+//!   ([`StreamStats::lost_interrupts`], [`StreamStats::lost_answers`]). Before, a Pause whose
+//!   answer was lost after a request's last sector held every request queued behind it for the
+//!   whole watchdog and counted nothing, which fits the waits of over four seconds in hardware
+//!   test 3.2 (records `0x1A9B`, `0x1A92`) that ended well with no failure or resume counted.
+//!   [`Engine::service`] is the clock: call it (or `state`, `status`, the console's `is_idle`)
+//!   while a read is in flight.
 //! - **A small priority queue.** [`QUEUE_DEPTH`] requests wait behind the
 //!   active one, most urgent [`Priority`] first.
 //! - **Contiguous chaining.** A queued request that starts at the sector
