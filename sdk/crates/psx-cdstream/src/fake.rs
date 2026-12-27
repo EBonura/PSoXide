@@ -67,6 +67,8 @@ pub struct FakeDrive {
     pub source_open: bool,
     /// Every `set_source_enabled` call, in order.
     pub source_calls: Vec<bool>,
+    /// The CPU never saw the pending flag's edge: its I_STAT bit is clear.
+    pub edge_lost: bool,
     /// The VBlank counter the watchdog reads.
     pub vblank: u32,
     /// Value `clock()` returns next, and how far it moves per call.
@@ -113,6 +115,7 @@ impl FakeDrive {
             output_enabled: false,
             source_open: false,
             source_calls: Vec::new(),
+            edge_lost: false,
             vblank: 0,
             clock_now: 0,
             clock_step: 0,
@@ -252,6 +255,10 @@ impl CdHw for FakeDrive {
 
     fn interrupt_code(&mut self) -> u8 {
         self.events.front().map_or(0, |event| event.code())
+    }
+
+    fn interrupt_pending(&mut self) -> bool {
+        !self.events.is_empty() && !self.edge_lost
     }
 
     fn error_response(&mut self) -> (u8, u8) {

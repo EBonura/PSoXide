@@ -33,6 +33,11 @@ pub trait CdHw {
     /// complete, 3 acknowledge, 5 error).
     fn interrupt_code(&mut self) -> u8;
 
+    /// The CPU-side pending bit (I_STAT) of the CD source: set while an interrupt the CPU has
+    /// seen waits for its handler, masked or not. Clear beside a non-zero
+    /// [`interrupt_code`](Self::interrupt_code), the edge was lost.
+    fn interrupt_pending(&mut self) -> bool;
+
     /// The first two response bytes of a drive error: status and error code.
     fn error_response(&mut self) -> (u8, u8);
 

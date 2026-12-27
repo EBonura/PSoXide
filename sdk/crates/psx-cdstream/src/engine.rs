@@ -26,11 +26,11 @@ pub const RECENT_RESULTS: usize = 8;
 pub const ANSWER_VBLANKS: u32 = 30;
 
 /// VBlanks with no event after which a flag the controller holds is handled from the
-/// foreground ([`Engine::service`]). A pending flag the handler has not taken by then has lost
-/// its interrupt: the CPU latches the CD source on an edge, and an edge that falls between the
-/// controller's acknowledge and the `I_STAT` acknowledge is never seen, so the drive waits for
-/// an acknowledge nobody sends. A flag that is merely pending is handled within microseconds of
-/// the source opening, far inside this.
+/// foreground ([`Engine::service`]). The CPU latches the CD source on an edge, and an edge that
+/// falls between the controller's acknowledge and the `I_STAT` acknowledge is never seen, so the
+/// drive would wait for an acknowledge nobody sends. The flag can also just have risen while the
+/// foreground has the source masked: it is handled the same way, but its `I_STAT` bit is set, so
+/// it is not counted as lost.
 pub const LOST_INTERRUPT_VBLANKS: u32 = 2;
 
 /// Where the controller is in a transfer. The numbers are published in
@@ -1154,7 +1154,8 @@ where
     ///
     /// 1. **A lost interrupt.** If the controller holds a flag the handler never took, it is
     ///    handled here as the handler would have, and counted in
-    ///    [`StreamStats::lost_interrupts`]. The transfer carries on; nothing is restarted.
+    ///    [`StreamStats::lost_interrupts`] if the CPU has no interrupt pending for it. The
+    ///    transfer carries on; nothing is restarted.
     /// 2. **A lost answer.** In a phase where the drive answers at once (a command's
     ///    acknowledge, a Pause's completion) and nothing came for [`ANSWER_VBLANKS`], the
     ///    answer is taken as lost and counted in [`StreamStats::lost_answers`]. An active
@@ -1184,8 +1185,11 @@ where
         if quiet >= LOST_INTERRUPT_VBLANKS {
             let code = self.hw.interrupt_code();
             if code != 0 {
-                if let Some(stats) = self.stats.full() {
-                    stats.lost_interrupts = stats.lost_interrupts.wrapping_add(1);
+                // With its I_STAT bit set the interrupt is only masked by this very call.
+                if !self.hw.interrupt_pending() {
+                    if let Some(stats) = self.stats.full() {
+                        stats.lost_interrupts = stats.lost_interrupts.wrapping_add(1);
+                    }
                 }
                 self.trace(7, code);
                 self.dispatch(code);

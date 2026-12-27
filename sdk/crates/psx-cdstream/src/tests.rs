@@ -804,6 +804,7 @@ fn a_lost_interrupt_is_picked_up_by_service_without_a_restart() {
     let ticket = submit(&mut engine, request(40, 3, &buf));
     // The Setloc acknowledge is pending in the controller, but its interrupt never reaches
     // the CPU: the harness does not deliver it.
+    engine.hw_mut().edge_lost = true;
     engine.hw_mut().vblank = LOST_INTERRUPT_VBLANKS - 1;
     engine.service();
     assert_eq!(
@@ -838,6 +839,7 @@ fn a_lost_sector_interrupt_mid_read_is_picked_up_and_the_read_goes_on() {
     step_until_received(&mut engine, ticket, 2);
     // The third sector's interrupt is lost: the flag waits in the controller.
     assert!(engine.hw_mut().raise());
+    engine.hw_mut().edge_lost = true;
     engine.hw_mut().vblank += LOST_INTERRUPT_VBLANKS;
     engine.service();
     assert_eq!(engine.state(ticket), RequestState::Active { received: 3 });
@@ -845,6 +847,24 @@ fn a_lost_sector_interrupt_mid_read_is_picked_up_and_the_read_goes_on() {
     assert_eq!(finished(&mut engine, ticket).outcome, Outcome::Done);
     buf.assert_sectors(70, 6);
     assert_eq!(engine.stats().lost_interrupts, 1);
+}
+
+#[test]
+fn an_interrupt_that_is_only_masked_is_handled_but_not_counted_as_lost() {
+    let mut engine = engine();
+    let buf = Buf::new(6);
+    let ticket = submit(&mut engine, request(70, 6, &buf));
+    step_until_received(&mut engine, ticket, 2);
+    // After a long quiet spell (a seek) the flag rises while the foreground has the source
+    // masked: the CPU has its edge and would run the handler as soon as the source opens.
+    assert!(engine.hw_mut().raise());
+    engine.hw_mut().vblank += LOST_INTERRUPT_VBLANKS;
+    engine.service();
+    assert_eq!(engine.state(ticket), RequestState::Active { received: 3 });
+    run(&mut engine);
+    assert_eq!(finished(&mut engine, ticket).outcome, Outcome::Done);
+    buf.assert_sectors(70, 6);
+    assert_eq!(engine.stats().lost_interrupts, 0);
 }
 
 #[test]
@@ -2175,6 +2195,9 @@ impl CdHw for NullDrive {
     }
     fn interrupt_code(&mut self) -> u8 {
         0
+    }
+    fn interrupt_pending(&mut self) -> bool {
+        false
     }
     fn error_response(&mut self) -> (u8, u8) {
         (0, 0)

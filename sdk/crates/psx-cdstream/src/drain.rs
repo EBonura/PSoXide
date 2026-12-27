@@ -107,7 +107,7 @@ struct Drain {
     /// VBlank count at the last progress (start or a stored sector).
     stamp: u32,
     timeout: u32,
-    /// Interrupts [`poll`] found waiting in the controller with the handler never run for them.
+    /// Interrupts [`poll`] found waiting in the controller that the CPU never saw.
     lost: u32,
 }
 
@@ -342,7 +342,10 @@ pub fn poll() -> DrainState {
             let mut cd = token();
             let code = cd.irq_flag_value();
             if code != 0 {
-                drain.lost = drain.lost.wrapping_add(1);
+                // With its I_STAT bit set the interrupt is only masked by this very call.
+                if irq::pending() & CD_BIT == 0 {
+                    drain.lost = drain.lost.wrapping_add(1);
+                }
                 handle(drain, &mut cd, code);
             }
         }
@@ -363,8 +366,8 @@ pub fn poll() -> DrainState {
     })
 }
 
-/// Interrupts [`poll`] has found waiting in the controller with the handler never run for
-/// them, since power-on. Zero on a healthy console; a count that climbs means CD interrupt
+/// Interrupts [`poll`] has found waiting in the controller with nothing pending on the CPU
+/// for them, since power-on. Zero on a healthy console; a count that climbs means CD interrupt
 /// edges are being lost between the controller and the CPU.
 #[must_use]
 pub fn lost_interrupts() -> u32 {

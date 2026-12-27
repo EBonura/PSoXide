@@ -113,6 +113,10 @@ impl<const SINGLE: bool, const LEAN: bool, const COUNT: bool> CdHw for Mmio<SING
         token().irq_flag_value()
     }
 
+    fn interrupt_pending(&mut self) -> bool {
+        irq::pending() & CD_BIT != 0
+    }
+
     fn error_response(&mut self) -> (u8, u8) {
         let mut cd = token();
         let status = cd.read_response_byte();
