@@ -324,6 +324,12 @@ impl Controllers<true> {
             config(bus, port, Sequence::Rumble, 0);
         }
     }
+
+    /// Whether the next [`set_rumble`](Self::set_rumble) sends the motor mapping.
+    pub(crate) fn maps_motors_next(&self, port: Port) -> bool {
+        let slot = &self.slots[usize::from(port.is_two())];
+        slot.present && !slot.mapped
+    }
 }
 
 impl Controllers<false> {
@@ -337,7 +343,7 @@ impl Controllers<false> {
 }
 
 impl<const ANALOG: bool> Controllers<ANALOG> {
-    const NEW: Self = Self {
+    pub(crate) const NEW: Self = Self {
         slots: [Slot::NEW; 2],
         last: [PadState::NONE; 2],
     };
@@ -360,6 +366,27 @@ impl<const ANALOG: bool> Controllers<ANALOG> {
             return;
         }
         slot.step::<T, ANALOG>(bus, port, &mut self.last[i]);
+    }
+
+    /// Mode and motor request of the pad in `port`, if its next poll will be that and nothing
+    /// more: a pad is there, and no handshake, retry or exit is owed to it.
+    #[inline(always)]
+    pub(crate) fn settled(&self, port: Port) -> Option<(PadMode, Rumble)> {
+        let slot = &self.slots[usize::from(port.is_two())];
+        let mode = self.last(port).mode;
+        let plain = match mode {
+            PadMode::Analog => true,
+            PadMode::Digital | PadMode::Negcon => !ANALOG || !slot.capable,
+            _ => false,
+        };
+        (slot.present && plain && slot.failed == 0)
+            .then_some((mode, if ANALOG { slot.rumble } else { Rumble::OFF }))
+    }
+
+    /// Take a clean state read some other way as this poll of a [`settled`](Self::settled) pad.
+    #[inline(always)]
+    pub(crate) fn accept(&mut self, port: Port, state: PadState) {
+        self.last[usize::from(port.is_two())] = state;
     }
 
     /// The latest clean state of `port`, without polling.
