@@ -68,6 +68,32 @@ fn a_frame_read_beside_the_program_matches_the_blocking_read() {
     assert_eq!(trace.response_prefix, blocking_trace.response_prefix);
 }
 
+#[test]
+fn a_pad_read_left_on_the_port_does_not_spoil_a_frame() {
+    use psx_io::controller_port::Port;
+    for port in [Port::One, Port::Two] {
+        // Selected, with two bytes of a pad's packet out.
+        let held = |bus: &mut CardBus| {
+            bus.set_control(sio0::selected_ctrl(port.is_two(), false));
+            bus.transmit(0x01);
+            bus.transmit(0x42);
+        };
+        let mut bus = card(Behaviour::Normal);
+        held(&mut bus);
+        let (result, blocking, _) = blocking_read(&mut bus, 0x123);
+        assert_eq!(result, Ok(()));
+        assert_eq!(&blocking[..], bus.frame(0x123));
+
+        held(&mut bus);
+        let mut xfer = FrameTransfer::new(Slot::One);
+        xfer.start_read(0x123).unwrap();
+        run_lines(&mut xfer, &mut bus, 2_000);
+        let mut out = [0u8; FRAME_SIZE];
+        assert_eq!(xfer.take_read(0x123, &mut out), Ok(()));
+        assert_eq!(out, blocking);
+    }
+}
+
 /// The helper's promise.
 #[test]
 fn the_frames_read_here_have_data_that_counts_in_the_sum() {

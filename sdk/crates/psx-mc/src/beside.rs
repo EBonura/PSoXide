@@ -440,6 +440,8 @@ impl FrameTransfer {
         if !self.started {
             // The wait for the first thing begins now, not at `start`.
             self.started = true;
+            // A pad read begun ahead and forgotten: over now, and the gap below follows it.
+            bus.end_held();
             self.mark = bus.clock();
             self.progressed(bus, vblanks);
         }

@@ -371,6 +371,9 @@ pub trait Transport {
     /// armed. The card's short pulse can fall entirely inside an unrelated
     /// CPU interrupt, after which the live DSR level no longer records it.
     fn begin_card(&mut self, port: Port, timing: Timing) -> bool {
+        if self.end_held() {
+            self.cs_high_gap();
+        }
         self.select_with(port, true);
         let ready = self.finish_begin(timing);
         if ready {
@@ -380,6 +383,18 @@ pub trait Transport {
             self.set_control(sio0::selected_ctrl(port.is_two(), true) | sio0::ctrl::ACK);
         }
         ready
+    }
+
+    /// End a transaction that still holds `/CS`, such as a pad read `psx-pad` began ahead of its
+    /// poll, and reset the UART. `true` when there was one: the caller then leaves `/CS` high for
+    /// [`PAD_CS_HIGH_CYCLES`] before it selects. Both card paths begin with it, because a card frame
+    /// started inside a pad packet failed 20 times of 20 on a console (hardware test 3.3).
+    fn end_held(&mut self) -> bool {
+        let held = self.control() & sio0::ctrl::DTR != 0;
+        if held {
+            self.finish(false);
+        }
+        held
     }
 
     /// Shared setup, stale RX drain and live ACK release check after select.
@@ -722,6 +737,21 @@ mod tests {
                 sio0::selected_ctrl(false, true) | sio0::ctrl::ACK,
             ]
         );
+    }
+
+    #[test]
+    fn card_begin_ends_a_pad_transaction_that_holds_the_port() {
+        for held in [false, true] {
+            for port in [Port::One, Port::Two] {
+                let mut bus = Script::with_status(&[0]);
+                bus.tick = 64;
+                bus.set_control(sio0::selected_ctrl(port.is_two(), held));
+                assert!(bus.begin_card(Port::One, TIMING));
+                assert_eq!(bus.control[1..4], [0, sio0::ctrl::RESET, sio0::ctrl::ACK]);
+                assert_eq!(bus.control[4], sio0::selected_ctrl(false, true));
+                assert!(u32::from(bus.time) >= u32::from(PAD_CS_HIGH_CYCLES));
+            }
+        }
     }
 
     #[test]

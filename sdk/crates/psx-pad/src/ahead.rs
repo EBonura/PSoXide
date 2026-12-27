@@ -161,6 +161,8 @@ impl<const ANALOG: bool> AheadControllers<ANALOG> {
                     && self.strikes < STRIKES
                     && self.pads.settled(port).is_some()
                     && !bus.pad_ack_irq(port)
+                    // Free: no card frame runs beside the program.
+                    && bus.control() & sio0::ctrl::DTR == 0
                 {
                     self.at = bus.open(port);
                     self.port = port;
@@ -209,8 +211,11 @@ impl<const ANALOG: bool> AheadControllers<ANALOG> {
     /// up the read under way, which counts as one of the [`STRIKES`].
     #[inline(never)]
     pub fn poll<T: Transport>(&mut self, bus: &mut T, port: Port) -> &PadState {
+        if !self.is_ours(bus) {
+            self.stage = Stage::New;
+        }
         if let Stage::Sent(sent) = self.stage {
-            let state = if self.port == port && self.is_selected(bus) {
+            let state = if self.port == port {
                 self.finish(bus, port, sent)
             } else {
                 None
@@ -231,10 +236,13 @@ impl<const ANALOG: bool> AheadControllers<ANALOG> {
         self.pads.last(port)
     }
 
-    /// Give up a read under way and release the port, before other work on it such as a memory
-    /// card. The next `poll` is an ordinary one if no read was begun since.
+    /// Give up a read under way and release the port, before other work on it. The next `poll` is
+    /// an ordinary one if no read was begun since.
+    ///
+    /// `psx-mc` does this itself when a card frame begins, so a memory card needs no call. Code
+    /// with a protocol of its own on the port does.
     pub fn abandon<T: Transport>(&mut self, bus: &mut T) {
-        if let Stage::Sent(_) = self.stage {
+        if matches!(self.stage, Stage::Sent(_)) && self.is_ours(bus) {
             bus.finish(false);
             self.released(bus);
         }
@@ -244,6 +252,11 @@ impl<const ANALOG: bool> AheadControllers<ANALOG> {
         self.stage = Stage::Idle;
         self.at = bus.clock();
         self.high = 0;
+    }
+
+    /// `false` once something else, such as a card frame, has taken the port from a read under way.
+    fn is_ours<T: Transport>(&self, bus: &mut T) -> bool {
+        !matches!(self.stage, Stage::Sent(_)) || self.is_selected(bus)
     }
 
     fn is_selected<T: Transport>(&self, bus: &mut T) -> bool {
@@ -505,6 +518,33 @@ mod tests {
             assert_eq!(got.buttons.bits(), button::CROSS);
             mock::with(|m| assert!(!m.is_selected() && m.early == 0));
         }
+    }
+
+    #[test]
+    fn card_frames_between_reads_never_turn_it_off() {
+        let mut pads = ahead(pad(0x73, button::CROSS), AheadControllers::new(), 0);
+        for _ in 0..usize::from(STRIKES) + 4 {
+            pump_through(&mut pads, 12);
+            // What a card frame leaves: the read ended, the port free.
+            assert!(MockBus.end_held());
+            let got = *pads.poll(&mut MockBus, ONE);
+            assert_eq!(got.buttons.bits(), button::CROSS);
+        }
+        mock::with(|m| m.sends = 0);
+        pump_through(&mut pads, 12);
+        mock::with(|m| assert_eq!(m.sends, 7));
+    }
+
+    #[test]
+    fn a_port_a_card_frame_holds_is_left_alone() {
+        let mut pads = ahead(pad(0x73, button::CROSS), AheadControllers::new(), 5);
+        let card = sio0::selected_ctrl(false, true);
+        MockBus.set_control(card);
+        mock::with(|m| m.sends = 0);
+        pump_through(&mut pads, 12);
+        pads.abandon(&mut MockBus);
+        assert_eq!(MockBus.control(), card);
+        mock::with(|m| assert_eq!(m.sends, 0));
     }
 
     #[test]

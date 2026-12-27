@@ -61,8 +61,11 @@ finishes what is left.
   `/ACK` haven't been on a console yet.
 * `AheadControllers::new()` sends up to seven of an analog pad's nine bytes ahead, so its buttons are
   as old as the call that sent theirs. `AheadControllers::fresh()` stops before the buttons.
-* Other work on the port, such as a memory card, comes after `abandon`. If it is forgotten, a read that
-  finds the control register changed starts again.
+* A memory card needs no call: a card frame ends a read under way before it selects the card, and no read
+  begins while a card frame holds the port. Without that a card frame failed 20 times of 20 on a console
+  (hardware test 3.3). Code with a protocol of its own on the port calls `abandon` first.
+* Hardware test 3.3 read one analog pad in port 1 ahead: 480 polls, none wrong. Digital pads, the SCPH-110,
+  port 2 and a pad pulled out between two calls haven't been on a console yet.
 
 An empty socket answers `0xFF` and never pulses `/ACK`; `Controllers` polls a port that has not answered every
 time for its first 128 such answers (after boot, and after a pad leaves), so that a pad slow to come up is read from
@@ -194,5 +197,6 @@ A card transaction needs the whole port, and a poll needs it too. The
 `ControllerPort` token from `Peripherals::take()` has one owner at a time and
 both drivers borrow it for the length of one transaction, so a card and a poll
 never overlap. A card transaction is about as long as a frame; a pad packet
-cannot be inserted into the middle of it. A game that reads its pad ahead calls
-`AheadControllers::abandon` before a card transaction.
+cannot be inserted into the middle of it. A read
+`AheadControllers` has under way is ended by the card transaction, not by the
+game.
