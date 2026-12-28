@@ -1,7 +1,5 @@
-//! The scene. The names are slits in the floor of a black pool and a lamp goes by under them; its
-//! light comes up through the letters as shafts. A drop falls on the X: its ring bends letters and
-//! shafts alike, catches the lamp's light, and leaves both names lit behind it. They hold; then a
-//! second drop falls, and the names dissolve under its ring.
+//! A lamp passes under the Bonnie Studios mark in a dark pool.
+//! The first drop lights the mark. The last drop dissolves it.
 
 use crate::art::{ART_LEFT, ART_RIGHT};
 use crate::data::{LAMP, LIT, POINTS, RAY, REACH, SHAFTS, STROKES};
@@ -51,12 +49,11 @@ pub struct Scene {
     corners: Grid<(u16, i16, i16)>,
     cells: [(u16, u16, u32); COLS * ROWS],
     counts: (usize, usize),
-    /// Fixed tables: the surface by its tip, the move by slope, the shafts' two colours by
+    /// Fixed tables: the surface by its tip, the move by slope, the shafts' colour by
     /// strength.
     sheen: [u32; 129],
     bend: [i8; 257],
     amber: [u32; 256],
-    cyan: [u32; 256],
     /// Tables of the picture, by squared distance from the lamp / 128: a shaft's strength and
     /// reach, the lamp's light on a name, and how much of it the name keeps.
     strength: [u16; 256],
@@ -77,7 +74,6 @@ impl Scene {
             cells,
             bend,
             amber,
-            cyan,
             counts,
             ..
         } = self;
@@ -88,15 +84,16 @@ impl Scene {
                     .iter_mut()
                     .zip([(FIRST, RING_FIRST), (LAST, RING_LAST)])
                 {
-                    let (dx, dy) = (x as i32 - 1 - cx as i32, y as i32 - 1 - cy as i32);
-                    let far = psx_math::int32::isqrt_i32((dx * dx + dy * dy) * 256);
+                    let dx = (x as i32 - 1) * CELL - cx;
+                    let dy = (y as i32 - 1) * CELL - cy;
+                    let far = psx_math::int32::isqrt_i32((dx * dx + dy * dy) * 256 / (CELL * CELL));
                     *out = (at + 2 + (far * pace >> 8)) as u16;
                 }
                 arrives[y * W + x] = when;
             }
         }
-        // What tips toward the lamp takes its amber, up to white; what tips away, a little of the X's
-        // cyan. Still water is black, and is not drawn.
+        // Ripples facing the lamp take its amber. The far side picks up a little cyan.
+        // Still water is black, and is not drawn.
         for (i, out) in sheen.iter_mut().enumerate() {
             let tip = (i as i32 - 64) * 4;
             let (warm, cool) = ((tip - 18).clamp(0, 255), (-tip - 18).clamp(0, 255));
@@ -110,9 +107,8 @@ impl Scene {
             *out = if colour & 0xf8_f8f8 == 0 { 0 } else { colour };
         }
         bends(bend, 256);
-        for q in 0..256 {
-            amber[q] = rgb(q as i32, q as i32 * 176 >> 8, q as i32 * 104 >> 8);
-            cyan[q] = rgb(q as i32 * 60 >> 8, q as i32 * 172 >> 8, q as i32 * 230 >> 8);
+        for (q, entry) in amber.iter_mut().enumerate() {
+            *entry = rgb(q as i32, q as i32 * 176 >> 8, q as i32 * 104 >> 8);
         }
         let mut filled = [0u32; ROWS];
         for &(first, count, _) in &STROKES {
@@ -232,8 +228,10 @@ fn edges(now: &Grid<i32>, new: &mut Grid<i32>, share: i32) {
 fn dent(now: &mut Grid<i32>, old: &mut Grid<i32>, (_, cx, cy, force): Drop) {
     for y in 0..=ROWS {
         for x in 0..=COLS {
-            let (dx, dy) = (x as i32 - cx as i32, y as i32 - cy as i32);
-            if let Some(&d) = DENT.get((dx * dx + dy * dy) as usize) {
+            let (dx, dy) = (x as i32 * CELL - cx, y as i32 * CELL - cy);
+            let unit = CELL * CELL;
+            let radius_sq = (dx * dx + dy * dy + unit / 2) / unit;
+            if let Some(&d) = DENT.get(radius_sq as usize) {
                 let i = (y + 1) * W + x + 1;
                 let deep = force * FINE * d >> 8;
                 now[i] -= deep;
@@ -284,7 +282,9 @@ pub fn frame(scene: &mut Scene, list: &mut List<'_>, f: i32) {
     letters(scene, list);
     if wet {
         let ring = if closing { LAST } else { FIRST };
-        ripples(scene, list, ring.1, ring.2);
+        // Only the choice of triangle diagonal snaps to the nearest grid line.
+        let line = |v: i32| ((v + CELL / 2) / CELL) as usize;
+        ripples(scene, list, line(ring.1), line(ring.2));
     }
     list.add(7, [PLAIN]);
     list.add(5, [ADD]);
@@ -298,6 +298,7 @@ pub fn frame(scene: &mut Scene, list: &mut List<'_>, f: i32) {
         rgb(64 * power >> 8, 38 * power >> 8, 20 * power >> 8),
     );
     falling(list, f, FIRST, FALL_FIRST);
+    glint(list, f);
     falling(list, f, LAST, FALL_LAST);
 }
 
@@ -555,7 +556,6 @@ fn shafts(scene: &Scene, list: &mut List<'_>, lx: i32, ly: i32, wet: bool, rough
         strength,
         length,
         amber,
-        cyan,
         moved,
         ..
     } = scene;
@@ -573,8 +573,8 @@ fn shafts(scene: &Scene, list: &mut List<'_>, lx: i32, ly: i32, wet: bool, rough
         let (u, v) = unsafe { *moved.get_unchecked((cy + 1) as usize * W + cx as usize + 1) };
         xy(x - i32::from(u), y - i32::from(v))
     };
-    for &(first, count, group) in &STROKES {
-        let table = if group == 3 { cyan } else { amber };
+    for &(first, count, _) in &STROKES {
+        let table = amber;
         // Strength, colour, half-way colour, the near end, middle and far end
         // of the shaft before, and whether its middle is bent.
         let mut before = (0i32, 0u32, 0u32, 0u32, 0u32, 0u32, false);
@@ -694,9 +694,67 @@ fn round(list: &mut List<'_>, layer: usize, (x, y): (i32, i32), r: i32, c: u32) 
     }
 }
 
+/// Follow the outside stroke to the knot. The last point belongs to the crossing
+/// strokes, just beyond the end of the curve. All coordinates come from the mark.
+fn braid(t: i32) -> (i32, i32) {
+    let (start, count, _) = STROKES[3];
+    let point = |i: i32| {
+        if i >= i32::from(count) {
+            (LAST.1 * 8, LAST.2 * 8)
+        } else {
+            let (x, y, _) = POINTS[usize::from(start) + i as usize];
+            (1280 + i32::from(x), 960 + i32::from(y))
+        }
+    };
+    let t = t.clamp(0, 256) * i32::from(count);
+    let (ax, ay) = point(t >> 8);
+    let (bx, by) = point((t >> 8) + 1);
+    let mix = |a, b| ((a << 8) + (b - a) * (t & 255) + 1024) >> 11;
+    (mix(ax, bx), mix(ay, by))
+}
+
+/// A pair of tapered rays. The two lit corners meet at the centre of the glint.
+fn streak(list: &mut List<'_>, (x, y): (i32, i32), (dx, dy): (i32, i32), c: u32) {
+    let (u, v) = (-dy.signum(), dx.signum());
+    list.add(1, [
+        G4_BLEND, xy(x - dx, y - dy), c, xy(x - u, y - v),
+        c, xy(x + u, y + v), 0, xy(x + dx, y + dy),
+    ]);
+}
+
+/// A bead of light follows the curve and collects at the tip. Its reflection
+/// opens into a four-point star just as the last drop strikes the water.
+fn glint(list: &mut List<'_>, f: i32) {
+    let t = f - LAST.0;
+    if !(-57..8).contains(&t) {
+        return;
+    }
+    let glow = smooth(t, -57, -46) - smooth(t, 0, 8);
+    let flash = smooth(t, -9, -1) - smooth(t, 0, 7);
+    let path = |frame| braid(span(frame, -54, -9));
+    let head = path(t);
+    // A short, warm wake and a cool edge pick up the two colours of the water.
+    for back in [9, 6, 3] {
+        let a = (12 - back) * (glow - flash) >> 5;
+        round(list, 1, path(t - back), 7, rgb(a, a >> 1, a >> 3));
+    }
+    let warm = (glow * 88 + flash * 40) >> 8;
+    round(list, 1, head, 14 + (flash >> 4), rgb(warm, warm * 5 >> 3, warm >> 2));
+    let hot = glow * 236 >> 8;
+    round(list, 1, head, 5 + (flash >> 6), rgb(hot, hot, hot * 7 >> 3));
+    let r = 8 + (flash >> 3);
+    streak(list, head, (r, 0), rgb(hot, hot * 7 >> 3, hot * 5 >> 3));
+    streak(list, head, (0, 6 + (r >> 1)), rgb(hot * 5 >> 3, hot * 7 >> 3, hot));
+    if flash > 32 {
+        let q = 1 + (flash >> 5);
+        let pale = rgb(flash >> 2, flash >> 1, flash * 3 >> 2);
+        streak(list, head, (q, q), pale);
+        streak(list, head, (-q, q), pale);
+    }
+}
+
 /// A drop on its way down, seen from above, and the beads it throws up, in the lamp's colours.
-fn falling(list: &mut List<'_>, f: i32, (when, cx, cy, _): Drop, seen: i32) {
-    let (x, y) = (cx as i32 * CELL, cy as i32 * CELL);
+fn falling(list: &mut List<'_>, f: i32, (when, x, y, _): Drop, seen: i32) {
     let left = when - f;
     if (0..seen).contains(&left) {
         // Large and faint near the eye, small and bright at the water.

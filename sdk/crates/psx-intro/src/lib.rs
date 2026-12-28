@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! An animated opening for a game: the Bonnie Studios mark and "Built with PSoXide" as light
+//! An animated opening for a game: the Bonnie Studios mark as light
 //! coming up through dark water, four and a half seconds at 60 pictures a second, picture and
 //! sound made as they play. Nothing is read from the disc.
 //!
