@@ -19,7 +19,7 @@ const H: usize = ROWS + 3;
 
 /// How a drop dents the water, by squared distance in cells: wide and soft, or the rings would be
 /// too steep for the grid.
-const DENT: [i32; 37] = [
+static DENT: [i32; 37] = [
     256, 231, 208, 188, 169, 153, 138, 124, 112, 101, 91, 82, 74, 67, 60, 54, 49, 44, 40, 36, 32,
     29, 26, 24, 21, 19, 17, 16, 14, 13, 12, 10, 9, 8, 8, 7, 6,
 ];

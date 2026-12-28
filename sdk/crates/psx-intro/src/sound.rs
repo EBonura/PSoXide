@@ -34,23 +34,26 @@ pub fn setup(spu: &mut Spu) {
     Voice::set_noise_mask(1 << NOISE);
 }
 
+// The boot overlay is copied before use. Keep this small dispatch as branches so
+// its code has no jump table referring to addresses in the recycled module pool.
 #[derive(Clone, Copy)]
+#[repr(u8)]
 enum Kind {
     /// A struck bar: at once, then dying away; the number is how slowly.
-    Bell(u16),
+    Bell(u16) = 0,
     /// A held reed that swells in; the number is how slowly.
-    Reed(u16),
+    Reed(u16) = 31,
     /// A held sine that swells in.
-    Low(u16),
+    Low(u16) = 63,
     /// Noise that swells in.
-    Wind(u16),
+    Wind(u16) = 127,
 }
 use Kind::{Bell, Low, Reed, Wind};
 
 /// Picture, voice, kind, pitch in hertz, level left and right (of 128).
 type Note = (i32, u8, Kind, u16, u8, u8);
 
-const NOTES: [Note; 23] = [
+static NOTES: [Note; 23] = [
     (0, 0, Low(12), 65, 100, 100),
     (0, 1, Reed(14), 131, 38, 24),
     (0, 2, Reed(14), 196, 20, 34),
