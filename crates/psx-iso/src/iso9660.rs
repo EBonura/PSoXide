@@ -22,7 +22,8 @@
 //! Sector map produced:
 //!
 //! ```text
-//!   0..=15    system area, zero-filled unless supplied by caller
+//!   0..=15    system area: the PSoXide boot screen at 4..=11 and zeros,
+//!             unless supplied by caller
 //!   16        Primary Volume Descriptor (PVD)
 //!   17        Volume Descriptor Set Terminator (VDST)
 //!   18        L-path table (little-endian LBA fields)
@@ -37,6 +38,8 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+
+use crate::boot_logo::{self, BOOT_TEXT, PSOXIDE_LOGO};
 
 /// One cooked sector = 2048 bytes of user data.
 pub const SECTOR_SIZE: usize = 2048;
@@ -136,8 +139,10 @@ impl IsoBuilder {
         self
     }
 
-    /// Override the first 16 cooked ISO sectors. Real PlayStation
-    /// boot media uses this area for the region/license/logo payload.
+    /// Override the first 16 cooked ISO sectors, where the console looks
+    /// for the licence text and the boot logo. Without this call the area
+    /// holds the PSoXide boot screen ([`boot_logo`]); pass zeros for a
+    /// blank area.
     /// The data must be exactly 16 * 2048 bytes.
     pub fn system_area(mut self, bytes: Vec<u8>) -> Result<Self, Vec<u8>> {
         if bytes.len() != 16 * SECTOR_SIZE {
@@ -351,6 +356,8 @@ impl IsoBuilder {
         let mut out = vec![0u8; (total_sectors as usize) * SECTOR_SIZE];
         if let Some(system_area) = &self.system_area {
             out[..16 * SECTOR_SIZE].copy_from_slice(system_area);
+        } else {
+            boot_logo::fill(&mut out, BOOT_TEXT, PSOXIDE_LOGO);
         }
         out[16 * SECTOR_SIZE..17 * SECTOR_SIZE].copy_from_slice(&pvd);
         out[17 * SECTOR_SIZE..18 * SECTOR_SIZE].copy_from_slice(&vdst);
@@ -963,8 +970,11 @@ mod tests {
         // starts at 21 but is empty, so total = 21 sectors.
         let img = IsoBuilder::new().build();
         assert_eq!(img.len(), 21 * SECTOR_SIZE);
-        // System area is zero-filled.
-        assert!(img[..16 * SECTOR_SIZE].iter().all(|&b| b == 0));
+        // The first four and last four sectors of the system area stay zero.
+        assert!(img[..4 * SECTOR_SIZE].iter().all(|&b| b == 0));
+        assert!(img[12 * SECTOR_SIZE..16 * SECTOR_SIZE]
+            .iter()
+            .all(|&b| b == 0));
         // PVD at sector 16 with CD001 signature.
         assert_eq!(img[16 * SECTOR_SIZE], 0x01);
         assert_eq!(&img[16 * SECTOR_SIZE + 1..16 * SECTOR_SIZE + 6], b"CD001");
@@ -1180,13 +1190,19 @@ mod tests {
     /// ECMA-130, hashed. The rewrite must reproduce them byte for byte.
     #[test]
     fn build_bin_matches_golden_images() {
-        let empty = IsoBuilder::new().build_bin();
+        // A blank system area: these hashes cover everything but the boot screen.
+        let blank = || {
+            IsoBuilder::new()
+                .system_area(vec![0; 16 * SECTOR_SIZE])
+                .unwrap()
+        };
+        let empty = blank().build_bin();
 
-        let mut one = IsoBuilder::new().volume_id("GOLDEN");
+        let mut one = blank().volume_id("GOLDEN");
         one.add_file("ONE.DAT", filler(1, 5000));
         let one = one.build_bin();
 
-        let mut many = IsoBuilder::new();
+        let mut many = blank();
         many.add_file("SYSTEM.CNF", default_system_cnf());
         many.add_file("ZERO.BIN", vec![0; 2048]);
         many.add_file("ONES.BIN", vec![0xff; 4097]);
@@ -1195,7 +1211,7 @@ mod tests {
         many.add_file("RAND.BIN", filler(7, 3 * 2048 + 11));
         let many = many.build_bin();
 
-        let mut xa = IsoBuilder::new();
+        let mut xa = blank();
         xa.add_file("LEAD.DAT", filler(3, 100));
         xa.add_xa_file(
             "MOVIE.STR",

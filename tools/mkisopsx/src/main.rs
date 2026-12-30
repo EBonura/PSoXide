@@ -400,9 +400,9 @@ fn main() -> ExitCode {
             }
         };
     }
-    // No system area is the normal, permanent configuration: this project
-    // ships no Sony data. Unlicensed discs boot in emulators and on
-    // unlocked/ODE consoles, which is the supported target set.
+    // No system area is the normal, permanent configuration: the disc gets
+    // PSoXide's own boot logo and no Sony data. Unlicensed discs boot in
+    // emulators and on unlocked/ODE consoles, the supported target set.
     let world_pack =
         if args.world_pack_rooms_dir.is_some() || !args.world_pack_extra_dirs.is_empty() {
             match build_world_pack_from_inputs(

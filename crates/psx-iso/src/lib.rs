@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 use alloc::{format, vec};
 
 pub mod boot;
+pub mod boot_logo;
 pub mod exe;
 pub mod fault;
 pub mod files;

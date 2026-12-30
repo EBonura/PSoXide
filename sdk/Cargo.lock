@@ -135,6 +135,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "psx-intro"
+version = "0.1.0"
+dependencies = [
+ "psx-display",
+ "psx-gpu",
+ "psx-io",
+ "psx-math",
+ "psx-pad",
+ "psx-rt",
+ "psx-scene-abi",
+ "psx-spu",
+]
+
+[[package]]
 name = "psx-io"
 version = "0.1.0"
 dependencies = [

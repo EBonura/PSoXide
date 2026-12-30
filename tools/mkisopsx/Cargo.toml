@@ -23,3 +23,7 @@ path = "src/bin/psx-nest.rs"
 [[bin]]
 name = "psx-fault"
 path = "src/bin/psx-fault.rs"
+
+[[bin]]
+name = "psx-bootlogo"
+path = "src/bin/psx-bootlogo.rs"
