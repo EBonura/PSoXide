@@ -14,7 +14,7 @@
     {
       "name": "psx-gpu",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/crates/psx-gpu",
-      "purpose": "High-level GPU API: init, primitives, framebuffers, display-window shifting."
+      "purpose": "High-level GPU API: init, primitives, framebuffers, display-window shifting. What each kind of drawing costs on a console: [DRAWING-COST](https://github.com/EBonura/PSoXide/tree/main/sdk/docs/DRAWING-COST.md)."
     },
     {
       "name": "psx-vram",
@@ -60,6 +60,11 @@
       "name": "psx-splash",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/crates/psx-splash",
       "purpose": "The boot splash every PSoXide game opens with: the Bonnie Studios mark and one line of text (`Built with PSoXide`, say) with a sweeping sheen, faded in, held and faded out over 150 frames, skipped by a fresh Cross, Circle or Start press. One call, `psx_splash::show`, with the pad read through the caller's own closure; a program that does not call it links none of it. Host-tested."
+    },
+    {
+      "name": "psx-intro",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/crates/psx-intro",
+      "purpose": "An animated opening for a game: the Bonnie Studios mark as light under water, drawn and played in real time with nothing read from the disc. One call; work memory comes from the caller."
     },
     {
       "name": "psx-gte",
@@ -234,6 +239,11 @@
       "shows": "RTPS run under VBlank IRQs, checking that psx-rt's handler never runs a GTE command twice. The emulator models this since its commit c7e3ea8; a console run remains the reference."
     },
     {
+      "name": "hello-spu-upload",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-spu-upload",
+      "shows": "Samples sent with `Spu::begin_upload` while the program copies RAM, clears a table by DMA and switches the CD input, read back from sound RAM and compared with `Spu::upload_adpcm` (`make hello-spu-upload-gate`). The emulator only so far; the drain at the end of a transfer is a console's to prove."
+    },
+    {
       "name": "hello-present",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-present",
       "shows": "Frames drawn through the GP0 port and handed to `psx_rt::present::Presenter::present_drawn`, mixed with chain frames: each flips once, only after its closing GP0(1Fh) set GPUSTAT bit 24, never sooner than the cap."
@@ -267,6 +277,11 @@
       "name": "hello-memcard",
       "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-memcard",
       "shows": "Non-destructive memory-card diagnostic: reads and hashes all 1024 frames, then (L1+R1+Cross) writes and verifies one test save."
+    },
+    {
+      "name": "hello-card-beside",
+      "url": "https://github.com/EBonura/PSoXide/tree/main/sdk/examples/hello-card-beside",
+      "shows": "A verified save, a read and a delete on the memory card moved beside a program that keeps drawing (`psx_mc::FrameTransfer`, `CardJob::step_beside`), against the blocking path (`make hello-card-beside-gate`). The emulator only so far."
     },
     {
       "name": "hello-memprobe",
