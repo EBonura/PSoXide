@@ -37,6 +37,8 @@ pub enum Error {
     ProvenanceBase,
     /// Serialising the provenance record failed.
     Json(serde_json::Error),
+    /// A CHD copy could not be made, or did not read back as its disc.
+    Chd(String),
 }
 
 impl Error {
@@ -76,6 +78,7 @@ impl fmt::Display for Error {
             Self::Git(reason) => write!(f, "cannot read the source commit: {reason}"),
             Self::ProvenanceBase => f.write_str("the provenance base must be a JSON object"),
             Self::Json(error) => write!(f, "provenance record: {error}"),
+            Self::Chd(reason) => write!(f, "CHD: {reason}"),
         }
     }
 }

@@ -10,6 +10,8 @@ description = "Host-side install of a built PS1 disc into the PSoXide games libr
 [dependencies]
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# CHD copies of installed discs (BSD-3-Clause; pure Rust).
+chd = { version = "0.4", default-features = false, features = ["std", "fast_lzma", "encode", "want_raw_data_sector", "want_subcode"] }
 
 [lints]
 workspace = true

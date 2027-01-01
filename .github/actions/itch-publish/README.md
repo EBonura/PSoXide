@@ -14,7 +14,9 @@ Consumers must pin this action by its full commit SHA and provide
 ## Delivery rules
 
 Only VoXide, NitroXide, PSXcel, Celeste Classic Collection and Quake have
-standalone channels here. Each build validates the final files again after
+standalone channels here: `psx` for the bin/cue package and `psx-chd` for its
+CHD twin, which the `chd` action makes from the same staged package in the
+same job. A `psx-chd` package must hold exactly one `.chd` and no bin or cue. Each build validates the final files again after
 staging. The single data track, ISO signature, version files and expected
 filename must match. Quake retains its shareware checks and license files.
 The caller decides when to publish and must serialize uploads per channel.
