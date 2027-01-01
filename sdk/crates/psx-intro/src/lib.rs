@@ -66,6 +66,7 @@ pub enum Mark {
 ///
 /// # Safety
 /// As [`show`].
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_only.psx_intro.lib.show_after_mode_change")]
 pub unsafe fn show_after_mode_change(
     gpu: &mut Gpu,
     buffers: &mut DoubleBuffer,
@@ -95,6 +96,7 @@ pub unsafe fn show_after_mode_change(
 /// # Safety
 /// `memory` is writable for the size of [`Memory`], aligned to 4, below 2 MB in the cached mirror,
 /// and nothing else uses it until this returns.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_only.psx_intro.lib.show")]
 pub unsafe fn show(
     gpu: &mut Gpu,
     buffers: &mut DoubleBuffer,
@@ -117,20 +119,21 @@ pub unsafe fn show(
     }
 }
 
-/// [`show`], telling `mark` how each picture goes. Not generic, so it is compiled here, as its
-/// caller's profile has this package compiled (Half-Life's boot program has it small).
+/// [`show`], telling `mark` how each picture goes. The callbacks are specialised at the call
+/// site so the boot stack analyser can follow their calls.
 ///
 /// # Safety
 /// As [`show`].
 #[inline(never)]
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.lib.show_measured")]
 pub unsafe fn show_measured(
     gpu: &mut Gpu,
     buffers: &mut DoubleBuffer,
     spu: &mut Spu,
     memory: *mut Memory,
     brightness: Brightness,
-    buttons: &mut dyn FnMut() -> ButtonState,
-    mark: &mut dyn FnMut(i32, Mark),
+    buttons: &mut impl FnMut() -> ButtonState,
+    mark: &mut impl FnMut(i32, Mark),
 ) {
     if entered_by_core_switch() {
         return;
@@ -208,6 +211,7 @@ pub unsafe fn show_measured(
 }
 
 /// Both buffers black.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.lib.black")]
 fn black(gpu: &mut Gpu, buffers: &mut DoubleBuffer) {
     for _ in 0..2 {
         buffers.clear(gpu, (0, 0, 0));
@@ -219,6 +223,7 @@ fn black(gpu: &mut Gpu, buffers: &mut DoubleBuffer) {
 
 /// Whether this program was entered by a scene-core switch: then it is not the disc's first, and
 /// the opening has played (as `psx_splash` has it).
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.lib.entered_by_core_switch")]
 fn entered_by_core_switch() -> bool {
     use psx_scene_abi::block;
     let at = |offset: usize| {

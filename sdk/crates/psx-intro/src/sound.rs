@@ -12,7 +12,9 @@ use crate::timing::{FAINT, FIRST, FRAMES, LAST};
 
 const SINE_AT: SpuAddr = SpuAddr::new(0x1010);
 const REED_AT: SpuAddr = SpuAddr::new(0x1010 + SINE.len() as u32);
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.sound.SINE_BYTES")]
 static SINE_BYTES: WordAligned<{ SINE.len() }> = WordAligned::new(SINE);
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.sound.REED_BYTES")]
 static REED_BYTES: WordAligned<{ REED.len() }> = WordAligned::new(REED);
 
 /// The highest voice plays noise.
@@ -21,6 +23,7 @@ const ALL: u32 = 0x00ff_ffff;
 const HALL: i16 = 0x2800;
 const LOUD: i16 = 64;
 
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.sound.setup")]
 pub fn setup(spu: &mut Spu) {
     let _ = spu.upload_adpcm(SINE_AT, SINE_BYTES.as_bytes());
     let _ = spu.upload_adpcm(REED_AT, REED_BYTES.as_bytes());
@@ -78,6 +81,7 @@ const NOTES: [Note; 23] = [
 ];
 
 /// Sound of picture `f`.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.sound.frame")]
 pub fn frame(f: i32) {
     let mut keys = 0;
     for &(at, voice, kind, hertz, left, right) in &NOTES {
@@ -131,6 +135,7 @@ pub fn frame(f: i32) {
 }
 
 /// `left` of 8 of the sound, for a scene cut short.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.sound.fade")]
 pub fn fade(left: i32) {
     set_reverb_depth((i32::from(HALL) * left / 8) as i16);
     if left == 7 {
@@ -146,6 +151,7 @@ pub fn fade(left: i32) {
 }
 
 /// Every voice, the noise and the hall off.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.sound.silence")]
 pub fn silence() {
     Voice::release(ALL);
     for voice in 0..=NOISE {

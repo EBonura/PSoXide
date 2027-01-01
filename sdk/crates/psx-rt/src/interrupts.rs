@@ -1404,6 +1404,7 @@ pub fn take_queued_display_control() -> u32 {
 /// [`try_wait_vblank`] takes the bound.
 #[cfg(target_arch = "mips")]
 #[doc(alias = "VSync")]
+#[inline(always)]
 pub fn wait_vblank() {
     // SAFETY: volatile reads of private flags through raw pointers; only `install_vblank_counter`
     // and `record_boot_vector` write them, on this same single thread.

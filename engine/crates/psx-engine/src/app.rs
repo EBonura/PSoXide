@@ -521,6 +521,7 @@ impl App {
         // The boot splash, if the scene asks for it, plays on a GPU and buffers of its own: the
         // loop sets them up a second time, so the scene starts from the state a program that
         // never showed one starts from.
+        #[cfg(feature = "splash")]
         let mut splash = scene.boot_splash(&mut port);
         let mut dma = peripherals.gpu_dma;
         let (mut gpu, mut clock, mut fb) = loop {
@@ -535,14 +536,19 @@ impl App {
                 ),
             );
             gpu.set_draw_offset((0, 0));
-            let Some(boot) = splash.take() else {
-                break (gpu, clock, fb);
-            };
-            let mut pads = Controllers::new();
-            psx_splash::show(&mut gpu, &mut fb, boot.line, boot.brightness, || {
-                pads.poll(&mut port, Port::One).buttons
-            });
-            dma = gpu.release();
+            #[cfg(not(feature = "splash"))]
+            break (gpu, clock, fb);
+            #[cfg(feature = "splash")]
+            {
+                let Some(boot) = splash.take() else {
+                    break (gpu, clock, fb);
+                };
+                let mut pads = Controllers::new();
+                psx_splash::show(&mut gpu, &mut fb, boot.line, boot.brightness, || {
+                    pads.poll(&mut port, Port::One).buttons
+                });
+                dma = gpu.release();
+            }
         };
         boot_trace("psx-engine: gpu ok");
         boot_trace("psx-engine: clock ok");

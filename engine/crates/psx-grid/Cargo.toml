@@ -10,13 +10,14 @@ description = "Sector-grid level format (PGL), its zero-copy reader, native O(1)
 workspace = true
 
 [features]
+default = ["psx-engine/splash"]
 # Host-side writer and cook helpers (needs `std`). The guest never enables it.
 std = []
 
 [dependencies]
 # Explicit paths (not `workspace = true`): the crate is consumed from the
 # editor workspace and the guest workspaces alike.
-psx-engine = { path = "../psx-engine" }
+psx-engine = { path = "../psx-engine", default-features = false }
 psx-gpu    = { path = "../../../sdk/crates/psx-gpu" }
 psx-gte    = { path = "../../../sdk/crates/psx-gte" }
 psx-math   = { path = "../../../sdk/crates/psx-math" }

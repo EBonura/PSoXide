@@ -20,6 +20,9 @@ psx-io   = ["core-cd"]
 # psx_cdstream::prefetch on the core: the drive taken as the core's stream client (psx-io core-cd's
 # pattern: the same reader, the drive handed over by the core instead of by the program).
 psx-cdstream = ["core-cd"]
+# The built-in boot splash, on by default. A game with an opening of its own turns it off, which also
+# frees the font atlas the splash keeps on the stack.
+psx-engine = ["splash"]
 
 # Development taps. A build with one of these on is a diagnostic build: it runs, it cannot
 # become a disc without --diag (the receipt psoxide-pgo apply writes says so).

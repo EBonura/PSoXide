@@ -13,6 +13,7 @@ pub const ART_LEFT: u32 = (ART_X as u32 / 64) | 1 << 5 | 2 << 7;
 pub const ART_RIGHT: u32 = ((ART_X as u32 + 128) / 64) | 1 << 5 | 2 << 7;
 
 /// Black where the picture was: what follows finds nothing of it.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.art.discard")]
 pub fn discard(gpu: &mut Gpu) {
     gpu.draw(&FillRect::new((ART_X, 0), (320, 240), (0, 0, 0)));
     gpu.wait_idle();
@@ -20,8 +21,9 @@ pub fn discard(gpu: &mut Gpu) {
 
 /// Corners of the stroke at point `i`: the middle and half the width across it, 1/8 pixel.
 #[inline(always)]
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.art.sides")]
 fn sides(i: usize) -> (i32, i32, i32, i32) {
-    let (x, y, w) = POINTS[i];
+    let (x, y, w) = POINTS[i].read();
     let (nx, ny) = NORMALS[i];
     let w = i32::from(w);
     (
@@ -34,6 +36,7 @@ fn sides(i: usize) -> (i32, i32, i32, i32) {
 
 /// Draw the studio mark into VRAM at [`ART_X`], smooth at the edges: four passes of a quarter of the
 /// light, each a fraction of a pixel aside, added up.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.art.draw_art")]
 pub fn draw_art(gpu: &mut Gpu) {
     gpu.draw(&FillRect::new((ART_X, 0), (320, 240), (0, 0, 0)));
     gpu.set_draw_area((ART_X, 0), (ART_X + 319, 239));

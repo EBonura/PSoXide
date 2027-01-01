@@ -3,6 +3,7 @@
 #![allow(clippy::all)]
 
 /// First point, count and colour group for the studio strokes.
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.data.STROKES")]
 pub static STROKES: [(u16, u8, u8); 46] = [
     (0, 51, 0), (51, 11, 0), (62, 30, 0), (92, 33, 0), (125, 15, 0), (140, 17, 0), (157, 25, 0), (182, 19, 0),
     (201, 14, 0), (215, 14, 0), (229, 5, 0), (234, 14, 0), (248, 14, 0), (262, 7, 0), (269, 2, 0), (271, 4, 0),
@@ -12,7 +13,36 @@ pub static STROKES: [(u16, u8, u8); 46] = [
     (364, 11, 0), (375, 8, 0), (383, 7, 0), (390, 9, 0), (399, 7, 0), (406, 9, 0),
 ];
 /// x and y from the middle (1/8 pixel), half width (1/16 pixel).
-pub static POINTS: [(i16, i16, u8); 415] = [
+// The logo executes from the memory later used by the game stack.
+// A PS1 word holds both signed coordinates and the unmodified radius.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Point(u32);
+
+impl Point {
+    #[inline(always)]
+    pub const fn read(self) -> (i16, i16, u8) {
+        let word = self.0 as i32;
+        ((word >> 22) as i16, ((word << 10) >> 21) as i16, word as u8)
+    }
+}
+
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.data.POINTS")]
+pub static POINTS: [Point; SHAPE.len()] = {
+    let mut out = [Point(0); SHAPE.len()];
+    let mut i = 0;
+    while i < SHAPE.len() {
+        let (x, y, r) = SHAPE[i];
+        let word = Point((x as u32) << 22 | (y as u32 & 2047) << 11 | r as u32);
+        let (a, b, c) = word.read();
+        assert!(a == x && b == y && c == r);
+        out[i] = word;
+        i += 1;
+    }
+    out
+};
+
+const SHAPE: [(i16, i16, u8); 415] = [
     (-232, -578, 13), (-240, -575, 14), (-246, -570, 14), (-249, -562, 16), (-248, -555, 17), (-246, -547, 18), (-241, -541, 19), (-233, -537, 21),
     (-223, -537, 23), (-210, -540, 25), (-195, -546, 26), (-176, -555, 29), (-152, -562, 32), (-126, -569, 32), (-98, -577, 31), (-70, -582, 30),
     (-40, -588, 27), (-13, -591, 25), (10, -593, 25), (31, -590, 25), (47, -587, 26), (61, -581, 26), (71, -573, 27), (77, -562, 29),
@@ -67,6 +97,7 @@ pub static POINTS: [(i16, i16, u8); 415] = [
     (-441, 92, 13), (-441, -35, 13), (-441, -162, 13), (-441, -289, 13), (-441, -415, 13), (-441, -542, 13), (-441, -669, 13),
 ];
 /// Unit normal at each point, scaled by 127.
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.data.NORMALS")]
 pub static NORMALS: [(i8, i8); 415] = [
     (-36, -122), (-62, -111), (-105, -71), (-126, -19), (-124, 25), (-112, 60), (-85, 95), (-30, 123), (21, 125), (44, 119),
     (50, 117), (43, 120), (35, 122), (33, 123), (29, 124), (24, 125), (19, 126), (12, 126), (0, 127), (-18, 126),
@@ -112,6 +143,7 @@ pub static NORMALS: [(i8, i8); 415] = [
     (127, 0), (127, 0), (127, 0), (127, 0), (127, 0),
 ];
 /// By squared distance / 128: a shaft's strength, the light on a stroke, a shaft's reach (1/64).
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.data.RAY")]
 pub static RAY: [u8; 256] = [
     142, 138, 134, 130, 126, 122, 118, 115, 111, 108, 105, 102, 99, 96, 93, 91,
     88, 86, 83, 81, 79, 77, 75, 73, 71, 69, 68, 66, 64, 63, 61, 60,
@@ -130,6 +162,7 @@ pub static RAY: [u8; 256] = [
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
     6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
 ];
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.data.LIT")]
 pub static LIT: [u8; 256] = [
     248, 235, 222, 210, 199, 188, 178, 168, 159, 151, 143, 135, 128, 121, 114, 108,
     102, 97, 92, 87, 82, 78, 73, 69, 66, 62, 59, 56, 53, 50, 47, 45,
@@ -148,6 +181,7 @@ pub static LIT: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.data.REACH")]
 pub static REACH: [u8; 256] = [
     205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205,
     205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205, 205,
@@ -180,6 +214,7 @@ pub const REED: [u8; 64] = [
     69, 3, 30, 51, 243, 188, 219, 82, 70, 225, 202, 13, 67, 36, 68, 119,
 ];
 /// The lamp under the water, and how far its shafts reach (1/128).
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.data.LAMP")]
 pub static LAMP: [(i8, i8); 320] = [
     (-58, -92), (-57, -88), (-55, -85), (-54, -81), (-52, -78), (-50, -75), (-49, -71), (-47, -68), (-45, -65), (-43, -62),
     (-42, -59), (-40, -56), (-38, -53), (-36, -51), (-34, -48), (-32, -46), (-30, -43), (-27, -41), (-25, -39), (-22, -37),
@@ -214,6 +249,7 @@ pub static LAMP: [(i8, i8); 320] = [
     (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56),
     (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56), (62, 56),
 ];
+#[cfg_attr(target_arch = "mips", link_section = ".rodata.boot_inner.psx_intro.data.SHAFTS")]
 pub static SHAFTS: [u8; 320] = [
     61, 61, 61, 61, 61, 61, 61, 61, 61, 61, 62, 62, 62, 62, 62, 63,
     63, 63, 63, 63, 62, 62, 61, 61, 60, 59, 57, 56, 54, 53, 51, 49,

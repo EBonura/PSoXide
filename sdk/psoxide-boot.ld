@@ -74,6 +74,9 @@ SECTIONS {
        (named: the region's own count is past the core's window when the program has one). */
     .boot_inner ADDR(.boot) + SIZEOF(.boot) : AT(LOADADDR(.boot) + SIZEOF(.boot)) {
         *(.text.boot_inner.* .rodata.boot_inner.*)
+        /* LLVM gives the match table inside the opening the symbol's name,
+           even though the function itself lies in a named boot section. */
+        *(.rodata.*9psx_intro13show_measured*)
         . = ALIGN(4);
         __boot_load_end = .;
     } > RELOCATED

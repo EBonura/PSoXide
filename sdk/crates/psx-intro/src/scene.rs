@@ -66,6 +66,7 @@ pub struct Scene {
 
 impl Scene {
     /// Fill the tables. The memory is all zero.
+    #[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.setup")]
     pub fn setup(&mut self) {
         let Self {
             arrives,
@@ -113,7 +114,7 @@ impl Scene {
         let mut filled = [0u32; ROWS];
         for &(first, count, _) in &STROKES {
             for i in usize::from(first)..usize::from(first) + usize::from(count) - 1 {
-                let (a, b) = (POINTS[i], POINTS[i + 1]);
+                let (a, b) = (POINTS[i].read(), POINTS[i + 1].read());
                 // Bent light can bring a name a cell away from where it lies.
                 let range = |p: i16, q: i16, half: i32, last: i32| {
                     let (lo, hi) = (i32::from(p.min(q)) >> 3, i32::from(p.max(q)) >> 3);
@@ -165,6 +166,7 @@ impl Scene {
 
 /// How many pixels the water moves what is seen through it, by slope: levelling off, so that the
 /// picture never folds over itself, and `share` (of 256) of it.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.bends")]
 fn bends(bend: &mut [i8; 257], share: i32) {
     for (i, out) in bend.iter_mut().enumerate() {
         let s = (i as i32 - 128) * 4;
@@ -178,6 +180,7 @@ fn bends(bend: &mut [i8; 257], share: i32) {
 /// One step of the wave equation: `old` becomes what follows `now`. The pull of all eight
 /// neighbours (4 for a side, 1 for a corner) keeps the rings round.
 /// The first ring runs 0.6 cells a picture; the last, `SLOW`, 0.4, and dies away later.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.step")]
 fn step<const SLOW: bool>(now: &[i32; W * H], old: &mut [i32; W * H]) {
     for y in 1..H - 1 {
         // SAFETY: rows 1 to H - 2 and columns 1 to W - 2 have all eight neighbours inside.
@@ -210,6 +213,7 @@ fn step<const SLOW: bool>(now: &[i32; W * H], old: &mut [i32; W * H]) {
 }
 
 /// The grid's edge follows what comes to it, so that rings leave the picture and do not come back.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.edges")]
 fn edges(now: &Grid<i32>, new: &mut Grid<i32>, share: i32) {
     let mut follow = |edge: usize, inside: usize| {
         new[edge] = now[edge] + ((now[inside] - now[edge]) * share >> 8);
@@ -225,6 +229,7 @@ fn edges(now: &Grid<i32>, new: &mut Grid<i32>, share: i32) {
 }
 
 /// A drop lands: dent the pool.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.dent")]
 fn dent(now: &mut Grid<i32>, old: &mut Grid<i32>, (_, cx, cy, force): Drop) {
     for y in 0..=ROWS {
         for x in 0..=COLS {
@@ -242,6 +247,7 @@ fn dent(now: &mut Grid<i32>, old: &mut Grid<i32>, (_, cx, cy, force): Drop) {
 }
 
 /// Build picture `f`.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.frame")]
 pub fn frame(scene: &mut Scene, list: &mut List<'_>, f: i32) {
     let at = (f as usize).min(LAMP.len() - 1);
     let (lx, ly) = (i32::from(LAMP[at].0), i32::from(LAMP[at].1));
@@ -303,6 +309,7 @@ pub fn frame(scene: &mut Scene, list: &mut List<'_>, f: i32) {
 }
 
 /// The tables of this picture.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.by_distance")]
 fn by_distance(scene: &mut Scene, power: i32, fan: i32) {
     let Scene {
         strength,
@@ -334,6 +341,7 @@ fn by_distance(scene: &mut Scene, power: i32, fan: i32) {
 }
 
 /// Colour the surface and find how far it moves the picture, at every corner in view.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.waves")]
 fn waves(scene: &mut Scene, odd: bool, lx: i32, ly: i32, f: i32) {
     let Scene {
         pool,
@@ -391,6 +399,7 @@ fn waves(scene: &mut Scene, odd: bool, lx: i32, ly: i32, f: i32) {
 }
 
 /// Layer 6, the surface where it is not still.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.ripples")]
 fn ripples(scene: &Scene, list: &mut List<'_>, cx: usize, cy: usize) {
     let Scene { surface, busy, .. } = scene;
     for row in 0..ROWS {
@@ -442,6 +451,7 @@ fn ripples(scene: &Scene, list: &mut List<'_>, cx: usize, cy: usize) {
 
 /// The light on the names at every corner beside one: what the lamp shows as it goes by, then what
 /// the first ring leaves lit, then what the last one takes.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.names")]
 fn names(scene: &mut Scene, f: i32, lx: i32, ly: i32) {
     let Scene {
         moved,
@@ -500,6 +510,7 @@ fn names(scene: &mut Scene, f: i32, lx: i32, ly: i32) {
 }
 
 /// Layer 2, the names.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.letters")]
 fn letters(scene: &Scene, list: &mut List<'_>) {
     let Scene {
         shone,
@@ -551,6 +562,7 @@ fn letters(scene: &Scene, list: &mut List<'_>) {
 
 /// Layer 3, the shafts. Under water, every other point; while it is
 /// `rough`, every third, in two lengths, bent.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.shafts")]
 fn shafts(scene: &Scene, list: &mut List<'_>, lx: i32, ly: i32, wet: bool, rough: bool) {
     let Scene {
         strength,
@@ -588,7 +600,7 @@ fn shafts(scene: &Scene, list: &mut List<'_>, lx: i32, ly: i32, wet: bool, rough
         };
         let mut n = 0;
         while n < points.len() {
-            let (x, y, w) = points[n];
+            let (x, y, w) = points[n].read();
             n = if n + 1 < points.len() {
                 (n + every).min(points.len() - 1)
             } else {
@@ -669,6 +681,7 @@ fn shafts(scene: &Scene, list: &mut List<'_>, lx: i32, ly: i32, wet: bool, rough
 }
 
 /// A soft disc of light, `c` in the middle and nothing at the edge.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.round")]
 fn round(list: &mut List<'_>, layer: usize, (x, y): (i32, i32), r: i32, c: u32) {
     if c == 0 {
         return;
@@ -696,13 +709,15 @@ fn round(list: &mut List<'_>, layer: usize, (x, y): (i32, i32), r: i32, c: u32) 
 
 /// Follow the outside stroke to the knot. The last point belongs to the crossing
 /// strokes, just beyond the end of the curve. All coordinates come from the mark.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.braid")]
+#[inline(never)]
 fn braid(t: i32) -> (i32, i32) {
     let (start, count, _) = STROKES[3];
     let point = |i: i32| {
         if i >= i32::from(count) {
             (LAST.1 * 8, LAST.2 * 8)
         } else {
-            let (x, y, _) = POINTS[usize::from(start) + i as usize];
+            let (x, y, _) = POINTS[usize::from(start) + i as usize].read();
             (1280 + i32::from(x), 960 + i32::from(y))
         }
     };
@@ -714,6 +729,7 @@ fn braid(t: i32) -> (i32, i32) {
 }
 
 /// A pair of tapered rays. The two lit corners meet at the centre of the glint.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.streak")]
 fn streak(list: &mut List<'_>, (x, y): (i32, i32), (dx, dy): (i32, i32), c: u32) {
     let (u, v) = (-dy.signum(), dx.signum());
     list.add(1, [
@@ -724,6 +740,7 @@ fn streak(list: &mut List<'_>, (x, y): (i32, i32), (dx, dy): (i32, i32), c: u32)
 
 /// A bead of light follows the curve and collects at the tip. Its reflection
 /// opens into a four-point star just as the last drop strikes the water.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.glint")]
 fn glint(list: &mut List<'_>, f: i32) {
     let t = f - LAST.0;
     if !(-57..8).contains(&t) {
@@ -754,6 +771,7 @@ fn glint(list: &mut List<'_>, f: i32) {
 }
 
 /// A drop on its way down, seen from above, and the beads it throws up, in the lamp's colours.
+#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.scene.falling")]
 fn falling(list: &mut List<'_>, f: i32, (when, x, y, _): Drop, seen: i32) {
     let left = when - f;
     if (0..seen).contains(&left) {

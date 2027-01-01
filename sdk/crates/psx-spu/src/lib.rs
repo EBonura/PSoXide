@@ -149,6 +149,7 @@ impl Spu {
     /// counters in a `console-diag` one) but not returned, since a driver that
     /// failed to write 16 bytes is still the only way to reach the SPU.
     #[doc(alias = "SpuInit")]
+    #[inline(always)]
     pub fn new(mut dma: SpuDma) -> Self {
         init_with(&mut dma);
         Self(dma)
@@ -1139,6 +1140,7 @@ impl Spu {
     /// # Panics
     /// If `area` is smaller than `preset.work_bytes`.
     #[doc(alias = "SpuSetReverb")]
+    #[inline(always)]
     pub fn start_reverb(
         &mut self,
         area: ReverbArea,

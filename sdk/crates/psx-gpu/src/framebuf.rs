@@ -65,6 +65,7 @@ impl FrameBuffer {
 
     /// Push a display-start command for the buffer we're NOT currently
     /// drawing to -- flipping the display at the next VBlank.
+    #[inline(always)]
     pub fn swap(&mut self) {
         write_display_control(self.begin_deferred_swap());
         self.apply_draw_target();

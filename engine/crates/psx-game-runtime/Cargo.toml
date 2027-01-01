@@ -7,6 +7,7 @@ repository.workspace = true
 description = "PSoXide game layer: streaming/residency/VRAM policy and (in later phases) the entity/combat/AI runtime, between psx-engine's primitives and a game. See docs/game-runtime-plan.md."
 
 [features]
+default = ["psx-engine/splash"]
 # Streamed-world build shape (editor-playtest's default, which forwards
 # it): enables the CD-backed asset streamer, VRAM upload queue and UI image
 # cache.
@@ -34,9 +35,9 @@ panel-meter = []
 # consumed from outside the engine workspace.
 psx-asset     = { path = "../../../sdk/crates/psx-asset" }
 psx-cdstream  = { path = "../../../sdk/crates/psx-cdstream" }
-psx-engine    = { path = "../psx-engine" }
+psx-engine    = { path = "../psx-engine", default-features = false }
 psx-font      = { path = "../../../sdk/crates/psx-font" }
-psx-grid      = { path = "../psx-grid" }
+psx-grid      = { path = "../psx-grid", default-features = false }
 psx-gpu       = { path = "../../../sdk/crates/psx-gpu" }
 psx-level     = { path = "../psx-level" }
 psx-hw        = { path = "../../../crates/psx-hw" }
