@@ -42,6 +42,7 @@ mod install;
 mod provenance;
 mod publish;
 
+pub mod chd;
 pub use error::Error;
 pub use install::{install, Installed, Request, Sidecar};
 pub use provenance::{sha256_bytes, sha256_file, Source};
