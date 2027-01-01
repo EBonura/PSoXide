@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `psx-residency`: a host can say where a run that can't move may go (`Nook`), and `GridStreamer::pack` and `keep_at_an_end` lay rooms side by side from the ends of the pool. A host that says nothing keeps the old placement. A host with `MOVES` set to false no longer links compaction. The planner is compiled for size.
+- `psx-engine`: the built-in splash is the default feature `splash`. `psx-grid` and `psx-game-runtime` pass the choice on, so a game with its own opening can leave it out.
+- `psx-intro`: the studio opening can lie in memory that is only used at boot.
+- `psoxide-hazard`: the instruction-cache check starts afresh at each function.
 - `Mat3I16::mul` is one compact copy that is never inlined: 552 bytes, where the function and its saturating twin took 2,236 and callers got copies of their own. It splits each product at bit 12 instead of checking the cells first, so the cells are exact for any input, as before. In the emulator a product in a chain of 64 takes 934 clocks instead of 1,239, and `rotate_xyz` 28% less.
 - `psx-mc`: the stepped save writer is smaller: one copy of its code for one card type is 672 bytes less (`WriteSteps`, `store_entry`, `unreached`, and `put` and `flush`, which only the tests use now), 1,332 bytes for a program that saves both at once and through a `CardJob`. The frames written and their order are the same. A save uses 24 bytes more stack.
 - The scene core fetches sectors by DMA channel 3 where nothing but a GPU drawing list or a sound upload runs beside it, as `psx_io` does, and by the CPU otherwise. In the emulator a sector that is waiting takes 12,896 clocks instead of 24,448 (`stream_sector`), a one-sector read about 4 scanlines less of 2,372, and a read of 128 sectors the same time with 8.7% more calls of the idle hook. The core stays at 8,040 bytes in its fixed window. Its hash changes, so every program on one disc has to be built with the same SDK.
