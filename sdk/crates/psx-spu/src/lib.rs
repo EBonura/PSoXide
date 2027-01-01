@@ -1818,8 +1818,11 @@ fn finish_dma(_words: u32) -> bool {
 /// was lost every time at 190 cycles apart, about half the time at 890 and never at 1,690, and two
 /// starts 300 cycles apart started the first voice 5 times in 16. Emulators OR the writes together,
 /// so only a console shows it. [`Voice::start`] and [`Voice::release`] wait out the rest of this
-/// from the last write, reading root counter 2 (the system clock after the entry state; slower
-/// modes only make the wait longer). A release after a start of the same voice must wait too,
+/// from the last write, reading root counter 2. That assumes the counter runs free: the system
+/// clock after the entry state, or the clock divided by 8 (VoXide's frame timer, `psx-fmv` while a
+/// movie plays), which only makes the wait longer. A counter reset at a target would cut the wait
+/// short; no game or SDK crate runs counter 2 that way (checked 2027-01-01: Half-Life, WipEout,
+/// Ocarina, Hollow Knight, Quake, VoXide). A release after a start of the same voice must wait too,
 /// or the SPU keeps the voice sounding; a start right after a release needs no wait.
 pub const KEY_SPACING: u16 = 1792;
 
@@ -1857,7 +1860,7 @@ mod keys {
 
     #[cfg(not(test))]
     fn last() -> [Option<u16>; 2] {
-        // SAFETY: foreground code only (the keys are not written from interrupts); a word copy.
+        // SAFETY: a copy; `write` changes it only with interrupts masked.
         unsafe { LAST }
     }
     #[cfg(not(test))]
@@ -1888,11 +1891,10 @@ mod keys {
         }
     }
 
-    /// Write `mask` to key register `which`, spaced from the writes it could replace or undo.
-    #[inline(never)]
-    pub(crate) fn write(which: usize, mask: u32) {
-        let mut l = last();
-        // A release waits for the last start too; a start only for the last start.
+    /// Wait out the spacing a write to `which` needs after the writes made so far. A release waits
+    /// for the last start too; a start only for the last start.
+    fn wait_for(which: usize) {
+        let l = last();
         let after = if which == ON {
             [l[ON], None]
         } else {
@@ -1901,6 +1903,20 @@ mod keys {
         for since in after.into_iter().flatten() {
             wait_from(since);
         }
+    }
+
+    /// Write `mask` to key register `which`, spaced from the writes it could replace or undo.
+    ///
+    /// Safe beside key writes from an interrupt handler (a game's music in the VBlank handler, say):
+    /// the wait runs with interrupts open, then the check is made again with them masked, so a key an
+    /// interrupt wrote meanwhile is waited for too (at most `KEY_SPACING` more with them masked), and
+    /// the write and its time are recorded before any interrupt can key again.
+    #[inline(never)]
+    pub(crate) fn write(which: usize, mask: u32) {
+        wait_for(which);
+        // SAFETY: released below; nothing in between can fail, and sections nest.
+        let state = unsafe { psx_rt::critical_section::acquire() };
+        wait_for(which);
         let (lo, hi) = if which == ON {
             (voice_mask::KEY_ON_LO, voice_mask::KEY_ON_HI)
         } else {
@@ -1908,8 +1924,11 @@ mod keys {
         };
         write_reg16(lo, mask as u16);
         write_reg16(hi, (mask >> 16) as u16);
+        let mut l = last();
         l[which] = Some(clock());
         set_last(l);
+        // SAFETY: the state `acquire` gave above.
+        unsafe { psx_rt::critical_section::release(state) };
     }
 }
 
@@ -2063,10 +2082,12 @@ mod mock {
         clock_step: u16,
         /// Every key register write: (register, value, counter 2 just after the write's clock read).
         keys: Vec<(u32, u16, u16)>,
+        /// An "interrupt" that runs at a counter read: reads left before it, and what it does.
+        interrupt: Option<(u32, fn())>,
     }
 
     std::thread_local! {
-        static SPU: RefCell<Spu> = const { RefCell::new(Spu { regs: [0; 0x200], log: Vec::new(), fail_at: None, busy_stuck: false, moving: false, wedged: false, vblanks: 0, status_reads: 0, irq_flag: false, irq_clear_lag: 0, irq_lag_left: 0, voice_at: None, clock: 0, clock_step: 64, keys: Vec::new() }) };
+        static SPU: RefCell<Spu> = const { RefCell::new(Spu { regs: [0; 0x200], log: Vec::new(), fail_at: None, busy_stuck: false, moving: false, wedged: false, vblanks: 0, status_reads: 0, irq_flag: false, irq_clear_lag: 0, irq_lag_left: 0, voice_at: None, clock: 0, clock_step: 64, keys: Vec::new(), interrupt: None }) };
     }
 
     fn slot(addr: u32) -> usize {
@@ -2179,10 +2200,30 @@ mod mock {
 
     /// Root counter 2 as the code under test reads it: each read moves it on by the step.
     pub fn clock() -> u16 {
-        SPU.with_borrow_mut(|s| {
+        let (now, fire) = SPU.with_borrow_mut(|s| {
             s.clock = s.clock.wrapping_add(s.clock_step);
-            s.clock
-        })
+            let fire = match s.interrupt {
+                Some((0, f)) => {
+                    s.interrupt = None;
+                    Some(f)
+                }
+                Some((n, f)) => {
+                    s.interrupt = Some((n - 1, f));
+                    None
+                }
+                None => None,
+            };
+            (s.clock, fire)
+        });
+        if let Some(f) = fire {
+            f();
+        }
+        now
+    }
+
+    /// Run `f` as an interrupt would, after `reads` more counter reads.
+    pub fn interrupt_after(reads: u32, f: fn()) {
+        SPU.with_borrow_mut(|s| s.interrupt = Some((reads, f)));
     }
 
     /// The key register writes since the last call: (register, value, counter 2 then).
@@ -2245,6 +2286,7 @@ mod mock {
             s.clock = 0;
             s.clock_step = 64;
             s.keys.clear();
+            s.interrupt = None;
             s.regs[slot(psx_hw::spu::SPUCNT)] = spucnt;
         });
     }
@@ -2318,6 +2360,24 @@ mod tests {
             t.windows(2).all(|w| w[1].wrapping_sub(w[0]) >= KEY_SPACING),
             "{t:?}"
         );
+    }
+
+    #[test]
+    fn a_start_from_an_interrupt_during_the_wait_is_waited_for_too() {
+        fresh_keys();
+        Voice::start(1);
+        // The foreground's second start is waiting when the "interrupt" keys voice 9.
+        mock::interrupt_after(2, || Voice::start(1 << 9));
+        Voice::start(2);
+        let log = mock::take_keys();
+        let t = times(&log, KON);
+        assert_eq!(t.len(), 3, "{log:x?}");
+        assert!(
+            t.windows(2).all(|w| w[1].wrapping_sub(w[0]) >= KEY_SPACING),
+            "{log:x?}"
+        );
+        let values: Vec<u16> = log.iter().filter(|k| k.0 == KON).map(|k| k.1).collect();
+        assert_eq!(values, [1, 1 << 9, 2]);
     }
 
     #[test]
