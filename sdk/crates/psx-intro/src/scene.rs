@@ -91,7 +91,7 @@ impl Scene {
                     let dx = (x as i32 - 1) * CELL - cx;
                     let dy = (y as i32 - 1) * CELL - cy;
                     let far = psx_math::int32::isqrt_i32((dx * dx + dy * dy) * 256 / (CELL * CELL));
-                    *out = (at + 2 + (far * pace >> 8)) as u16;
+                    *out = (at + 2 + ((far * pace) >> 8)) as u16;
                 }
                 arrives[y * W + x] = when;
             }
@@ -101,7 +101,7 @@ impl Scene {
         for (i, out) in sheen.iter_mut().enumerate() {
             let tip = (i as i32 - 64) * 4;
             let (warm, cool) = ((tip - 18).clamp(0, 255), (-tip - 18).clamp(0, 255));
-            let hot = warm * warm >> 8;
+            let hot = (warm * warm) >> 8;
             let colour = rgb(
                 ((hot * 190 + warm * 72 + cool * 6) >> 8).min(255),
                 (hot * 156 + warm * 34 + cool * 44) >> 8,
@@ -112,7 +112,7 @@ impl Scene {
         }
         bends(bend, 256);
         for (q, entry) in amber.iter_mut().enumerate() {
-            *entry = rgb(q as i32, q as i32 * 176 >> 8, q as i32 * 104 >> 8);
+            *entry = rgb(q as i32, (q as i32 * 176) >> 8, (q as i32 * 104) >> 8);
         }
         let mut filled = [0u32; ROWS];
         for &(first, count, _) in &STROKES {
@@ -136,6 +136,7 @@ impl Scene {
             }
         }
         let (mut n, mut m) = (0, 0);
+        #[allow(clippy::needless_range_loop)]
         for y in 0..ROWS {
             for x in 0..COLS {
                 if filled[y] >> x & 1 != 0 {
@@ -228,7 +229,7 @@ fn step<const SLOW: bool>(now: &[i32; W * H], old: &mut [i32; W * H]) {
 )]
 fn edges(now: &Grid<i32>, new: &mut Grid<i32>, share: i32) {
     let mut follow = |edge: usize, inside: usize| {
-        new[edge] = now[edge] + ((now[inside] - now[edge]) * share >> 8);
+        new[edge] = now[edge] + (((now[inside] - now[edge]) * share) >> 8);
     };
     for x in 0..W {
         follow(x, x + W);
@@ -253,7 +254,7 @@ fn dent(now: &mut Grid<i32>, old: &mut Grid<i32>, (_, cx, cy, force): Drop) {
             let radius_sq = (dx * dx + dy * dy + unit / 2) / unit;
             if let Some(&d) = DENT.get(radius_sq as usize) {
                 let i = (y + 1) * W + x + 1;
-                let deep = force * FINE * d >> 8;
+                let deep = (force * FINE * d) >> 8;
                 now[i] -= deep;
                 old[i] -= deep;
             }
@@ -271,8 +272,8 @@ pub fn frame(scene: &mut Scene, list: &mut List<'_>, f: i32) {
     let (lx, ly) = (i32::from(LAMP[at].0), i32::from(LAMP[at].1));
     let fan = i32::from(SHAFTS[at]);
     // On at once, lower from the first drop on, out behind the last.
-    let power = (span(f, -3, 5) - (smooth(f, FIRST.0, FIRST.0 + 16) * 84 >> 8))
-        * (256 - smooth(f, LAMP_OUT.0, LAMP_OUT.1))
+    let power = ((span(f, -3, 5) - ((smooth(f, FIRST.0, FIRST.0 + 16) * 84) >> 8))
+        * (256 - smooth(f, LAMP_OUT.0, LAMP_OUT.1)))
         >> 8;
 
     let wet = f >= FIRST.0;
@@ -319,7 +320,7 @@ pub fn frame(scene: &mut Scene, list: &mut List<'_>, f: i32) {
         4,
         (lx + 160, ly + 120),
         70,
-        rgb(64 * power >> 8, 38 * power >> 8, 20 * power >> 8),
+        rgb((64 * power) >> 8, (38 * power) >> 8, (20 * power) >> 8),
     );
     falling(list, f, FIRST, FALL_FIRST);
     glint(list, f);
@@ -343,19 +344,19 @@ fn by_distance(scene: &mut Scene, power: i32, fan: i32) {
     // The lamp is steady most of the time.
     if was.1 != fan {
         for i in 0..256 {
-            length[i] = (i32::from(REACH[i]) * fan >> 7) as u8;
+            length[i] = ((i32::from(REACH[i]) * fan) >> 7) as u8;
         }
     }
     if was.0 != power {
         for i in 0..256 {
-            strength[i] = (i32::from(RAY[i]) * power >> 5) as u16;
+            strength[i] = ((i32::from(RAY[i]) * power) >> 5) as u16;
         }
         for i in 0..NEAR {
-            let now = i32::from(LIT[i]) * power >> 8;
-            keep[i] = (now * 104 >> 8) as u8;
+            let now = (i32::from(LIT[i]) * power) >> 8;
+            keep[i] = ((now * 104) >> 8) as u8;
             // With the 124 a name keeps at most, no channel goes over.
             let hot = now.min(131);
-            glow[i] = rgb(hot, hot * 230 >> 8, hot * 190 >> 8);
+            glow[i] = rgb(hot, (hot * 230) >> 8, (hot * 190) >> 8);
         }
     }
     *was = (power, fan);
@@ -379,6 +380,7 @@ fn waves(scene: &mut Scene, odd: bool, lx: i32, ly: i32, f: i32) {
     let now = &pool[usize::from(odd)];
     // The lamp's light on the ripples goes with the lamp: gone by the end.
     let bright = 256 - smooth(f, RIPPLES_OUT.0, RIPPLES_OUT.1);
+    #[allow(clippy::needless_range_loop)]
     for y in 1..=ROWS + 1 {
         let ty = ly + 120 - (y as i32 - 1) * CELL;
         let mut tx = lx + 160;
@@ -398,7 +400,7 @@ fn waves(scene: &mut Scene, odd: bool, lx: i32, ly: i32, f: i32) {
                 if ((gx + 3) | (gy + 3)) as u32 > 7 {
                     let mut tip = -(gx * tx + gy * ty) >> 9;
                     if bright < 256 {
-                        tip = tip * bright >> 8;
+                        tip = (tip * bright) >> 8;
                     }
                     colour = *sheen.get_unchecked((tip.clamp(-64, 64) + 64) as usize);
                     let at =
@@ -521,15 +523,15 @@ fn names(scene: &mut Scene, f: i32, lx: i32, ly: i32) {
             let mut still = keep;
             // Waves gather the light: names flare where the water is steep.
             if u | v != 0 {
-                still = (keep + (keep * (u.abs() + v.abs()) >> 5)).min(124);
+                still = (keep + ((keep * (u.abs() + v.abs())) >> 5)).min(124);
             }
             let mut colour = hot + still as u32 * 0x01_0101;
             if f >= LAST.0 {
                 if f >= i32::from(when[1]) {
                     keep = (keep - DISSOLVES).max(0);
                 }
-                let part = keep * 2 * last >> 8;
-                let channel = |shift: u32| ((colour >> shift & 255) as i32 * part >> 8) as u32;
+                let part = (keep * 2 * last) >> 8;
+                let channel = |shift: u32| (((colour >> shift & 255) as i32 * part) >> 8) as u32;
                 colour = channel(0) | channel(8) << 8 | channel(16) << 16;
             }
             *kept.get_unchecked_mut(i) = keep as u8;
@@ -616,7 +618,10 @@ fn shafts(scene: &Scene, list: &mut List<'_>, lx: i32, ly: i32, wet: bool, rough
     };
     // Where the water shows what lies at a place.
     let through = |x: i32, y: i32| {
-        let (cx, cy) = ((x * 205 >> 11).clamp(0, 32), (y * 205 >> 11).clamp(0, 24));
+        let (cx, cy) = (
+            ((x * 205) >> 11).clamp(0, 32),
+            ((y * 205) >> 11).clamp(0, 24),
+        );
         // SAFETY: held to the corners in view.
         let (u, v) = unsafe { *moved.get_unchecked((cy + 1) as usize * W + cx as usize + 1) };
         xy(x - i32::from(u), y - i32::from(v))
@@ -651,22 +656,22 @@ fn shafts(scene: &Scene, list: &mut List<'_>, lx: i32, ly: i32, wet: bool, rough
             }
             // SAFETY: `near` was looked at, and the strengths are held to the tables.
             let now = unsafe {
-                let q = (i32::from(*strength.get_unchecked(near)) * i32::from(w) >> 8).min(255);
+                let q = ((i32::from(*strength.get_unchecked(near)) * i32::from(w)) >> 8).min(255);
                 if q * 2 < thin - 8 {
                     before.0 = 0;
                     continue;
                 }
                 let reach = i32::from(*length.get_unchecked(near));
-                let (mx, my) = (dx * reach >> 6, dy * reach >> 6);
+                let (mx, my) = ((dx * reach) >> 6, (dy * reach) >> 6);
                 let (x, y) = (x + 160, y + 120);
                 let colour = *table.get_unchecked(q as usize);
                 if rough {
-                    let (hx, hy) = (x + (mx * 3 >> 3), y + (my * 3 >> 3));
+                    let (hx, hy) = (x + ((mx * 3) >> 3), y + ((my * 3) >> 3));
                     let half = through(hx, hy);
                     (
                         q,
                         colour,
-                        *table.get_unchecked((q * 5 >> 3) as usize),
+                        *table.get_unchecked(((q * 5) >> 3) as usize),
                         through(x, y),
                         half,
                         through(x + mx, y + my),
@@ -725,7 +730,7 @@ fn round(list: &mut List<'_>, layer: usize, (x, y): (i32, i32), r: i32, c: u32) 
     if c == 0 {
         return;
     }
-    let k = r * 181 >> 8;
+    let k = (r * 181) >> 8;
     let points = [
         (r, 0),
         (k, k),
@@ -809,7 +814,7 @@ fn glint(list: &mut List<'_>, f: i32) {
     let head = path(t);
     // A short, warm wake and a cool edge pick up the two colours of the water.
     for back in [9, 6, 3] {
-        let a = (12 - back) * (glow - flash) >> 5;
+        let a = ((12 - back) * (glow - flash)) >> 5;
         round(list, 1, path(t - back), 7, rgb(a, a >> 1, a >> 3));
     }
     let warm = (glow * 88 + flash * 40) >> 8;
@@ -818,21 +823,27 @@ fn glint(list: &mut List<'_>, f: i32) {
         1,
         head,
         14 + (flash >> 4),
-        rgb(warm, warm * 5 >> 3, warm >> 2),
+        rgb(warm, (warm * 5) >> 3, warm >> 2),
     );
-    let hot = glow * 236 >> 8;
-    round(list, 1, head, 5 + (flash >> 6), rgb(hot, hot, hot * 7 >> 3));
+    let hot = (glow * 236) >> 8;
+    round(
+        list,
+        1,
+        head,
+        5 + (flash >> 6),
+        rgb(hot, hot, (hot * 7) >> 3),
+    );
     let r = 8 + (flash >> 3);
-    streak(list, head, (r, 0), rgb(hot, hot * 7 >> 3, hot * 5 >> 3));
+    streak(list, head, (r, 0), rgb(hot, (hot * 7) >> 3, (hot * 5) >> 3));
     streak(
         list,
         head,
         (0, 6 + (r >> 1)),
-        rgb(hot * 5 >> 3, hot * 7 >> 3, hot),
+        rgb((hot * 5) >> 3, (hot * 7) >> 3, hot),
     );
     if flash > 32 {
         let q = 1 + (flash >> 5);
-        let pale = rgb(flash >> 2, flash >> 1, flash * 3 >> 2);
+        let pale = rgb(flash >> 2, flash >> 1, (flash * 3) >> 2);
         streak(list, head, (q, q), pale);
         streak(list, head, (-q, q), pale);
     }
@@ -848,9 +859,9 @@ fn falling(list: &mut List<'_>, f: i32, (when, x, y, _): Drop, seen: i32) {
     if (0..seen).contains(&left) {
         // Large and faint near the eye, small and bright at the water.
         let part = left * 256 / seen;
-        let glow = 255 - (part * 170 >> 8);
-        let size = 4 + (part * 34 >> 8);
-        let light = rgb(glow, glow * 236 >> 8, glow * 200 >> 8);
+        let glow = 255 - ((part * 170) >> 8);
+        let size = 4 + ((part * 34) >> 8);
+        let light = rgb(glow, (glow * 236) >> 8, (glow * 200) >> 8);
         round(list, 1, (x, y), size, light);
         round(list, 1, (x, y), size * 2, rgb(92, 60, 34));
     }
@@ -871,12 +882,12 @@ fn falling(list: &mut List<'_>, f: i32, (when, x, y, _): Drop, seen: i32) {
         let fade = 255 - t * 11;
         for (n, (dx, dy)) in WAYS.into_iter().enumerate() {
             let reach = t * (30 - t);
-            let (bx, by) = (x + (dx * reach >> 5), y + (dy * reach >> 5));
+            let (bx, by) = (x + ((dx * reach) >> 5), y + ((dy * reach) >> 5));
             let r = 1 + (n as i32 & 1) + i32::from(t < 12);
             let c = if n % 3 == 0 {
-                rgb(fade * 100 >> 8, fade * 225 >> 8, fade)
+                rgb((fade * 100) >> 8, (fade * 225) >> 8, fade)
             } else {
-                rgb(fade, fade * 205 >> 8, fade * 140 >> 8)
+                rgb(fade, (fade * 205) >> 8, (fade * 140) >> 8)
             };
             list.add(
                 1,

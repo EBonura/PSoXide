@@ -168,7 +168,7 @@ fn verify_tracks(tracks: &[Track], chd: &Path) -> Result<(), Error> {
     }
 
     let hunk_bytes = reader.header().hunk_size() as usize;
-    if hunk_bytes % FRAME != 0 {
+    if !hunk_bytes.is_multiple_of(FRAME) {
         return Err(at(&"hunks are not whole CD frames"));
     }
     let frames_per_hunk = (hunk_bytes / FRAME) as u64;

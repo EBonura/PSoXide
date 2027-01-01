@@ -50,7 +50,7 @@ pub fn span(t: i32, a: i32, b: i32) -> i32 {
 )]
 pub fn smooth(t: i32, a: i32, b: i32) -> i32 {
     let u = span(t, a, b);
-    (u * u >> 8) * (768 - 2 * u) >> 8
+    (((u * u) >> 8) * (768 - 2 * u)) >> 8
 }
 
 /// One side: its packets and the head of each layer.
