@@ -1,0 +1,39 @@
+name: Make the verified CHD package
+description: >-
+  Turn a staged single-disc package into its CHD twin in the same job: build
+  psx-chd from this pinned SDK commit, write <stem>.chd from the package's
+  cue and bin, reopen it and compare every sector with the bin (any difference
+  fails the job), and copy the package's other files beside it.
+
+inputs:
+  package-dir:
+    description: Staged package holding exactly one .cue and its .bin, relative to the workspace.
+    required: true
+  out-dir:
+    description: Empty or missing directory for the CHD package, relative to the workspace.
+    required: true
+outputs:
+  chd:
+    description: Path of the verified CHD.
+    value: ${{ steps.make.outputs.chd }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build psx-chd from the pinned SDK
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd -P)"
+        CARGO_TARGET_DIR="$RUNNER_TEMP/psx-chd-build" \
+          cargo +stable build --locked --release --quiet \
+          --manifest-path "$sdk/Cargo.toml" -p psx-library --bin psx-chd
+        echo "PSX_CHD=$RUNNER_TEMP/psx-chd-build/release/psx-chd" >> "$GITHUB_ENV"
+
+    - name: Make and verify the CHD package
+      id: make
+      shell: bash
+      env:
+        CHD_PACKAGE_DIR: ${{ inputs.package-dir }}
+        CHD_OUT_DIR: ${{ inputs.out-dir }}
+      run: bash "$GITHUB_ACTION_PATH/make-package.sh"

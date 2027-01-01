@@ -49,8 +49,22 @@ for pair in nitroxide:NitroXide psxcel:psxcel celeste-collection-psx:celeste-col
     for file in quake-psx.exe quake-psx.provenance.json SLICNSE.TXT LICENSE THIRD_PARTY_NOTICES.md; do echo fixture > "$dir/$file"; done
   fi
   run_validate "EBonura/$repo" "$dir" "bonnie-studios/$slug:psx" 1.2.3
+  # The CHD twin: the same files with the cue and bin replaced by one .chd.
+  chd_dir="$workspace/$repo-chd"; mkdir -p "$chd_dir"
+  cp "$dir"/* "$chd_dir/"; rm "$chd_dir/$name.bin" "$chd_dir/$name.cue"
+  printf 'MComprHD\0\0\0\x7c\0\0\0\x05' > "$chd_dir/$name.chd"
+  run_validate "EBonura/$repo" "$chd_dir" "bonnie-studios/$slug:psx-chd" 1.2.3
+  expect_failure run_validate "EBonura/$repo" "$chd_dir" "bonnie-studios/$slug:psx" 1.2.3
+  expect_failure run_validate "EBonura/$repo" "$dir" "bonnie-studios/$slug:psx-chd" 1.2.3
+  cp "$dir/$name.bin" "$chd_dir/"
+  expect_failure run_validate "EBonura/$repo" "$chd_dir" "bonnie-studios/$slug:psx-chd" 1.2.3
+  rm "$chd_dir/$name.bin"; mv "$chd_dir/$name.chd" "$chd_dir/other.chd"
+  expect_failure run_validate "EBonura/$repo" "$chd_dir" "bonnie-studios/$slug:psx-chd" 1.2.3
   touch "$dir/extra"
   expect_failure run_validate "EBonura/$repo" "$dir" "bonnie-studios/$slug:psx" 1.2.3
+done
+for repo in hl-psx oot-psx hk-psx wipeout-psx cs-psx; do
+  expect_failure run_validate "EBonura/$repo" "$workspace/nitroxide-chd" "bonnie-studios/$repo:psx-chd" 1.2.3
 done
 expect_failure run_validate EBonura/voxide "${package}" bonnie-studios/nitroxide:psx 1.2.3
 expect_failure run_validate EBonura/voxide "${package}" bonnie-studios/voxide:psx v1.2.3

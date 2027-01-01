@@ -12,12 +12,19 @@ fail() {
 : "${ITCH_TARGET:?ITCH_TARGET is required}"
 : "${ITCH_USER_VERSION:?ITCH_USER_VERSION is required}"
 
-case "${GITHUB_REPOSITORY}:${ITCH_TARGET}" in
+# Each game has its bin/cue channel `psx` and the CHD twin `psx-chd` of the same build.
+channel="${ITCH_TARGET##*:}"
+case "${GITHUB_REPOSITORY}:${ITCH_TARGET%:*}:${channel}" in
   EBonura/voxide:bonnie-studios/voxide:psx | \
+  EBonura/voxide:bonnie-studios/voxide:psx-chd | \
   EBonura/celeste-collection-psx:bonnie-studios/celeste-classic-collection-psx:psx | \
+  EBonura/celeste-collection-psx:bonnie-studios/celeste-classic-collection-psx:psx-chd | \
   EBonura/nitroxide:bonnie-studios/nitroxide:psx | \
+  EBonura/nitroxide:bonnie-studios/nitroxide:psx-chd | \
   EBonura/psxcel:bonnie-studios/psxcel:psx | \
-  EBonura/quake-psx:bonnie-studios/quake-psx:psx)
+  EBonura/psxcel:bonnie-studios/psxcel:psx-chd | \
+  EBonura/quake-psx:bonnie-studios/quake-psx:psx | \
+  EBonura/quake-psx:bonnie-studios/quake-psx:psx-chd)
     ;;
   *)
     fail "${GITHUB_REPOSITORY} is not allowed to publish ${ITCH_TARGET}"
@@ -43,6 +50,13 @@ if [[ -n "$(find "${source_dir}" -type l -print -quit)" ]]; then
 fi
 if [[ -z "$(find "${source_dir}" -type f -print -quit)" ]]; then
   fail "package contains no files"
+fi
+
+chd_count="$(find "${source_dir}" -maxdepth 1 -type f -name '*.chd' | wc -l | tr -d ' ')"
+if [[ "${channel}" == psx-chd ]]; then
+  [[ "${chd_count}" == 1 ]] || fail "the psx-chd channel takes exactly one .chd"
+else
+  [[ "${chd_count}" == 0 ]] || fail "a .chd belongs on the psx-chd channel"
 fi
 
 file_count="$(find "${source_dir}" -type f | wc -l | tr -d ' ')"
