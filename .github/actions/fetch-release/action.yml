@@ -1,0 +1,50 @@
+name: Fetch the released itch package
+description: >-
+  Download the build that is live on an itch.io channel and stop unless its
+  disc is byte-identical to the pinned SHA-256 (and every file matches the
+  package's own SHA256SUMS.txt when it has one). For making the CHD twin of a
+  release that is already public without uploading its bin/cue again.
+  Needs BUTLER_API_KEY in the caller's environment.
+
+inputs:
+  target:
+    description: owner/game:channel to fetch, for example bonnie-studios/voxide:psx.
+    required: true
+  bin-sha256:
+    description: SHA-256 the package's single .bin must have.
+    required: true
+  out-dir:
+    description: Empty or missing directory for the package, relative to the workspace.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Butler
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../itch-publish/scripts/install-butler.sh"
+
+    - name: Fetch and check the released package
+      shell: bash
+      env:
+        FETCH_TARGET: ${{ inputs.target }}
+        FETCH_SHA: ${{ inputs.bin-sha256 }}
+        FETCH_OUT: ${{ inputs.out-dir }}
+      run: |
+        set -euo pipefail
+        : "${BUTLER_API_KEY:?BUTLER_API_KEY is required to fetch a build}"
+        [[ "$FETCH_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "bin-sha256 must be 64 hex digits" >&2; exit 1; }
+        [[ ! -e "$FETCH_OUT" || -z "$(ls -A "$FETCH_OUT")" ]] || { echo "output must be empty" >&2; exit 1; }
+        "$RUNNER_TEMP/butler/butler" fetch "$FETCH_TARGET" "$FETCH_OUT"
+        shopt -s nullglob
+        bins=("$FETCH_OUT"/*.bin)
+        [[ ${#bins[@]} == 1 ]] || { echo "expected one .bin in the released package" >&2; exit 1; }
+        have=$(sha256sum "${bins[0]}" | cut -d' ' -f1)
+        [[ "$have" == "$FETCH_SHA" ]] || {
+          echo "${bins[0]}: sha256 $have, the release is pinned at $FETCH_SHA" >&2
+          exit 1
+        }
+        if [[ -f "$FETCH_OUT/SHA256SUMS.txt" ]]; then
+          (cd "$FETCH_OUT" && sha256sum --check --strict SHA256SUMS.txt)
+        fi
+        echo "released package matches: $(basename "${bins[0]}") $have"

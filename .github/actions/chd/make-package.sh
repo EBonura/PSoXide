@@ -33,5 +33,11 @@ done
 chd="$out/$stem.chd"
 "$PSX_CHD" make "$cue" "$chd"
 "$PSX_CHD" verify "$cue" "$chd"
+RUNNER_TEMP_SUMS=$(mktemp)
+# A package that lists its files keeps doing so, now with the .chd in place of the cue and bin.
+if [[ -f "$out/SHA256SUMS.txt" ]]; then
+  (cd "$out" && for f in *; do [[ $f == SHA256SUMS.txt ]] || printf '%s\n' "$f"; done | LC_ALL=C sort |
+    while IFS= read -r f; do sha256sum "$f"; done > "$RUNNER_TEMP_SUMS" && mv "$RUNNER_TEMP_SUMS" SHA256SUMS.txt)
+fi
 sha256sum "$cue" "$chd"
 echo "chd=$chd" >> "${GITHUB_OUTPUT:-/dev/null}"

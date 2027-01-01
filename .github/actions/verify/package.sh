@@ -24,11 +24,15 @@ for file in *; do
   [[ -f "$file" && ! -L "$file" ]]
   case "$file" in
     "$disc"|README.txt) ;;
+    # The documents every release since 2026-12-30 carries (credits, licences, source, sums).
+    RELEASE.txt|GAME-LICENSE.txt|SDK-LICENSE.txt|game-source.zip) [[ -s "$file" ]] ;;
+    SHA256SUMS.txt) (sha256sum --check --quiet SHA256SUMS.txt) ;;
     "$cue") [[ -n "$cue" ]] ;;
     CREDITS.txt) [[ ${GITHUB_REPOSITORY:-} == EBonura/celeste-collection-psx || $# == 1 ]] ;;
     VERSION.txt)
       [[ ${GITHUB_REPOSITORY:-} == EBonura/nitroxide || ${GITHUB_REPOSITORY:-} == EBonura/quake-psx ]]
-      [[ $(cat VERSION.txt) == "$ITCH_USER_VERSION" ]] ;;
+      # A repackaged release keeps its game version: 0.6.4 for 0.6.4-bonnie.20261230.2.
+      [[ $ITCH_USER_VERSION == "$(cat VERSION.txt)" || $ITCH_USER_VERSION == "$(cat VERSION.txt)"-* ]] ;;
     quake-psx.exe|quake-psx.provenance.json|SLICNSE.TXT|LICENSE|THIRD_PARTY_NOTICES.md)
       [[ ${GITHUB_REPOSITORY:-} == EBonura/quake-psx && -s "$file" ]] ;;
     *) echo "Unexpected release file" >&2; exit 1 ;;
