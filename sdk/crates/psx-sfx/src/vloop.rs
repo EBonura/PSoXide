@@ -1,10 +1,9 @@
 //! Virtual loops: many loops, few voices.
 //!
 //! Half-Life authors thirty-two ambient loops on seven voices, Quake thirty-two
-//! on eleven, WipEout a crowd plus rival engines of which only the nearest two
-//! sound. The shape is always the same: a table of loop emitters, each with the
-//! level it would have if it had a voice, and a rule that gives the voices to the
-//! loudest. [`LoopTable`] is that rule.
+//! on eleven. The shape is always the same: a table of loop emitters, each with
+//! the level it would have if it had a voice, and a rule that gives the voices to
+//! the loudest. [`LoopTable`] is that rule.
 //!
 //! A loop only changes hands when a waiting loop beats the weakest holder by a
 //! margin (25 percent), so two loops of nearly equal level do not trade voices

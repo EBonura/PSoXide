@@ -666,6 +666,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "psx-goldsrc-cook"
+version = "0.1.0"
+dependencies = [
+ "psx-anim-cook",
+]
+
+[[package]]
 name = "psx-gpu"
 version = "0.1.0"
 dependencies = [
@@ -904,6 +911,7 @@ dependencies = [
 name = "psxed-audio"
 version = "0.1.0"
 dependencies = [
+ "psx-audio-cook",
  "psx-hw",
  "psxed-format",
  "serde",

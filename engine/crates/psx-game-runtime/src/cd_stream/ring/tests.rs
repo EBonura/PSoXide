@@ -130,6 +130,10 @@ impl CdHw for Drive {
         self.events.front().map_or(0, |event| event.code())
     }
 
+    fn interrupt_pending(&mut self) -> bool {
+        !self.events.is_empty()
+    }
+
     fn error_response(&mut self) -> (u8, u8) {
         (0x03, 0x04)
     }

@@ -28,42 +28,44 @@ acknowledge than the wait, such as the SCPH-110 when clocked early, slips a
 packet; a packet that fails part way reads `PadMode::Unknown`, and `Controllers`
 keeps the last clean state instead.
 
-### The select is left open
+### `/CS` between polls
 
-The setup time is a minimum, and a game has a whole frame of other work to do in
-it. So a `Controllers` poll ends by asserting `/CS` again (`Transport::open`) on
-the port it expects to be asked for next: the port polled before this one if a
-pad is in it (a two-player loop alternates), else this one. The next poll finds
-that select still in `CTRL` and starts clocking bytes as soon as
-`PAD_SETUP_CYCLES` (7,168 system-clock cycles, what the 1,024 status reads of
-the earlier delay took on a console) have passed since it was asserted
-(`Transport::begin_pad`). The game's frame runs in that time instead of a busy
-wait.
+A poll ends by releasing `/CS`, and a retry keeps it high for `PAD_CS_HIGH_CYCLES` (60,000) before it
+selects again. An earlier `Controllers` left the port selected between two polls to save the setup
+time; it no longer does.
 
-The minimum is guaranteed by construction, not by the game's frame being long:
+The setup time is counted on root counter 0 (`Transport::clock`), which `psx-rt` sets to count the
+system clock at entry and nothing in the SDK reprograms. A 16-bit difference of two readings is never
+more than the time that passed, and the wait is bounded by a number of readings, so a stopped counter
+can't hang a poll.
 
-* The time is read from root counter 0 (`Transport::clock`), which `psx-rt`
-  sets to count the system clock at entry and nothing in the SDK reprograms. A
-  16-bit difference of two readings is never more than the time that passed (a
-  wrap only makes it smaller), so a poll that follows the last one at once still
-  waits the whole setup time, and a wrap can only make it wait longer than
-  needed. The wait is also bounded by 2,048 readings, which take longer than the
-  setup time on their own, so a stopped counter cannot hang a poll.
-* The select is used only if `CTRL` still reads back as the select that was
-  left. A memory-card transfer, a configuration packet, a chain-loaded
-  program's entry or anything else that touched the port in between leaves
-  something else there, and the poll selects again and waits the old 1,024
-  status reads, the sequence every poll used before.
-* Only the first try of a poll uses an open select; a retry selects again.
-  No select is left open on an empty port, so a pad plugged in always sees a
-  fresh `/CS` edge.
+### A read made ahead
 
-An interrupt between the two halves does nothing to the port: no handler in the
-SDK touches SIO0. Hardware-tests step `SIO0 SELECT EARLY` (records
-`0x6F0`-`0x6F4`) is the console's verdict on all of this, and a console passed
-it (2026-11-14, SCPH-9002, two runs with two DualShocks: every poll clean, the
-select kept where the case expects it, 6,800 to 7,400 cycles a poll cheaper than
-the sequence before).
+`psx_pad::AheadControllers` wraps `Controllers` for a game that wants the waiting back. The game calls
+`pump(&mut port, Port::One)` from its own work, ten times or more between two polls, and each call does
+one step of the next read if it is due: the select once `/CS` was high for `PAD_CS_HIGH_CYCLES`, then
+one byte, at the earliest `PAD_BYTE_CYCLES` (5,120) after the one before. No step waits. `poll`
+finishes what is left.
+
+* `/ACK` is about 90 cycles long, so a step between two actors can't see it. The time stands in for
+  it: 1,360 cycles for the byte plus the 100 microseconds after which the BIOS gives up. The reply
+  must be in and `/ACK` released before the next byte leaves. Nothing is written to the control
+  register between bytes and no interrupt is armed.
+* The last two bytes are always sent by `poll` and the first of them must be acknowledged. A pad that
+  dropped out of the packet earlier acknowledges nothing, so its `0xFF` replies are never taken for
+  released buttons.
+* A read made ahead that fails is dropped and `poll` makes an ordinary one with its retries. After
+  four failures in a row every read is an ordinary one.
+* A console's DualShock (ID `0x73`) accepted pauses of up to 60 lines before every byte (hardware test 3.2,
+  `0x1C50` to `0x1C55`, 20 polls of 20 in every row). Longer pauses, other pads and pacing without
+  `/ACK` haven't been on a console yet.
+* `AheadControllers::new()` sends up to seven of an analog pad's nine bytes ahead, so its buttons are
+  as old as the call that sent theirs. `AheadControllers::fresh()` stops before the buttons.
+* A memory card needs no call: a card frame ends a read under way before it selects the card, and no read
+  begins while a card frame holds the port. Without that a card frame failed 20 times of 20 on a console
+  (hardware test 3.3). Code with a protocol of its own on the port calls `abandon` first.
+* Hardware test 3.3 read one analog pad in port 1 ahead: 480 polls, none wrong. Digital pads, the SCPH-110,
+  port 2 and a pad pulled out between two calls haven't been on a console yet.
 
 An empty socket answers `0xFF` and never pulses `/ACK`; `Controllers` polls a port that has not answered every
 time for its first 128 such answers (after boot, and after a pad leaves), so that a pad slow to come up is read from
@@ -77,17 +79,13 @@ harmless there; it is for PCSX-ReARMed.
 
 ## What it costs
 
-On the PSoXide emulator, one poll of an analog pad on port 1 between 100,000
-cycles of other work (port 2 empty):
+On the PSoXide emulator, an analog pad on port 1 with about 400,000 cycles of other work between two
+polls (`sdk/examples/pollbench`, 200 polls, phases `worked` and `ahead`):
 
-| Driver | Cycles per poll | Both ports, port 2 empty |
-|---|---|---|
-| `PadReader` (SDK `efdd3083c`) | 23,054 | 43,218 |
-| `Controllers` with the select left open | 16,129 | about 16,600 |
-
-Of the 16,129, 15,471 are the nine bytes on the wire (each byte's
-1,360-cycle shift, its `/ACK` delay and pulse) and about 650 are the driver. A
-60 Hz frame is 564,480 cycles.
+| Driver | Cycles in `poll` | Cycles in `pump` | Together |
+|---|---|---|---|
+| `Controllers` | 23,464 | | 23,464 |
+| `AheadControllers`, 20 calls of `pump` | 3,966 | 3,115 | 7,081 |
 
 ## Analog mode and hot-plug
 
@@ -199,6 +197,6 @@ A card transaction needs the whole port, and a poll needs it too. The
 `ControllerPort` token from `Peripherals::take()` has one owner at a time and
 both drivers borrow it for the length of one transaction, so a card and a poll
 never overlap. A card transaction is about as long as a frame; a pad packet
-cannot be inserted into the middle of it. A card transfer that runs while a
-pad's select is open deselects it first (`select_with` writes `CTRL`), so the
-card sees its own fresh select, and the next poll selects again.
+cannot be inserted into the middle of it. A read
+`AheadControllers` has under way is ended by the card transaction, not by the
+game.

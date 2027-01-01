@@ -71,7 +71,7 @@
 //! # The two forms
 //!
 //! [`ScratchpadStack::call`] runs a known function, [`StackEntry::enter`],
-//! with one context pointer: the switch is ten instructions and the entry
+//! with one context pointer: the switch is eleven instructions and the entry
 //! function is a jump straight into `enter`, so it costs nothing a
 //! hand-written switch would not. [`ScratchpadStack::run`] takes any closure
 //! on the same switch, and keeps the closure and its result in the caller's
@@ -87,7 +87,8 @@ pub const BASE: usize = psx_hw::memory::scratchpad::BASE as usize;
 pub const SIZE: usize = psx_hw::memory::scratchpad::SIZE;
 
 /// Bytes of a stack region a call tree cannot use: the 16-byte o32
-/// argument home area above the first frame, and the canary word at the
+/// argument home area above the first frame, whose upper half holds the
+/// caller's `$sp` and `$ra`, and the canary word at the
 /// bottom of the region (reserved whether or not the check is enabled, so
 /// the budget does not depend on a feature).
 pub const STACK_OVERHEAD: usize = 20;
@@ -322,7 +323,7 @@ impl<const START: usize, const END: usize> ScratchpadStack<START, END> {
 
     /// Run `E::enter(context)` with `$sp` in this region.
     ///
-    /// The lean form: a 4-instruction `$sp` test, then the 10-instruction
+    /// The lean form: a 4-instruction `$sp` test, then the 11-instruction
     /// switch, which jumps through [`stack_entry_fn`](Self::stack_entry_fn)
     /// straight into `enter`. Already on a scratchpad stack, it calls `enter`
     /// in place. On the host there is no scratchpad and it only calls `enter`.
@@ -356,9 +357,9 @@ impl<const START: usize, const END: usize> ScratchpadStack<START, END> {
 
     /// Run `f` with `$sp` in this region and return its result.
     ///
-    /// The switch is a 10-instruction trampoline after a 4-instruction `$sp`
-    /// test. Already on a scratchpad stack, it calls `f` in place. On the host there is no scratchpad and
-    /// it only calls `f`.
+    /// The switch is an 11-instruction trampoline after a 4-instruction `$sp`
+    /// test. Already on a scratchpad stack, it calls the same entry in place, so `f`'s body is linked once.
+    /// On the host there is no scratchpad and it only calls `f`.
     ///
     /// # Safety
     ///
@@ -380,13 +381,18 @@ impl<const START: usize, const END: usize> ScratchpadStack<START, END> {
         let in_window = crate::scratchpad_window::is_active();
         #[cfg(not(feature = "scratchpad-window"))]
         let in_window = false;
-        if is_on_scratchpad_stack() || in_window {
-            return f();
-        }
         let mut frame = Frame::<F, R> {
             f: ManuallyDrop::new(f),
             result: MaybeUninit::uninit(),
         };
+        if is_on_scratchpad_stack() || in_window {
+            // The entry, not `f` itself: calling `f` here would link its whole inlined body a second time.
+            // SAFETY: the entry reads `frame` exactly once and writes the result before returning.
+            unsafe {
+                Self::stack_entry::<R, F>((&raw mut frame).cast::<u8>());
+                return frame.result.assume_init();
+            }
+        }
         #[cfg(feature = "scratchpad-stack-check")]
         check::before(region);
         // SAFETY: the stack top is 8-byte aligned and inside the scratchpad
@@ -461,13 +467,15 @@ pub fn is_on_scratchpad_stack() -> bool {
 
 // void __psx_rt_call_on_stack(void *context, void (*entry)(void *), void *sp)
 //
-// Saves the caller's $sp and $ra in __psx_rt_scratchpad_return_sp (the RAM
-// $sp is also what the panic handler returns to), sets $sp in the call's delay
-// slot, calls entry(context), then restores both from the record and clears its
-// $sp word in the return's delay slot. No frame and no callee-saved register:
-// one switch is in progress at a time (a nested call runs in place), and the
-// entry's call tree hands $sp back unchanged. An IRQ in the jalr's delay slot
-// re-executes the jalr and the move, which are idempotent. Ten instructions.
+// Saves the caller's $sp and $ra at sp + 8 and sp + 12, sets $sp in the call's delay slot, calls
+// entry(context), then restores both. The two words are the home slots of a third and a fourth
+// argument inside STACK_OVERHEAD's 16 bytes: the entry takes one argument, so nothing it compiles
+// to stores there, and stack-guard fails an image in which it does. They load in one cycle
+// where a record in RAM costs two loads of seven. The panic handler can't find them, so
+// __psx_rt_scratchpad_return_sp still gets the RAM $sp, and is cleared in the return's delay slot.
+// No frame and no callee-saved register: one switch is in progress at a time (a nested call runs
+// in place), and the entry's call tree hands $sp back unchanged. An IRQ in the jalr's delay slot
+// re-executes the jalr and the move, which are idempotent. Eleven instructions.
 #[cfg(target_arch = "mips")]
 core::arch::global_asm!(
     r#"
@@ -479,12 +487,13 @@ core::arch::global_asm!(
 __psx_rt_call_on_stack:
     lui   $t0, %hi(__psx_rt_scratchpad_return_sp)
     sw    $sp, %lo(__psx_rt_scratchpad_return_sp)($t0)
-    sw    $ra, %lo(__psx_rt_scratchpad_return_sp+4)($t0)
+    sw    $sp, 8($a2)
+    sw    $ra, 12($a2)
     jalr  $a1
     move  $sp, $a2
+    lw    $ra, 12($sp)
     lui   $t0, %hi(__psx_rt_scratchpad_return_sp)
-    lw    $ra, %lo(__psx_rt_scratchpad_return_sp+4)($t0)
-    lw    $sp, %lo(__psx_rt_scratchpad_return_sp)($t0)
+    lw    $sp, 8($sp)
     jr    $ra
     sw    $zero, %lo(__psx_rt_scratchpad_return_sp)($t0)
     .size __psx_rt_call_on_stack, .-__psx_rt_call_on_stack
@@ -504,17 +513,11 @@ __psx_rt_jump_on_stack:
     "#
 );
 
-/// The switch's save record: the caller's RAM `$sp` (zero when no switch is
-/// in progress) and its `$ra`. 8-aligned, so `%hi` of both words is the same.
-#[cfg(target_arch = "mips")]
-#[repr(C, align(8))]
-pub(crate) struct SwitchRecord([usize; 2]);
-
-/// The record of the outermost [`ScratchpadStack::call`] in progress. Its
-/// first word is also set by a scratchpad window's level-1 switch.
+/// The caller's RAM `$sp` while a [`ScratchpadStack::call`] is in progress, zero otherwise, for the
+/// panic handler. A scratchpad window's level-1 switch sets it too.
 #[cfg(target_arch = "mips")]
 #[no_mangle]
-pub(crate) static mut __psx_rt_scratchpad_return_sp: SwitchRecord = SwitchRecord([0; 2]);
+pub(crate) static mut __psx_rt_scratchpad_return_sp: usize = 0;
 
 #[cfg(target_arch = "mips")]
 extern "C" {
@@ -527,8 +530,8 @@ extern "C" {
 #[inline(always)]
 unsafe fn call_on_stack(context: *mut u8, entry: unsafe extern "C" fn(*mut u8), sp: usize) {
     // SAFETY: the caller (`ScratchpadStack::call`) passes the entry that matches `context` and an
-    // 8-byte-aligned stack top inside the scratchpad. The trampoline keeps $ra and $sp in its
-    // record, switches $sp, calls `entry(context)`, and restores both, so the O32 contract holds
+    // 8-byte-aligned stack top inside the scratchpad. The trampoline keeps $ra and $sp above
+    // the entry's frame, switches $sp, calls `entry(context)`, and restores both, so the O32 contract holds
     // across it.
     unsafe { __psx_rt_call_on_stack(context, entry, sp) }
 }
@@ -552,7 +555,7 @@ pub(crate) fn leave_for_panic(arg: *const u8, report: extern "C" fn(*const u8) -
     }
     // SAFETY: a plain read; the value is either zero or a RAM stack
     // pointer below every live RAM frame.
-    let sp = unsafe { core::ptr::read_volatile(&raw const __psx_rt_scratchpad_return_sp.0[0]) };
+    let sp = unsafe { core::ptr::read_volatile(&raw const __psx_rt_scratchpad_return_sp) };
     if sp != 0 {
         // SAFETY: nothing on the scratchpad stack is used again.
         unsafe { __psx_rt_jump_on_stack(arg, sp, report) }

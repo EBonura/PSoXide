@@ -76,6 +76,8 @@ bind and on drop) therefore serialises with the GPU once per frame. That is corr
 slower; the fix is to stop flushing per tick, not to weaken the gate. `psx-residency` does that with
 resident jump veneers (`PackedVeneer`, `Admission::invoke_veneered`, `overlay-compose --veneers`):
 a lease stores the module entry into a data word and back, and only the image install flushes.
+A game that takes many leases a frame checks each module's call table once
+(`Registry::bind_calls`) and then leases by selector (`Registry::invoke_bound`).
 
 ## On the console stop-panel
 

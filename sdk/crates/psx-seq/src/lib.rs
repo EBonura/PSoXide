@@ -231,7 +231,9 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
         pl.enabled = true;
         pl.state = 1;
         for c in 0..CHANNELS {
-            pl.channels[c].font = default_font;
+            self.players[player].channels[c].font = default_font;
+            // notes of the last song may still ring, and follow the channel's targets
+            self.wake_vibrato(player, c);
         }
         Ok(())
     }

@@ -109,6 +109,52 @@ pub fn gain_for(samples: &[f64], fs: f64, target_lufs: f64) -> Option<f64> {
     Some(10f64.powf((lo + hi) / 2.0 / 20.0))
 }
 
+/// What [`raise`] did, for the log of a cook.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Mastering {
+    /// Loudness of the source, in LUFS.
+    pub source_lufs: f64,
+    /// Loudness asked for.
+    pub target_lufs: f64,
+    /// Gain in front of the limiter, in dB.
+    pub gain_db: f64,
+    /// Loudness of the result.
+    pub result_lufs: f64,
+    /// Highest sample of the result, in dBFS.
+    pub peak_dbfs: f64,
+    /// What the limiter took off.
+    pub limiter: Report,
+}
+
+/// A mono stream in the 16-bit range (as a WAV of a movie's sound gives it), made `db` louder than
+/// it is through the limiter, so that it cannot clip. The player's path loses a known amount
+/// against the original's; this puts it back in the cook.
+///
+/// # Errors
+/// The sound is silent, or that much louder is out of the limiter's reach.
+pub fn raise(pcm: &[f64], fs: f64, db: f64) -> Result<(Vec<f64>, Mastering), String> {
+    let x: Vec<f64> = pcm.iter().map(|s| s / 32_768.0).collect();
+    let source = loudness::integrated(&x, fs).ok_or("the sound is silent")?;
+    let target = source + db;
+    let gain = gain_for(&x, fs, target)
+        .ok_or_else(|| format!("{target:.1} LUFS is out of reach for the sound"))?;
+    let (y, limiter) = apply(&x, gain, fs);
+    let peak = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let result = loudness::integrated(&y, fs).ok_or("the mastered sound is silent")?;
+    Ok((
+        y.iter().map(|v| v * 32_768.0).collect(),
+        Mastering {
+            source_lufs: source,
+            target_lufs: target,
+            gain_db: 20.0 * gain.log10(),
+            result_lufs: result,
+            peak_dbfs: 20.0 * peak.log10(),
+            limiter,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +206,22 @@ mod tests {
         let got = loudness::integrated(&y, 37_800.0).unwrap();
         assert!((got - want).abs() < 0.01, "{got}");
         assert!(gain_for(&x, 37_800.0, 50.0).is_none());
+    }
+
+    #[test]
+    fn raise_makes_a_stream_louder_by_what_was_asked() {
+        let x: Vec<f64> = tone(37_800.0, 8_000.0, 2.0);
+        let (y, report) = raise(&x, 37_800.0, 0.9).unwrap();
+        assert_eq!(x.len(), y.len());
+        assert!((report.target_lufs - report.source_lufs - 0.9).abs() < 1e-9);
+        assert!((report.result_lufs - report.target_lufs).abs() < 0.01);
+        assert!((report.gain_db - 0.9).abs() < 0.01, "{report:?}");
+        assert_eq!(report.limiter.max_reduction_db, 0.0);
+        assert!(raise(&[0.0; 40_000], 37_800.0, 0.9)
+            .unwrap_err()
+            .contains("silent"));
+        assert!(raise(&x, 37_800.0, 40.0)
+            .unwrap_err()
+            .contains("out of reach"));
     }
 }

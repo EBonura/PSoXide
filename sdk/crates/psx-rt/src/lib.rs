@@ -74,6 +74,7 @@ pub mod tty;
     reason = "used by the MIPS waits and the present queue, which a host build lacks"
 )]
 mod wait;
+pub mod watch;
 
 pub mod heap;
 
@@ -279,6 +280,10 @@ unsafe fn start(a0: u32, a1: u32, a2: u32) {
     // Before anything else uses the machine: set it to one documented state instead of
     // inheriting what this BIOS (or the program that handed over) left.
     entry::set_entry_state();
+
+    // Development builds: paint the stack reserve so `watch::stack` can tell how deep it went.
+    #[cfg(feature = "mem-watch")]
+    watch::paint_stack();
 
     // Before any game code can replace the exception vector: `wait_vblank` installs lazily only
     // over the word found here.

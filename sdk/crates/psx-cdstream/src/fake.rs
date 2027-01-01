@@ -67,6 +67,8 @@ pub struct FakeDrive {
     pub source_open: bool,
     /// Every `set_source_enabled` call, in order.
     pub source_calls: Vec<bool>,
+    /// The CPU never saw the pending flag's edge: its I_STAT bit is clear.
+    pub edge_lost: bool,
     /// The VBlank counter the watchdog reads.
     pub vblank: u32,
     /// Value `clock()` returns next, and how far it moves per call.
@@ -87,6 +89,8 @@ pub struct FakeDrive {
     pub data_never_ready: bool,
     /// Pause is accepted but never answers.
     pub swallow_pause: bool,
+    /// This command is accepted but none of its answers ever comes.
+    pub swallow: Option<u8>,
     /// SeekL is acknowledged but its completion waits for
     /// [`finish_seek`](Self::finish_seek).
     pub hold_seek: bool,
@@ -111,6 +115,7 @@ impl FakeDrive {
             output_enabled: false,
             source_open: false,
             source_calls: Vec::new(),
+            edge_lost: false,
             vblank: 0,
             clock_now: 0,
             clock_step: 0,
@@ -120,6 +125,7 @@ impl FakeDrive {
             refuse_command: None,
             data_never_ready: false,
             swallow_pause: false,
+            swallow: None,
             hold_seek: false,
             refuse_pause_while_seeking: false,
             seeking: false,
@@ -146,6 +152,13 @@ impl FakeDrive {
             .filter(|sent| sent.command == CMD_SETLOC)
             .map(|sent| decode_msf(&sent.params))
             .collect()
+    }
+
+    /// Deliver one more data sector, as a drive that reads on does.
+    pub fn events_push_sector(&mut self) {
+        let lba = self.next_lba;
+        self.next_lba += 1;
+        self.events.push_back(Event::Data(lba));
     }
 
     /// Raise an interrupt flag the transport did not ask for.
@@ -233,12 +246,19 @@ impl CdHw for FakeDrive {
             }
             other => panic!("the transport sent command {other:#04x}"),
         }
+        if self.swallow == Some(command) {
+            self.events.clear();
+        }
         self.output_enabled = true;
         true
     }
 
     fn interrupt_code(&mut self) -> u8 {
         self.events.front().map_or(0, |event| event.code())
+    }
+
+    fn interrupt_pending(&mut self) -> bool {
+        !self.events.is_empty() && !self.edge_lost
     }
 
     fn error_response(&mut self) -> (u8, u8) {

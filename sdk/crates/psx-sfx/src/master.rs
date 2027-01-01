@@ -253,9 +253,9 @@ mod tests {
     fn a_ratio_multiplies_first_and_truncates_toward_zero() {
         assert_eq!(Ratio::new(1, 3).apply(100), 33);
         assert_eq!(Ratio::new(1, 3).apply(-100), -33);
-        assert_eq!(Ratio::new(8190, 0x3fff).apply(16383), 8190);
+        assert_eq!(Ratio::new(6000, 0x3fff).apply(16383), 6000);
         assert_eq!(Ratio::MUTE.apply(12345), 0);
-        // WipEout's `x * full / base` shape: the same integer result.
+        // The same integer result as `x * full / base`.
         for x in [-16384i32, -1, 0, 1, 777, 16383] {
             assert_eq!(Ratio::new(3, 7).apply(x), x * 3 / 7);
         }

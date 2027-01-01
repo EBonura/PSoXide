@@ -4,6 +4,7 @@
 //! deterministic mono PS1 SPU ADPCM blobs and writes enough provenance
 //! to reproduce the cook later.
 
+use psx_audio_cook::wav::write_mono16;
 use psxed_format::audio::{self, AudioHeader, CODEC_SPU_ADPCM};
 use psxed_format::AssetHeader;
 #[cfg(feature = "pack")]
@@ -446,7 +447,7 @@ fn write_sounds(
 
         let preview_rel = if options.write_preview_wav {
             let rel = format!("preview/{id}.wav");
-            let wav = write_wav_mono_i16(cfg.sample_rate_hz, &cooked.decoded_preview);
+            let wav = write_mono16(cfg.sample_rate_hz, &cooked.decoded_preview);
             write_file(&out_dir.join(&rel), &wav)?;
             Some(rel)
         } else {
@@ -974,28 +975,6 @@ fn assemble_psau(sample_rate_hz: u32, sample_count: u32, adpcm: &[u8]) -> Vec<u8
     out
 }
 
-fn write_wav_mono_i16(sample_rate_hz: u32, samples: &[i16]) -> Vec<u8> {
-    let data_bytes = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_bytes as usize);
-
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&sample_rate_hz.to_le_bytes());
-    out.extend_from_slice(&(sample_rate_hz * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
-    for &sample in samples {
-        out.extend_from_slice(&sample.to_le_bytes());
-    }
-    out
-}
-
 fn rms_error(reference: &[i16], decoded: &[i16]) -> f32 {
     let n = reference.len().min(decoded.len());
     if n == 0 {
@@ -1108,7 +1087,7 @@ mod tests {
     #[test]
     fn mono_wav_roundtrips_through_parser() {
         let src = [0i16, 1200, -1200, 3200];
-        let wav = write_wav_mono_i16(22_050, &src);
+        let wav = write_mono16(22_050, &src);
         let parsed = parse_wav_pcm(&wav).unwrap();
 
         assert_eq!(parsed.sample_rate_hz, 22_050);
@@ -1155,7 +1134,7 @@ mod tests {
     #[test]
     fn cook_wav_emits_psau_header_and_preview() {
         let samples: Vec<i16> = (0..128).map(|i| (((i % 32) - 16) * 512) as i16).collect();
-        let wav = write_wav_mono_i16(44_100, &samples);
+        let wav = write_mono16(44_100, &samples);
         let cooked = cook_wav(
             &wav,
             &CookConfig {
@@ -1175,8 +1154,8 @@ mod tests {
     #[test]
     fn one_shot_cook_caps_high_rate_sources_and_preserves_low_rate_sources() {
         // Equal-duration sources: 448 @ 44.1 kHz and 112 @ 11.025 kHz.
-        let high = write_wav_mono_i16(44_100, &[0; 448]);
-        let low = write_wav_mono_i16(11_025, &[0; 112]);
+        let high = write_mono16(44_100, &[0; 448]);
+        let low = write_mono16(11_025, &[0; 112]);
 
         let high = cook_sfx_from_wav(&high).unwrap();
         let low = cook_sfx_from_wav(&low).unwrap();
@@ -1189,7 +1168,7 @@ mod tests {
     #[test]
     fn cook_cdda_from_wav_emits_sector_padded_stereo_pcm() {
         let samples = [100i16, -100, 200, -200];
-        let wav = write_wav_mono_i16(44_100, &samples);
+        let wav = write_mono16(44_100, &samples);
         let cooked = cook_cdda_track_from_wav(&wav).unwrap();
 
         assert_eq!(cooked.len() % CDDA_SECTOR_BYTES, 0);
@@ -1208,7 +1187,7 @@ mod tests {
     #[test]
     fn cook_cdda_speed_multiplier_shortens_baked_track() {
         let samples: Vec<i16> = (0..44_100).map(|i| (i % 1024) as i16).collect();
-        let wav = write_wav_mono_i16(44_100, &samples);
+        let wav = write_mono16(44_100, &samples);
         let normal = cook_cdda_track_from_wav_at_speed(&wav, 4096).unwrap();
         let double = cook_cdda_track_from_wav_at_speed(&wav, 8192).unwrap();
 
@@ -1232,7 +1211,7 @@ mod tests {
     #[test]
     fn raw_spu_cook_resamples_and_marks_one_shot_blocks() {
         let samples: Vec<i16> = (0..112).map(|i| (i as i16 - 56) * 128).collect();
-        let wav = write_wav_mono_i16(22_050, &samples);
+        let wav = write_mono16(22_050, &samples);
         let cooked = cook_spu_adpcm_from_wav(&wav, 11_025, None).unwrap();
 
         assert_eq!(cooked.source_sample_rate_hz, 22_050);
@@ -1249,7 +1228,7 @@ mod tests {
     #[test]
     fn raw_spu_cook_marks_loop_start_and_looping_end() {
         let samples: Vec<i16> = (0..112).map(|i| (i as i16 - 56) * 128).collect();
-        let wav = write_wav_mono_i16(22_050, &samples);
+        let wav = write_mono16(22_050, &samples);
         let cooked = cook_spu_adpcm_from_wav(&wav, 11_025, Some(56)).unwrap();
 
         assert_eq!(cooked.loop_start, Some(28));
@@ -1260,7 +1239,7 @@ mod tests {
 
     #[test]
     fn raw_spu_cook_uses_combined_flags_for_single_block() {
-        let wav = write_wav_mono_i16(11_025, &[0; ADPCM_SAMPLES_PER_BLOCK]);
+        let wav = write_mono16(11_025, &[0; ADPCM_SAMPLES_PER_BLOCK]);
 
         let one_shot = cook_spu_adpcm_from_wav(&wav, 11_025, None).unwrap();
         let looping = cook_spu_adpcm_from_wav(&wav, 11_025, Some(0)).unwrap();
@@ -1301,10 +1280,10 @@ mod tests {
             .map(|i| (((i % 50) * 300 - 7_000) as i16, ((i % 31) * 200) as i16))
             .collect();
         vec![
-            ("saw_22k".to_string(), write_wav_mono_i16(22_050, &saw)),
-            ("tone_11k".to_string(), write_wav_mono_i16(11_025, &tone)),
+            ("saw_22k".to_string(), write_mono16(22_050, &saw)),
+            ("tone_11k".to_string(), write_mono16(11_025, &tone)),
             ("pan_44k".to_string(), stereo_wav_i16(44_100, &stereo)),
-            ("silence".to_string(), write_wav_mono_i16(22_050, &[0; 300])),
+            ("silence".to_string(), write_mono16(22_050, &[0; 300])),
         ]
     }
 
@@ -1382,7 +1361,7 @@ mod tests {
 
     #[test]
     fn cook_sounds_rejects_bad_ids_and_rates() {
-        let wav = WavSource::Bytes(write_wav_mono_i16(22_050, &[0; 64]));
+        let wav = WavSource::Bytes(write_mono16(22_050, &[0; 64]));
         let bad_id = SoundInput {
             id: "../escape".to_string(),
             wav: wav.clone(),

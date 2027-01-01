@@ -20,6 +20,7 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 #[allow(missing_docs)]
+#[allow(clippy::exhaustive_enums)] // Exactly one variant for each bit of the 16-bit pad report.
 pub enum Button {
     Select,
     L3,
@@ -45,6 +46,7 @@ use Button::{
 
 /// Tile palette convention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Style {
     /// Bevelled keys and coloured face symbols. Use [CLUT].
     Colour,
@@ -105,8 +107,63 @@ macro_rules! tile {
     };
 }
 
+/// Movement on the whole directional pad. Bind individual directions with
+/// [Button] instead. This glyph has no bit in the sixteen-button sheet.
+///
+/// ```
+/// use psx_font::buttons::{DPad, Style};
+/// const MOVE: [[u16; 3]; 12] = DPad.px12(Style::Ink);
+/// assert_eq!(MOVE.len(), 12);
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DPad;
+
+impl DPad {
+    tile!(px12, 12);
+    tile!(px16, 16);
+    tile!(px24, 24);
+    tile!(px32, 32);
+
+    const fn pixel(self, n: i32, col: i32, row: i32, style: Style) -> u8 {
+        // Fold into one eighth of the pad. The separate key tops taper
+        // inward, with a two-pixel well even on the smallest text tile.
+        let x = (2 * col + 1 - n).abs() / 2;
+        let y = (2 * row + 1 - n).abs() / 2;
+        let (across, along) = if x < y { (x, y) } else { (y, x) };
+        let half = (n + 2) / 6;
+        // Twelve-pixel text tiles have a ten-pixel advance.
+        let margin = if n == 12 && matches!(style, Style::Ink) {
+            1
+        } else {
+            0
+        };
+        let rim = n / 2 - 1 - margin - along;
+        let tip = along - across - 1;
+        if rim < 0 || across >= half || tip < 0 || (rim == 0 && across == half - 1) {
+            return 0;
+        }
+        let edge = rim == 0 || across == half - 1 || tip == 0;
+        if matches!(style, Style::Ink) {
+            if edge {
+                12
+            } else {
+                15
+            }
+        } else if edge {
+            2
+        } else if rim == 1 {
+            7
+        } else if tip == 1 {
+            4
+        } else {
+            6
+        }
+    }
+}
+
 impl Button {
     /// A chord or an empty input has no unique prompt.
+    #[must_use]
     pub const fn from_mask(bits: u16) -> Option<Self> {
         if bits.is_power_of_two() {
             Some(ALL[bits.trailing_zeros() as usize])
@@ -116,6 +173,7 @@ impl Button {
     }
 
     /// Active-high physical button mask.
+    #[must_use]
     pub const fn mask(self) -> u16 {
         1u16 << (self as u8)
     }
@@ -536,6 +594,43 @@ const fn keycap(x: i32, y: i32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_pad_uses_four_equal_keys_in_the_shared_palette() {
+        for style in [Style::Ink, Style::Colour] {
+            macro_rules! check {
+                ($size:ident) => {{
+                    let tile = DPad.$size(style);
+                    let n = tile.len();
+                    let at = |x: usize, y: usize| (tile[y][x / 4] >> (4 * (x % 4))) & 15;
+                    for y in 0..n {
+                        for x in 0..n {
+                            let value = at(x, y);
+                            assert_eq!(value, at(n - 1 - y, x));
+                            assert!(matches!(style, Style::Ink) || value < 8);
+                            if x == y {
+                                assert_eq!(value, 0);
+                            }
+                        }
+                        if n == 12 && y == 0 && matches!(style, Style::Ink) {
+                            assert!(tile[y].iter().all(|&word| word == 0));
+                        } else if y < n / 2 - 1 {
+                            assert_ne!(at(n / 2, y), 0);
+                        }
+                    }
+                    assert!(tile.iter().flatten().any(|&w| w != 0));
+                    for key in ALL {
+                        assert_ne!(tile, key.$size(style));
+                    }
+                }};
+            }
+            check!(px12);
+            check!(px16);
+            check!(px24);
+            check!(px32);
+        }
+    }
+
     #[test]
     fn bindings() {
         for i in 0..=u16::MAX {

@@ -68,10 +68,7 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
             EnvRef::Bank(ins.env)
         };
         nt.adsr.state = EnvState::Initial;
-        nt.tuned = TunedRef {
-            sample: tuned.sample,
-            tuning_q16: tuned.tuning_q16,
-        };
+        nt.sample = tuned.sample;
         nt.sample_addr = self.spu_base + info.adpcm_off;
         nt.sample_rate = info.rate_hz;
         nt.sample_blocks = info.blocks;
@@ -131,12 +128,10 @@ impl<'a, const P: usize, const N: usize> Sequencer<'a, P, N> {
                 let v = &mut self.notes[n].vib;
                 v.live = true;
                 v.active = depth != 0;
+                v.parked = false;
                 v.depth = depth as u32 * 8 * 256;
                 v.rate = rate as u32 * 32 * 256;
                 v.delay = 0;
-                if depth == 0 {
-                    self.notes[n].vib_freq_q16 = 1 << 16;
-                }
                 true
             }
             None => false,

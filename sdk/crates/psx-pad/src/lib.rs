@@ -64,9 +64,11 @@ use psx_io::periph::ControllerPort;
 
 pub use psx_io::controller_port::Port;
 
+pub mod ahead;
 mod controllers;
 pub mod stick;
 pub mod tracker;
+pub use ahead::AheadControllers;
 pub use controllers::Controllers;
 pub use stick::{stick_bits, stick_bits_of, RadialStick};
 pub use tracker::{PadEdges, PadFrame, PadTracker};

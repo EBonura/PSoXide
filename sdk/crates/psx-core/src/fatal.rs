@@ -29,12 +29,12 @@ fn gp1(word: u32) {
     unsafe { core::ptr::write_volatile(GP1 as *mut u32, word) };
 }
 
-/// A GP0(02h) fill: `colour` is 0xBBGGRR.
+/// A GP0(02h) fill: `colour` is 0xBBGGRR, `at` and `size` hold y or height in the upper half.
 #[inline(never)]
-fn fill(colour: u32, x: u32, y: u32, w: u32, h: u32) {
+fn fill(colour: u32, at: u32, size: u32) {
     gp0(0x0200_0000 | colour);
-    gp0((y << 16) | x);
-    gp0((h << 16) | w);
+    gp0(at);
+    gp0(size);
 }
 
 /// Paint the fatal screen for `stage`. Interrupts must be off; the caller halts after it.
@@ -45,17 +45,19 @@ pub fn paint(stage: u32) {
     gp1(0x06c6_0260); // horizontal display range
     gp1(0x0704_0010); // vertical display range, lines 16..256
     gp1(0x0500_0000); // display starts at VRAM (0, 0)
-    fill(0x00_00c0, 0, 0, 320, 240);
-    let mut bit = 0;
-    while bit < 8 {
-        let set = stage & (0x80 >> bit) != 0;
-        let (colour, top) = if set {
-            (0xff_ffff, 80)
+    fill(0x00_00c0, 0, (240 << 16) | 320);
+    let mut bits = stage << 24;
+    let mut x = 32;
+    while x != 288 {
+        // A set bit: white from line 80; a clear one: grey from line 140; both down to 160.
+        let (colour, top) = if (bits as i32) < 0 {
+            (0xff_ffff, 80 << 16)
         } else {
-            (0x60_6060, 140)
+            (0x60_6060, 140 << 16)
         };
-        fill(colour, 32 + bit * 32, top, 16, 160 - top);
-        bit += 1;
+        fill(colour, top + x, ((160 << 16) | 16) - top);
+        bits <<= 1;
+        x += 32;
     }
     gp1(0x0300_0000); // display on
 }

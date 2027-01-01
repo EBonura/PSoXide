@@ -36,7 +36,12 @@
 #![cfg_attr(target_arch = "mips", feature(asm_experimental_arch))]
 #![warn(missing_docs)]
 
+#[cfg(feature = "lz4hc")]
+extern crate alloc;
+
 pub mod cd;
+#[cfg(feature = "lz4hc")]
+pub mod lz4hc;
 
 use psx_math::le::get_u32 as le32;
 /// Allocation-free Quake and GoldSrc visibility row codecs.

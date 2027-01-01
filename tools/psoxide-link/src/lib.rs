@@ -214,6 +214,30 @@ pub fn pinned_source_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// The delay-slot filler flags every guest builds with, from `PSX_DELAY_SLOT_FLAGS` in
+/// `tools/sdk-examples.mk` of the SDK checkout at `sdk`. The SDK owns the set, so a game's
+/// builder reads it here and copies no flag.
+///
+/// # Errors
+///
+/// The file cannot be read or does not set the flags.
+pub fn delay_slot_flags(sdk: &Path) -> Result<Vec<String>> {
+    let path = sdk.join("tools/sdk-examples.mk");
+    let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let flags: Vec<String> = text
+        .lines()
+        .find_map(|line| line.strip_prefix("PSX_DELAY_SLOT_FLAGS"))
+        .unwrap_or_default()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '"')
+        .filter(|word| word.starts_with("-C"))
+        .map(String::from)
+        .collect();
+    if flags.is_empty() {
+        return Err(format!("no PSX_DELAY_SLOT_FLAGS in {}", path.display()).into());
+    }
+    Ok(flags)
+}
+
 /// Hydrate `source` into `destination`, skipping the copy when a marker shows
 /// it is already there. `id` records what it came from; pass `None` for a
 /// working tree. For a local source both trees must still match the last copy.
@@ -267,6 +291,19 @@ pub fn hydrate_pinned(destination: &Path, rev: &str, quiet: bool) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_delay_slot_flags_are_the_makefiles_whole_line() {
+        let sdk = pinned_source_root();
+        let flags = delay_slot_flags(&sdk).unwrap();
+        let text = fs::read_to_string(sdk.join("tools/sdk-examples.mk")).unwrap();
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("PSX_DELAY_SLOT_FLAGS := "))
+            .unwrap();
+        assert_eq!(format!("\"{}\"", flags.join("\",\"")), line);
+        assert!(delay_slot_flags(&sdk.join("tools")).is_err());
+    }
 
     #[test]
     fn recovery_archives_are_not_build_inputs() {

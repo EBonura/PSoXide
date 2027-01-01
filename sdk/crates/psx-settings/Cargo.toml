@@ -16,6 +16,9 @@ psx-pad = { workspace = true }
 [features]
 default = ["card"]
 card = ["dep:psx-mc"]
+# Keep profile code near its caller in games with mutually exclusive overlays.
+# Trades extra space in each overlay for less permanently resident code.
+overlay-local = []
 
 [lints]
 workspace = true

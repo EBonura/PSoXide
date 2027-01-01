@@ -33,6 +33,11 @@ pub trait CdHw {
     /// complete, 3 acknowledge, 5 error).
     fn interrupt_code(&mut self) -> u8;
 
+    /// The CPU-side pending bit (I_STAT) of the CD source: set while an interrupt the CPU has
+    /// seen waits for its handler, masked or not. Clear beside a non-zero
+    /// [`interrupt_code`](Self::interrupt_code), the edge was lost.
+    fn interrupt_pending(&mut self) -> bool;
+
     /// The first two response bytes of a drive error: status and error code.
     fn error_response(&mut self) -> (u8, u8);
 
@@ -64,7 +69,8 @@ pub trait CdHw {
     /// words, storing the first `store_words` of them at `destination`.
     /// The rest are popped and dropped (the FIFO has to be emptied either
     /// way). Arms the data request and waits a bounded time for the FIFO to
-    /// fill; `false` if it never does.
+    /// fill; `false` if it never does, or if the sector could not be taken out
+    /// whole (a DMA fetch that never finished).
     ///
     /// # Safety
     ///

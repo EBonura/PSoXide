@@ -145,6 +145,12 @@ or unwind) stores the trap back. The code words never change, and the data word 
 cached, so nothing flushes per call; `Registry::install` is the only flush, once per image
 placement. Veneer `i` must be paired with the `i`th `PackedCall` record.
 
+`invoke_veneered` checks every record on every lease. When leases are frequent, call
+`Registry::bind_calls` once after each install (it checks the module's whole table and finds
+each selector's record: the packer writes them in export order) and then
+`Registry::invoke_bound` with the table and the selectors. Each lease still checks the
+module's generation and that every veneer is trapped.
+
 For multiple entries/sites construct the complete fixed-capacity import list
 from `packed.calls` and each `PackedCall`, with unique instruction words; do not
 bind only the selected wrapper's first site. Keep `Registry` resident across

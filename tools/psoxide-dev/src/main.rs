@@ -2119,6 +2119,10 @@ struct FontEntry {
     preferred_px: f32,
     min_px: f32,
     align_to_baseline: bool,
+    /// Keep the compact cell with the capitals on its second row, and place every
+    /// other glyph by its height against them. Without it each glyph is packed to the
+    /// top, so a full stop hangs at capital height and a hyphen reads as an overline.
+    hang_from_capitals: bool,
     coverage_threshold: u8,
     advances: Option<Vec<u8>>,
 }
@@ -2453,6 +2457,7 @@ fn font_entries() -> Vec<FontEntry> {
             // fixed 16 KiB PS1 upload scratch buffer.
             entry.count = 0x5B - 0x20;
         }
+        entry.hang_from_capitals = source.starts_with("kenney-fonts/");
         if let Some((cell_w, cell_h, px)) = LARGE_CELL_TTF_FONTS
             .iter()
             .find(|(name, ..)| *name == module)
@@ -2570,6 +2575,7 @@ fn font_entry(
         preferred_px: 16.0,
         min_px: 8.0,
         align_to_baseline: false,
+        hang_from_capitals: false,
         coverage_threshold: 128,
         advances: None,
     }
@@ -2681,6 +2687,8 @@ fn parse_ttf_font(path: &Path, entry: &mut FontEntry) -> Result<Vec<Vec<u8>>, St
     } else {
         (0, 0)
     };
+    let top = |metrics: &fontdue::Metrics| metrics.ymin + metrics.height as i32;
+    let capital_top = top(&font.metrics('H', px));
     let mut glyphs = Vec::new();
     let mut advances = Vec::new();
     for cp in entry.first_cp..entry.first_cp + entry.count as u32 {
@@ -2693,7 +2701,11 @@ fn parse_ttf_font(path: &Path, entry: &mut FontEntry) -> Result<Vec<Vec<u8>>, St
             1
         };
         let offset_y = if entry.align_to_baseline {
-            (1 + global_max_y - (metrics.ymin + metrics.height as i32)).max(0) as usize
+            (1 + global_max_y - top(&metrics)).max(0) as usize
+        } else if entry.hang_from_capitals && metrics.height > 0 {
+            // A glyph too tall or too deep for the cell moves only as far as it must.
+            let lowest = cell_h as i32 - metrics.height as i32;
+            (1 + capital_top - top(&metrics)).clamp(0, lowest) as usize
         } else {
             1
         };

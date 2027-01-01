@@ -18,13 +18,14 @@ pub fn mark_members<'a>(
     }
 }
 
-/// Select the existing GoldSrc frame: two tenths per texture, zero for no frames.
+/// Half-Life advances one texture per tenth of a second. The simulation
+/// clock is already converted by `tick`. Empty chains select zero.
 #[inline(always)]
 pub const fn frame_index(tenth: u16, frame_count: usize) -> usize {
     if frame_count == 0 {
         0
     } else {
-        (tenth as usize / 2) % frame_count
+        tenth as usize % frame_count
     }
 }
 
@@ -462,12 +463,12 @@ mod tests {
     fn staging_reports_overflow_and_leaves_nothing() {
         let chains: &[(&[u8], &[u8])] = &[(&[1, 2], &[3, 4]), (&[5, 6], &[])];
         let mut r = PacketRetarget::<2>::new();
-        assert!(!r.stage(chains.iter().copied(), 0, 2, words));
+        assert!(!r.stage(chains.iter().copied(), 0, 1, words));
         assert!(r.is_empty());
         let mut r = PacketRetarget::<3>::new();
-        assert!(r.stage(chains.iter().copied(), 0, 2, words));
-        assert!(!r.is_empty());
         assert!(r.stage(chains.iter().copied(), 0, 1, words));
+        assert!(!r.is_empty());
+        assert!(r.stage(chains.iter().copied(), 0, 2, words));
         assert!(r.is_empty());
     }
 

@@ -19,14 +19,14 @@
 //! clocks, a read after a Pause and 5 to 30 s idle delivered its first sector in
 //! 109 to 150 ms, and after a Stop in 1.92 s; [`FIRST_SECTOR_WAIT`] is 10 s.
 //!
-//! Sectors come out of the data FIFO by CPU reads (PIO), not DMA channel 3.
-//! The CL1/CL2 silicon probes convicted the chopping-burst DMA path on real
-//! hardware: the transfer is a state-dependent lottery, and the channel can
-//! latch its start bit and stay busy forever while moving nothing, which read
-//! as all-zero sectors. PIO is the recipe the same probes proved byte-perfect:
-//! arm the data request, wait until the FIFO reports data, pop all 2048 bytes.
-//! It costs about 1.3 ms more per sector than a working DMA, and it cannot
-//! wedge the DMA controller.
+//! Sectors come out of the data FIFO through [`Cd::fetch_sector`](super::Cd::fetch_sector):
+//! by DMA channel 3 in one unchopped piece where the bus allows it, by CPU reads (PIO)
+//! otherwise. The CL1/CL2 silicon probes convicted the *chopped* DMA path on real hardware:
+//! the transfer is a state-dependent lottery, and the channel can latch its start bit and stay
+//! busy forever while moving nothing, which read as all-zero sectors. The unchopped transfer
+//! fetched 12 of 12 sectors correctly in hardware test 3.2 (`0x1C66`) in 1,572 x 8 clocks
+//! against 3,405 x 8 for the byte loop; see [`super::fetch`] for when each way is taken and
+//! [`super::fetch::set_sector_dma`] to keep to PIO.
 //!
 //! # What `prepare` does to the machine
 //!
@@ -49,7 +49,7 @@
 //!   Pause for an emulator to leave unanswered. Every wait is counted.
 //! * `SetMode` is sent: double speed and 2048-byte user data by default.
 //!
-//! No DMA channel is enabled: nothing here uses one.
+//! The only DMA channel it touches is channel 3, enabled by the first sector fetched by DMA.
 
 use super::lba_to_bcd_msf;
 use super::pause::{self, Completion, PauseAnswer, PauseDrive, PauseFailure};
@@ -106,6 +106,22 @@ pub const DIAG_SITE_READ: u8 = 0xd0;
 /// never filled after its request (the wait is [`FIFO_WAIT`]); with
 /// [`DIAG_TIMEOUT`] as the cause.
 pub const DIAG_SITE_FIFO: u8 = 0xd1;
+
+/// Reads of the steady kind that failed in a row since the last one that worked.
+static mut FAILURES: u32 = 0;
+
+/// How many tries of [`SectorReader::read_at_steady`] and the steady streams have failed in a row:
+/// 0 while the disc reads. An idle hook looks here to say so on the screen.
+#[must_use]
+pub fn disc_failures() -> u32 {
+    // SAFETY: one word, written by the reads below in the same thread as the hook that asks.
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(FAILURES)) }
+}
+
+fn set_failures(n: u32) {
+    // SAFETY: as in `disc_failures`.
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(FAILURES), n) };
+}
 
 /// Called from every spin of every polled wait in this module, see [`set_idle_hook`].
 ///
@@ -280,15 +296,13 @@ impl SectorReader {
         }
         crate::diag::wait_end();
         crate::diag::cd_sector();
-        for word in buffer.iter_mut() {
-            let b0 = cd.read_data_byte() as u32;
-            let b1 = cd.read_data_byte() as u32;
-            let b2 = cd.read_data_byte() as u32;
-            let b3 = cd.read_data_byte() as u32;
-            // SAFETY: `word` is a live, aligned `&mut u32` into `buffer`.
-            unsafe { core::ptr::write_volatile(word, (b3 << 24) | (b2 << 16) | (b1 << 8) | b0) };
+        // SAFETY: `buffer` is a live, exclusive 512-word array.
+        if unsafe { cd.fetch_sector(buffer.as_mut_ptr(), SECTOR_WORDS) } {
+            return true;
         }
-        true
+        // A DMA fetch that never finished: the sector did not all land.
+        cd.clear_data_request();
+        false
     }
 
     /// Clear an IRQ we were not waiting for. A stale `DataReady` must have its
@@ -803,6 +817,69 @@ impl SectorReader {
         ok
     }
 
+    /// [`read_at`](Self::read_at) for a program that cannot go on without the sector: prepares the
+    /// drive itself and tries until the disc reads, every other time at single speed, with the
+    /// head sent away in between ([`failed_again`](Self::failed_again)). The idle hook runs
+    /// meanwhile and [`disc_failures`] counts, so a loading screen can say what is wrong.
+    pub fn read_at_steady(&mut self, lba: u32, buffer: &mut [u32; SECTOR_WORDS]) {
+        while !(self.prepare_for_try() && self.read_at(lba, buffer)) {
+            self.failed_again();
+        }
+        set_failures(0);
+    }
+
+    /// Prepare the drive and start a stream at `lba`, however long the disc takes. Its sectors
+    /// come from [`next_steady`](Self::next_steady), and [`stop`](Self::stop) ends it.
+    pub fn start_steady(&mut self, lba: u32) {
+        while !(self.prepare_for_try() && self.start_read(lba)) {
+            self.failed_again();
+        }
+        set_failures(0);
+    }
+
+    /// The next sector of a stream, which the caller knows to be `lba`: a sector that fails is
+    /// read alone until it comes, and the stream goes on behind it.
+    pub fn next_steady(&mut self, lba: u32, buffer: &mut [u32; SECTOR_WORDS]) {
+        if !self.read_sector(buffer) {
+            self.failed_again();
+            self.read_at_steady(lba, buffer);
+            self.start_steady(lba + 1);
+        }
+    }
+
+    /// Double speed first, then single and double by turns: a worn or dirty disc often reads at
+    /// single speed.
+    fn prepare_for_try(&mut self) -> bool {
+        if disc_failures() & 1 == 0 {
+            self.prepare()
+        } else {
+            self.prepare_single_speed()
+        }
+    }
+
+    /// Count one more failure in a row, end the read, and send the head to the start of the disc,
+    /// so the next try comes from another place. The next [`prepare`](Self::prepare) asks the
+    /// drive what it is doing, as the first one did. A loader with a loop of its own calls this after
+    /// each failure and [`recovered`](Self::recovered) once it has its data.
+    #[cold]
+    #[inline(never)]
+    pub fn failed_again(&mut self) {
+        set_failures(disc_failures().saturating_add(1));
+        self.stop();
+        self.prepared = false;
+        // Started and stopped: the seek is what counts, and the sector is dropped.
+        if self.prepare() && self.start_read(crate::iso::PVD_LBA) {
+            let _ = self.wait_irq(IRQ_DATA_READY, FIRST_SECTOR_WAIT);
+        }
+        self.stop();
+        self.prepared = false;
+    }
+
+    /// The disc reads again: [`disc_failures`] starts over at 0.
+    pub fn recovered(&mut self) {
+        set_failures(0);
+    }
+
     /// [`iso::find`](crate::iso::find) over this reader: the file or directory `path` names, down
     /// from `from` (the root directory when `None`), one [`read_at`](Self::read_at) a sector.
     /// `sector` is the caller's buffer and holds the last sector read. Always inlined for the
@@ -815,6 +892,37 @@ impl SectorReader {
         path: &[&str],
     ) -> Option<crate::iso::Extent> {
         crate::iso::find(sector, |lba, into| self.read_at(lba, into), from, path)
+    }
+
+    /// [`iso::find_in_root_retrying`](crate::iso::find_in_root_retrying) over this reader: `names`
+    /// looked up in the root directory, each failed read tried again the way
+    /// [`read_at_steady`](Self::read_at_steady) does for as long as `keep_trying(failed)` says so.
+    /// Prepares the drive itself and leaves it quiet. [`disc_failures`] is 0 again afterwards,
+    /// found or not. For the lookup of the song files at boot, where a program can go on without
+    /// them but should not lose them to one bad read.
+    #[inline(never)]
+    pub fn find_in_root_retrying(
+        &mut self,
+        sector: &mut crate::iso::Sector,
+        names: &[&str],
+        out: &mut [Option<crate::iso::Extent>],
+        keep_trying: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
+        let mut failed = false;
+        let read = |lba, into: &mut crate::iso::Sector| {
+            if failed {
+                self.failed_again();
+            }
+            failed = !(self.prepare_for_try() && self.read_at(lba, into));
+            if !failed {
+                set_failures(0);
+            }
+            !failed
+        };
+        let found = crate::iso::find_in_root_retrying(sector, read, keep_trying, names, out);
+        self.stop();
+        set_failures(0);
+        found
     }
 
     /// [`stop`](Self::stop), then wait until the drive has really stopped, with

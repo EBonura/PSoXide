@@ -10,12 +10,14 @@
 //!
 //! # What it does
 //!
-//! - **PIO, one sector per interrupt.** The sector is popped from the data
-//!   FIFO by the CPU. Chopped CD DMA (channel 3) is unreliable on a console;
-//!   the PIO path is the one that has loaded byte-perfect streams there. The
-//!   price is CPU time while a read runs (about 1.3 ms per sector more than a
-//!   working DMA is the figure on record), so read in bursts when there is
-//!   work, not continuously.
+//! - **One sector per interrupt, by DMA where the bus allows.** The handler takes each sector
+//!   out of the data FIFO with `psx_io::cd::Cd::fetch_sector`: DMA channel 3 in one unchopped
+//!   piece when the whole sector goes to main RAM and nothing but a drawing list or a sound
+//!   upload runs beside it, the CPU byte loop otherwise. On the console (hardware test 3.2, `0x1C60` to `0x1C67`) that is
+//!   1,572 x 8 clocks a sector against 3,405 x 8, all sectors correct both ways. Chopped CD DMA
+//!   is never used: it can latch busy for good on a console. A DMA transfer that never finishes
+//!   fails the sector like a FIFO that never filled and switches DMA off for the program
+//!   (`psx_io::cd::fetch::set_sector_dma` turns it off by hand).
 //! - **Seek first.** Every transfer is Setloc, SeekL, Setmode (double speed),
 //!   ReadN: the bracket the BIOS uses. A bare Setloc plus ReadN starts
 //!   delivering while the mechanism is still settling and corrupts a long
@@ -35,6 +37,16 @@
 //! - **A watchdog.** [`Config::timeout_vblanks`] ends a transfer with no progress as
 //!   [`FailureKind::Watchdog`], and [`IrqMaskPolicy::OnlyWhileBusy`] keeps the CD source
 //!   closed between requests so the polled reader and the handler never share the controller.
+//! - **Lost answers, found fast.** An answer the controller holds but whose interrupt never
+//!   reached the CPU is handled from the foreground after [`LOST_INTERRUPT_VBLANKS`]; an answer
+//!   the drive always gives at once (an acknowledge, a Pause's completion) that has not come
+//!   after [`ANSWER_VBLANKS`] restarts the transfer from a Pause. Both are counted
+//!   ([`StreamStats::lost_interrupts`], [`StreamStats::lost_answers`]). Before, a Pause whose
+//!   answer was lost after a request's last sector held every request queued behind it for the
+//!   whole watchdog and counted nothing, which fits the waits of over four seconds in hardware
+//!   test 3.2 (records `0x1A9B`, `0x1A92`) that ended well with no failure or resume counted.
+//!   [`Engine::service`] is the clock: call it (or `state`, `status`, the console's `is_idle`)
+//!   while a read is in flight.
 //! - **A small priority queue.** [`QUEUE_DEPTH`] requests wait behind the
 //!   active one, most urgent [`Priority`] first.
 //! - **Contiguous chaining.** A queued request that starts at the sector
@@ -73,6 +85,36 @@
 //!     // done.outcome, done.received
 //! }
 //! ```
+//!
+//! # Queue the next piece before this one ends
+//!
+//! The cheapest way to read several pieces is to have the next request queued while the one
+//! before it still runs. On the console (hardware test 3.2) a queued request that starts at the
+//! sector after the active one's last followed 12 of 12 times with no new seek, 102 to 104
+//! scanlines after it (`0x1A90`, `0x1A91`); 48 sectors in queued requests of 1, 2, 4 or 8 took
+//! 4,883, 4,784, 4,570 and 4,169 lines. Asked one by one, waiting for each to finish before
+//! submitting the next, every request paid a restart instead: 1,753, 2,157, 2,515 and 12,144
+//! lines a request (`0x1A9B`). So:
+//!
+//! - Submit every piece of a layout-ordered group up front (up to [`QUEUE_DEPTH`] behind the
+//!   active one), or keep two in flight and submit the next as each finishes, as Cortex
+//!   Ignition's staging ring does. Do not wait for [`RequestState::Finished`] before
+//!   submitting the next piece of the same run.
+//! - Keep calling [`service`] (or `state`, `is_idle`) once a frame while anything is queued:
+//!   it is what finds a lost answer (see above).
+//! - The single-transfer fronts ([`single`], [`lean`], [`counted`]) have no queue, so each of
+//!   their requests pays the restart. They suit a loader that decodes one piece while it lands
+//!   and then parks the head ([`Request::park`]) where the next one starts, which hides the
+//!   seek behind the decode; a loader that reads pieces back to back goes faster on the crate
+//!   root.
+//!
+//! Streamed music beside a room that loads (a 32 KB ring for one ear, ten seconds, console):
+//! one or two sectors a music request kept the ring at least 17,769 and 18,607 bytes full
+//! (`0x1AA1`, `0x1AA3`); four came within 2,780 bytes of running dry (`0x1AA5`); two music
+//! requests of two queued together ran dry for 894 lines (`0x1AA7`), which the emulator did not
+//! show. Ask for one or two music sectors at a time, one request queued. A music request with a
+//! more urgent [`Priority`] than the room's is taken before the room's queued pieces (the
+//! queue's order); whether that keeps the ring fuller on a console has not been measured.
 //!
 //! # One transfer at a time
 //!
@@ -172,6 +214,7 @@ pub use console::*;
 #[cfg(any(target_arch = "mips", doc))]
 pub mod drain;
 pub mod prefetch;
+pub mod required;
 
 pub use engine::*;
 pub use hw::CdHw;

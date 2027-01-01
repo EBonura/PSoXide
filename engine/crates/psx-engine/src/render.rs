@@ -9,6 +9,9 @@
 use psx_gpu::prim::{QuadTexturedGouraud, TriTexturedGouraud};
 use psx_math::int32::InvariantDivisor31;
 
+mod copy;
+pub use copy::copy_packet_words;
+
 /// GPU primitive packet that can be inserted into an ordering table; the
 /// SDK trait, re-exported where engine code has always found it.
 pub use psx_gpu::prim::GpuPacket;
@@ -1019,6 +1022,35 @@ impl<'a> PrimitivePacketArena<'a> {
         }
     }
 
+    /// The next free slot, counted as a packet, or `None` when the storage is used up.
+    ///
+    /// Runs once per packet. The fence never lies past the storage, so one test covers both, and
+    /// every field is read before the first is written: a console holds a load right behind a
+    /// store for up to five clocks (hardware test 3.2).
+    #[inline(always)]
+    fn take_slot(&mut self) -> Option<*mut PrimitivePacketSlot> {
+        if self.used_slots >= self.fence_at && !self.is_open_past_fence() {
+            return None;
+        }
+        let (slot, step) = (self.cursor, self.step);
+        let (used_slots, packet_count) = (self.used_slots + 1, self.packet_count + 1);
+        self.cursor = slot.wrapping_offset(step);
+        self.used_slots = used_slots;
+        self.packet_count = packet_count;
+        Some(slot)
+    }
+
+    /// Whether the storage has a slot left once the fence has run.
+    #[cold]
+    #[inline(never)]
+    fn is_open_past_fence(&mut self) -> bool {
+        if self.used_slots >= self.storage.len() {
+            return false;
+        }
+        self.fence();
+        true
+    }
+
     /// Storage index of this frame's `logical`-th slot.
     #[inline(always)]
     fn slot_index(&self, logical: usize) -> usize {
@@ -1140,21 +1172,30 @@ impl<'a> PrimitivePacketArena<'a> {
         if core::mem::align_of::<T>() > core::mem::align_of::<PrimitivePacketSlot>() {
             return None;
         }
-        if self.used_slots >= self.storage.len() {
-            return None;
-        }
-        self.claim(1);
-        let ptr = self.cursor.cast::<T>();
-        self.cursor = self.cursor.wrapping_offset(self.step);
-        // SAFETY: `claim` and the checks above put `ptr` on an unused slot of
+        let ptr = self.take_slot()?.cast::<T>();
+        // SAFETY: `take_slot` and the checks above put `ptr` on an unused slot of
         // `storage`, borrowed for `'a`, with room and alignment for `T`.
         // The cursor never returns to a slot during `'a`, so no safe method
         // hands this slot out again; the unsafe `mutate_typed_slots` and
         // `reuse_packet` leave that to their callers.
         unsafe {
-            ptr.write(prim);
-            self.used_slots += 1;
-            self.packet_count += 1;
+            // Move the by-value argument exactly once. Its temporary
+            // cannot alias this fresh slot. Preserve ptr.write for
+            // unaligned types, including byte arrays of the same size.
+            if cfg!(target_arch = "mips")
+                && core::mem::align_of::<T>() == 4
+                && matches!(size, 44 | 56)
+            {
+                let src = core::ptr::addr_of!(prim).cast();
+                if size == 44 {
+                    copy_packet_words::<11>(ptr.cast(), src);
+                } else {
+                    copy_packet_words::<14>(ptr.cast(), src);
+                }
+                core::mem::forget(prim);
+            } else {
+                ptr.write(prim);
+            }
             Some(&mut *ptr)
         }
     }
@@ -1177,14 +1218,7 @@ impl<'a> PrimitivePacketArena<'a> {
         if core::mem::align_of::<T>() > core::mem::align_of::<PrimitivePacketSlot>() {
             return None;
         }
-        if self.used_slots >= self.storage.len() {
-            return None;
-        }
-        self.claim(1);
-        let ptr = self.cursor.cast::<T>();
-        self.cursor = self.cursor.wrapping_offset(self.step);
-        self.used_slots += 1;
-        self.packet_count += 1;
+        let ptr = self.take_slot()?.cast::<T>();
         Some(unsafe { &mut *ptr })
     }
 }

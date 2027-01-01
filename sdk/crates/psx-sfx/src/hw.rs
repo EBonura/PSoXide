@@ -26,6 +26,14 @@ use crate::Sample;
 /// hw.key_off(0b101); // accepted and ignored
 /// ```
 pub trait Hw {
+    /// Request identical output channels at the source, before a sequencer
+    /// applies its pan law. The default keeps the original stereo path.
+    /// Drivers must still handle already panned samples in `set_volume`.
+    #[inline]
+    fn mono_output(&self) -> bool {
+        false
+    }
+
     /// Point `voice` at `sample` without starting it. `looped` selects the
     /// hardware-loop setup; a one-shot also gets its repeat address written so
     /// it parks on silence. `pitch_q12` is a multiplier of the cooked rate
@@ -129,12 +137,19 @@ pub enum Event {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Recorder<const CAP: usize> {
+    mono: bool,
     events: [Event; CAP],
     len: usize,
     dropped: u32,
 }
 
 impl<const CAP: usize> Recorder<CAP> {
+    /// Select the output requested of the source. Events retain the exact
+    /// levels received from the caller so a bad downmix remains visible.
+    pub fn set_mono_output(&mut self, mono: bool) {
+        self.mono = mono;
+    }
+
     /// An empty recorder.
     ///
     /// ```
@@ -146,6 +161,7 @@ impl<const CAP: usize> Recorder<CAP> {
             events: [Event::KeyOn(0); CAP],
             len: 0,
             dropped: 0,
+            mono: false,
         }
     }
 
@@ -256,6 +272,10 @@ impl<const CAP: usize> Default for Recorder<CAP> {
 }
 
 impl<const CAP: usize> Hw for Recorder<CAP> {
+    fn mono_output(&self) -> bool {
+        self.mono
+    }
+
     fn configure(&mut self, voice: u8, sample: &Sample, looped: bool, pitch_q12: u16) {
         self.push(Event::Configure {
             voice,

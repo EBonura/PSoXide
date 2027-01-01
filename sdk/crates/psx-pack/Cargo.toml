@@ -14,6 +14,12 @@ description  = "Guest-side WORLD.PAK (PSOXWPAK) parsing, in-place HLZC/LZ4 chunk
 psx-io = { workspace = true }
 psx-math = { workspace = true }
 
+[features]
+# The LZ4 encoder for the tools that write packs (module `lz4hc`). Host only: it allocates. A game
+# turns it on in its cooks and its build script, never in the program (Cargo keeps the features of
+# build dependencies apart).
+lz4hc = []
+
 [dev-dependencies]
 # Host tests round-trip against the REAL producers: psx-iso is the pack
 # writer mkisopsx uses, lz4_flex is the compressor behind

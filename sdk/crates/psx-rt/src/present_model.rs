@@ -509,12 +509,23 @@ fn one_event_at_every_boundary() {
     }
 }
 
+// Native tests exhaust the Cartesian product. Under Miri exercise every
+// boundary, including collisions and both orderings one step apart, without
+// interpreting a full simulated frame sequence quadratically many times.
+fn second_boundaries(first: usize, n: usize) -> core::ops::Range<usize> {
+    if cfg!(miri) {
+        first.saturating_sub(1)..n.min(first + 2)
+    } else {
+        0..n
+    }
+}
+
 #[test]
 fn two_vblanks_at_every_pair_of_boundaries() {
     for frames in SCENARIOS {
         let n = boundaries(frames, 2) + 8;
         for first in 0..n {
-            for second in first..n {
+            for second in second_boundaries(first, n).filter(|&at| at >= first) {
                 let m = run(
                     frames,
                     2,
@@ -538,7 +549,7 @@ fn a_vblank_and_the_gpu_at_every_pair_of_boundaries() {
     for frames in SCENARIOS {
         let n = boundaries(frames, 1) + 8;
         for first in 0..n {
-            for second in 0..n {
+            for second in second_boundaries(first, n) {
                 for gpu in [Event::WalkEnd, Event::DrawEnd, Event::GpuIdle] {
                     let m = run(frames, 1, &[(first, Event::VBlank), (second, gpu)]);
                     check(

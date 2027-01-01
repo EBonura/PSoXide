@@ -36,7 +36,8 @@ sums frame sizes (every `addiu sp,sp,-N`; a tail call counts as a call) down
 the deepest path, and fails when the total exceeds the region minus psx-rt's
 20-byte overhead. It also fails on what it cannot bound: recursion, calls
 through a register, register jumps it cannot prove are a switch, and $sp
-adjusted any other way.
+adjusted any other way. An entry that stores to bytes 8 to 15 above its frame
+fails too: the switch keeps the caller's $sp and $ra there.
 
     stack-guard game.exe game.map
     stack-guard game.exe game.map --root REGEX --budget BYTES
@@ -557,6 +558,32 @@ impl<'a> Walker<'a> {
     }
 }
 
+/// The first store of a scratchpad stack's entry into the two words above its frame where
+/// `__psx_rt_call_on_stack` keeps the caller's `$sp` and `$ra`: the home slots of a third and a
+/// fourth argument, which an entry doesn't have. `stack_entry_fn` is a jump to the entry proper.
+fn saved_registers_overwritten(image: &GuardImage, entry: i64) -> Option<i64> {
+    let listing = &image.listing;
+    let mut at = entry;
+    if listing.op(at) == "j" {
+        at = trailing_hex(listing.args(at))?;
+    }
+    let (start, end, _) = image.map.function(at)?;
+    let code = || (start..end).step_by(4);
+    let frame: i64 = code()
+        .filter(|&pc| listing.op(pc) == "addiu")
+        .filter_map(|pc| sp_adjust(&squeeze(listing.args(pc))))
+        .map(|n| 0.max(-n))
+        .sum();
+    code().find(|&pc| {
+        matches!(listing.op(pc), "sw" | "sh" | "sb" | "swl" | "swr")
+            && squeeze(listing.args(pc))
+                .split_once(',')
+                .and_then(|(_, place)| place.strip_suffix("(sp)"))
+                .and_then(|offset| offset.parse::<i64>().ok())
+                .is_some_and(|offset| (frame + 8..frame + 16).contains(&offset))
+    })
+}
+
 /// Every function whose symbol matches one of `named`.
 fn matching_functions(image: &GuardImage, named: &[Regex]) -> Vec<i64> {
     image
@@ -872,6 +899,16 @@ pub fn check_everything(
                 continue;
             }
         };
+        // A `--root` switch is the game's own and keeps its registers where it likes.
+        if let Some(at) = region.and_then(|_| saved_registers_overwritten(&image, address)) {
+            let _ = writeln!(
+                out,
+                "FAIL {}: the store at {at:08x} lands on the $sp and $ra the stack switch saved",
+                short(&name)
+            );
+            failures += 1;
+            continue;
+        }
         let verdict = if total <= limit { "ok  " } else { "FAIL" };
         let _ = writeln!(
             out,

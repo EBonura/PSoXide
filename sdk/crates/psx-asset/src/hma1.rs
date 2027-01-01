@@ -456,7 +456,9 @@ fn packed_end(keys: usize, segments: usize, stride: u32) -> usize {
 }
 
 /// Walk every clip exactly as `decode_with` does and check each read against
-/// `d`, for every playback position at once.
+/// `d`, for every playback position at once. Runs once per loaded model, so it is built for
+/// size.
+#[cfg_attr(target_arch = "mips", optimize(size))]
 fn tracks_fit(d: &[u8], n_bones: usize, n_clips: usize, clips_off: usize) -> bool {
     let len = d.len();
     let u16_at = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as usize;

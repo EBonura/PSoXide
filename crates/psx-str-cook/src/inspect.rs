@@ -8,7 +8,7 @@
 use psx_audio_cook::xa;
 use psx_fmv::bitstream::{decode_frame, Header};
 use psx_fmv::stream::{Chunk, FrameAssembler, CHUNK_PAYLOAD_BYTES, MAX_CHUNKS};
-use psx_hw::cd::xa::SUBMODE_AUDIO;
+use psx_hw::cd::xa::{SUBMODE_AUDIO, SUBMODE_FORM2};
 
 use crate::model::decode_rgb;
 use crate::sector::RECORD_BYTES;
@@ -106,6 +106,101 @@ pub fn layout(raw: &[u8]) -> Result<Layout, String> {
         });
     }
     out.dropped = asm.dropped;
+    Ok(out)
+}
+
+/// What a player has to know of a movie before it starts, and what the cook of one logs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Movie {
+    /// Frames, numbered from 1 without a gap.
+    pub frames: u32,
+    /// Picture width, the same in every frame.
+    pub width: u16,
+    /// Picture height, the same in every frame.
+    pub height: u16,
+    /// Most sectors one frame spans.
+    pub max_chunks: u16,
+    /// Most run-length words one frame decodes to.
+    pub rle_words: usize,
+    /// File and channel of the sound, `None` for a movie without any.
+    pub xa: Option<(u8, u8)>,
+    /// Sectors with a video chunk.
+    pub video_sectors: u32,
+    /// Sectors with sound.
+    pub audio_sectors: u32,
+    /// Sectors with neither.
+    pub other_sectors: u32,
+    /// Frames of bitstream version 0, 1, 2 and 3 or later.
+    pub versions: [u32; 4],
+}
+
+/// Decodes every frame of `raw` (2336-byte records) with the player's own parsers and returns what
+/// the player sizes its buffers by, or the first reason it could not show the movie: a sector in
+/// the wrong form, sound on two channels, a missing sector or frame, a picture that changes size
+/// or is not whole macroblocks, a bitstream the decoder refuses. A cook calls it on the stream it
+/// is about to ship, so that a bad movie fails the build and not the console.
+///
+/// # Errors
+///
+/// The stream is not whole records, holds no frame, or breaks one of the rules above.
+pub fn movie(raw: &[u8]) -> Result<Movie, String> {
+    let layout = layout(raw)?;
+    let mut out = Movie {
+        audio_sectors: layout.audio.len() as u32,
+        other_sectors: layout.other as u32,
+        ..Movie::default()
+    };
+    for (i, record) in raw.chunks_exact(RECORD_BYTES).enumerate() {
+        let form2 = record[2] & SUBMODE_FORM2 != 0;
+        if record[2] & SUBMODE_AUDIO != 0 {
+            if !form2 {
+                return Err(format!("sector {i}: an audio sector outside Form 2"));
+            }
+            let at = (record[0], record[1]);
+            if let Some(xa) = out.xa.filter(|xa| *xa != at) {
+                return Err(format!("sector {i}: audio from {at:?}, earlier {xa:?}"));
+            }
+            out.xa = Some(at);
+        } else if Chunk::parse(&record[8..8 + 2048]).is_some() {
+            if form2 {
+                return Err(format!("sector {i}: a video sector in Form 2"));
+            }
+            out.video_sectors += 1;
+        }
+    }
+    if layout.dropped != 0 {
+        return Err(format!("{} frames have sectors missing", layout.dropped));
+    }
+    for frame in &layout.frames {
+        if frame.number != out.frames + 1 {
+            return Err(format!(
+                "sector {}: frame {} follows frame {}",
+                frame.sectors.1, frame.number, out.frames
+            ));
+        }
+        let (width, height) = frame.size_px;
+        if out.frames == 0 {
+            (out.width, out.height) = (width, height);
+        } else if (width, height) != (out.width, out.height) {
+            return Err(format!(
+                "frame {}: {width}x{height}, earlier frames {}x{}",
+                frame.number, out.width, out.height
+            ));
+        }
+        out.frames = frame.number;
+        out.max_chunks = out.max_chunks.max(frame.chunks);
+        out.rle_words = out.rle_words.max(frame.rle_words);
+        let header = Header::parse(&frame.bitstream)
+            .map_err(|e| format!("frame {}: {e:?}", frame.number))?;
+        out.versions[usize::from(header.version).min(3)] += 1;
+    }
+    if out.frames == 0 || !out.width.is_multiple_of(16) || !out.height.is_multiple_of(16) {
+        return Err(format!(
+            "{} frames of {}x{} is not a movie the player shows",
+            out.frames, out.width, out.height
+        ));
+    }
     Ok(out)
 }
 

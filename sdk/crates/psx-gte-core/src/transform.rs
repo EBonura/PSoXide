@@ -46,15 +46,34 @@ impl Mat3I16 {
     /// output stays in 1.3.12. Saturates each cell to `i16` range --
     /// rotation compositions stay well within, but callers doing
     /// scale-by-100 before compose should watch for truncation.
+    ///
+    /// Three products can pass the `i32` limits, so each is split at bit 12 and the halves are added
+    /// apart: exact for any cells, with no check of them first.
+    ///
+    /// Never inlined: a program holds one copy, and the call is little beside 27 products.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     pub fn mul(&self, other: &Self) -> Self {
-        let mut out = [[0i16; 3]; 3];
+        // The three columns are written out and the rows are a loop: a third of the code of nine
+        // cells written out. Each cell goes straight to the result, which saves a copy at the end.
+        let mut out = Self::ZERO;
         for i in 0..3 {
-            for j in 0..3 {
-                let column = [other.m[0][j], other.m[1][j], other.m[2][j]];
-                out[i][j] = clamp_i32_to_i16(dot_q12_i16(self.m[i], column));
-            }
+            let row = &self.m[i];
+            out.m[i][0] = other.cell(row, 0);
+            out.m[i][1] = other.cell(row, 1);
+            out.m[i][2] = other.cell(row, 2);
         }
-        Self { m: out }
+        out
+    }
+
+    /// One cell of [`mul`](Self::mul): `row` of the left matrix by column `j` of this one.
+    #[inline(always)]
+    fn cell(&self, row: &[i16; 3], j: usize) -> i16 {
+        let a = i32::from(row[0]) * i32::from(self.m[0][j]);
+        let b = i32::from(row[1]) * i32::from(self.m[1][j]);
+        let c = i32::from(row[2]) * i32::from(self.m[2][j]);
+        let carry = ((a & 0xfff) + (b & 0xfff) + (c & 0xfff)) >> 12;
+        clamp_i32_to_i16((a >> 12) + (b >> 12) + (c >> 12) + carry)
     }
 
     /// Compose X, then Y, then Z rotations using the PS1 matrix convention.
@@ -210,6 +229,44 @@ fn clamp_i32_to_i16(value: i32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The product with saturating sums, which [`Mat3I16::mul`] must equal for any cells.
+    fn mul_saturating(a: &Mat3I16, b: &Mat3I16) -> Mat3I16 {
+        let mut out = Mat3I16::ZERO;
+        for i in 0..3 {
+            for j in 0..3 {
+                let column = [b.m[0][j], b.m[1][j], b.m[2][j]];
+                out.m[i][j] = clamp_i32_to_i16(dot_q12_i16(a.m[i], column));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn product_equals_the_saturating_product() {
+        let mut seed = 0x1357_9bdfu32;
+        let mut cell = |span: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as i32 % (2 * span) - span) as i16
+        };
+        for round in 0..200_000 {
+            // Rotation-sized cells, the +-16384 edge, and cells that need the saturating adds.
+            let span = [4097, 16385, 32768][round % 3];
+            let mut a = Mat3I16::ZERO;
+            let mut b = Mat3I16::ZERO;
+            for i in 0..9 {
+                a.m[i / 3][i % 3] = cell(span);
+                b.m[i / 3][i % 3] = cell(span);
+            }
+            assert_eq!(a.mul(&b), mul_saturating(&a, &b), "round {round}");
+        }
+        for a in [i16::MIN, -16385, -16384, 16384, 16385, i16::MAX] {
+            for b in [i16::MIN, -16385, -16384, 16384, 16385, i16::MAX] {
+                let (a, b) = (Mat3I16 { m: [[a; 3]; 3] }, Mat3I16 { m: [[b; 3]; 3] });
+                assert_eq!(a.mul(&b), mul_saturating(&a, &b));
+            }
+        }
+    }
 
     #[test]
     fn interpolated_rotations_preserve_full_angle_resolution() {

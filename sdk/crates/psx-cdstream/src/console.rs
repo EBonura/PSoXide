@@ -45,11 +45,12 @@ const FIFO_POLLS: u32 = 256;
 /// every other handler.
 ///
 /// The deepest call measured used 248 bytes (a Half-Life run of five weapon
-/// switches in the emulator, every sector popped by the handler), and the
+/// switches in the emulator, every sector popped by the handler, before sectors
+/// were fetched by DMA; `hello-cdstream` with the DMA fetch used 204), and the
 /// dispatcher's saved context takes 112 more. A program that sets a smaller
 /// `PSX_DISPATCH_STACK_BYTES` proves its handlers fit with `stack-guard`
-/// (`stack-guard EXE MAP`; the counted, lean and single handlers use 80 to 88
-/// bytes of frames, the full engine's recursion cannot be bounded statically).
+/// (`stack-guard EXE MAP`; in their examples the counted and lean handlers use
+/// 96 bytes of frames and the single one 168, the full engine's recursion cannot be bounded statically).
 pub const HANDLER_STACK_BYTES: usize = psx_rt::dispatch::STACK_BYTES;
 
 // -------------------------------------------------------------------- drive
@@ -113,6 +114,10 @@ impl<const SINGLE: bool, const LEAN: bool, const COUNT: bool> CdHw for Mmio<SING
         token().irq_flag_value()
     }
 
+    fn interrupt_pending(&mut self) -> bool {
+        irq::pending() & CD_BIT != 0
+    }
+
     fn error_response(&mut self) -> (u8, u8) {
         let mut cd = token();
         let status = cd.read_response_byte();
@@ -156,22 +161,9 @@ impl<const SINGLE: bool, const LEAN: bool, const COUNT: bool> CdHw for Mmio<SING
         if !ready {
             return false;
         }
-        for word in 0..crate::SECTOR_WORDS as usize {
-            let b0 = u32::from(cd.read_data_byte());
-            let b1 = u32::from(cd.read_data_byte());
-            let b2 = u32::from(cd.read_data_byte());
-            let b3 = u32::from(cd.read_data_byte());
-            if word < store_words {
-                // SAFETY: the caller guarantees `destination` is valid for
-                // `store_words` word writes (`CdHw::pop_sector`'s contract).
-                unsafe {
-                    destination
-                        .add(word)
-                        .write_volatile(b0 | b1 << 8 | b2 << 16 | b3 << 24);
-                }
-            }
-        }
-        true
+        // SAFETY: the caller guarantees `destination` is valid for `store_words` word writes
+        // (`CdHw::pop_sector`'s contract).
+        unsafe { cd.fetch_sector(destination, store_words) }
     }
 
     fn set_source_enabled(&mut self, enabled: bool) {
@@ -282,7 +274,7 @@ trait Transport: Sized + 'static {
     fn begin(&mut self, config: Config);
     fn detach(&mut self) -> bool;
     fn cancel_all(&mut self);
-    fn quiet(&self) -> bool;
+    fn quiet(&mut self) -> bool;
     fn owner(&self) -> Owner;
 }
 
@@ -328,7 +320,8 @@ macro_rules! transport {
                 Engine::cancel_all(self);
             }
             #[inline(always)]
-            fn quiet(&self) -> bool {
+            fn quiet(&mut self) -> bool {
+                self.service();
                 self.is_idle() && self.queued_count() == 0
             }
             #[inline(always)]
@@ -389,6 +382,9 @@ pub static mut PSX_CD_STATS: StreamStats = StreamStats {
     chained: 0,
     resumed: 0,
     rejected: 0,
+    lost_interrupts: 0,
+    lost_answers: 0,
+    watchdogs: 0,
 };
 
 /// The last 128 controller events (feature `trace`):
@@ -682,8 +678,13 @@ pub fn service() {
 }
 
 /// Whether the drive is stopped and no read holds it.
+/// Runs [`service`](crate::Engine::service) first, so a wait loop on it also recovers a lost
+/// answer and ends a stalled transfer.
 pub fn is_idle() -> bool {
-    with_engine(|engine| engine.is_idle())
+    with_engine(|engine| {
+        engine.service();
+        engine.is_idle()
+    })
 }
 
 /// Reads waiting behind the active one.
@@ -895,7 +896,10 @@ pub mod single {
     /// Whether the drive is stopped and no read holds it.
     #[must_use]
     pub fn is_idle() -> bool {
-        with_engine(|engine| engine.is_idle())
+        with_engine(|engine| {
+            engine.service();
+            engine.is_idle()
+        })
     }
 
     /// Who may program the controller.
@@ -1009,7 +1013,10 @@ macro_rules! lean_front {
         #[must_use]
         #[optimize(size)]
         pub fn is_idle() -> bool {
-            with_engine(|engine| engine.is_idle())
+            with_engine(|engine| {
+                engine.service();
+                engine.is_idle()
+            })
         }
     };
 }
@@ -1050,6 +1057,14 @@ pub mod lean {
 pub mod counted {
     use super::Counted;
     lean_front!(Counted);
+
+    /// Read at double speed or not, from the next transfer on. See
+    /// [`Engine::set_double_speed`](crate::Engine::set_double_speed).
+    #[inline(never)]
+    #[optimize(size)]
+    pub fn set_double_speed(on: bool) {
+        with_engine(|engine| engine.set_double_speed(on));
+    }
 
     /// Requests accepted so far, parks included (a refused submit is not counted), wrapping at
     /// 2^32; see [`submissions`](fn@crate::submissions). One volatile load, no masking: a head

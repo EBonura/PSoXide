@@ -70,6 +70,17 @@ image. `--items` prints every placed input section as `kind size crate name`, la
 diffing two links. `--floor` takes a byte count or a file whose first number on its first
 non-comment line is the floor, prints the margin and exits 1 when the link is under it.
 
+Every `psoxide-pgo apply` build (so every SDK example and every game built through it) ends with
+one line from `psoxide_size::ram::summary`, read from the map it just linked:
+
+```
+psoxide-pgo: size: code 16556 B, data 1672 B, bss 4072 B, stack reserve 32768 B, heap left 1976288 B (94.2% of 2 MB)
+```
+
+Overlay buffers and a module pool appear when the link has them, and a link over the budget says
+`OVER the RAM budget by N B`. How much of the stack and the pools a run used is the program's
+own report (`psx_rt::watch`, feature `mem-watch`).
+
 ### Machine-readable RAM report
 
 Run `psoxide-size ram game.map --json` to read a single schema 1 JSON object even

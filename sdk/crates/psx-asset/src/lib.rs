@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#![cfg_attr(target_arch = "mips", feature(asm_experimental_arch))]
+#![cfg_attr(
+    target_arch = "mips",
+    feature(asm_experimental_arch, optimize_attribute)
+)]
 //! Runtime parsers for PSoXide cooked-asset blobs.
 //!
 //! Pairs with `editor/crates/psxed`, the host-side tool that

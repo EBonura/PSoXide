@@ -444,6 +444,49 @@ fn play(code: &mut Vec<u8>, voices: u32, updates: usize) -> (Recorder<512>, Vec<
     (hw, at)
 }
 
+/// A channel selects a (note, velocity) pair by pointer, then writes both
+/// bytes into the layer before starting it. Changing the pointer after B4
+/// must not change the table. B6 indexes relative to its base with a signed byte.
+fn table_note(pointer: u16, first: i8, second: i8) -> Vec<u8> {
+    let mut seq = SEQ_HEAD.to_vec();
+    seq.extend_from_slice(&[0xfd, 0x7f, 0xff]);
+    let mut chan = vec![
+        0xc4, 0xc1, 0, 0xdf, 127, 0xdd, 64, // instrument, volume and pan
+        0xce, 0, 0, 0xb4, 0xce, 0, 0, // take a snapshot of the pointer
+    ];
+    chan[8..10].copy_from_slice(&pointer.to_be_bytes());
+    let layer_at = (seq.len() + chan.len() + 2 * 7 + 6) as u16;
+    for (index, dst) in [(first, layer_at), (second, layer_at + 2)] {
+        chan.extend_from_slice(&[0xcc, index as u8, 0xb6, 0xc7, 0]);
+        chan.extend_from_slice(&dst.to_be_bytes());
+    }
+    chan.extend_from_slice(&[0x88, 0xdd, 0xdd, 0xfd, 0x7f, 0xff]);
+    song(&layout(&seq, &chan, &[0, 0x30, 0, 0, 0xff, 0x1b, 93]))
+}
+
+#[test]
+fn channel_pointer_table_supplies_note_and_velocity() {
+    let mut reference =
+        song_with_channel(&[0xc1, 0, 0xdf, 127, 0xdd, 64], &[0x1b, 0x30, 93, 0, 0xff]);
+    let (expected, _) = play(&mut reference, 15, 10);
+    let start = (SEQ_HEAD.len() + 3 + 14 + 2 * 7 + 6 + 5) as u16;
+    for (pointer, a, b) in [(start, 0, 1), (start + 1, -1, 0)] {
+        let (played, starts) = play(&mut table_note(pointer, a, b), 15, 10);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(pitches(&played), pitches(&expected));
+        assert_eq!(volumes(&played), volumes(&expected));
+        assert!(volumes(&played).iter().any(|&(l, r)| l > 0 && r > 0));
+    }
+}
+
+#[test]
+fn missing_channel_table_bytes_read_as_zero() {
+    for (pointer, index) in [(0, -1), (u16::MAX, 1)] {
+        let (hw, _) = play(&mut table_note(pointer, index, index), 15, 10);
+        assert!(volumes(&hw).iter().all(|&(l, r)| l == 0 && r == 0));
+    }
+}
+
 #[test]
 fn channel_volume_is_squared() {
     // Full volume against half volume: the original squares the channel
@@ -782,4 +825,64 @@ fn a_dynamic_call_runs_the_script_the_table_names() {
         hw.events()
     );
     assert_eq!(pitches(&hw)[0], 2048, "entry 2 is the octave-down layer");
+}
+
+#[test]
+fn mono_ignores_pan_and_returns_to_stereo_without_restarting_the_voice() {
+    let bank = test_bank();
+    let mut expected = None;
+    for pan in 0..=127 {
+        let mut song = song_with_channel(
+            &[0xc1, 0, 0xdf, 127, 0xdd, pan],
+            &[0x27, 0x30, 127, 0x00, 0xff],
+        );
+        let mut seq: Sequencer<'_, 1, 4> = Sequencer::new(0b1111);
+        let mut hw = Recorder::<512>::new();
+        seq.set_bank(Bank::parse(&bank).unwrap(), 0x1000);
+        seq.start(0, &mut song).unwrap();
+        hw.set_mono_output(true);
+        let at = run(&mut seq, &mut hw, 20);
+        assert_eq!(at.len(), 1);
+        let levels = volumes(&hw);
+        assert!(levels.iter().all(|&(l, r)| l == r));
+        let mono = levels.last().unwrap().0;
+        assert!(mono > 0);
+        assert_eq!(*expected.get_or_insert(mono), mono);
+        hw.set_mono_output(false);
+        assert!(run(&mut seq, &mut hw, 3).is_empty());
+        if pan == 0 || pan == 127 {
+            let &(l, r) = volumes(&hw).last().unwrap();
+            assert_eq!(l.min(r), 0);
+            assert!((i32::from(l.max(r)) * 707 / 1000 - i32::from(mono)).abs() <= 2);
+        }
+        assert_eq!(hw.dropped(), 0);
+    }
+}
+
+#[test]
+fn a_reused_voice_restarts_the_layer_glide() {
+    let layer = [
+        0xc4, // legato
+        0xc7, 3, 0x33, 96, // repeated portamento over one octave
+        0x27, 0x18, 100, 0, 0x27, 0x18, 100, 0, 0xff,
+    ];
+    let mut code = song_with_channel(&[0xc1, 0, 0xdf, 127], &layer);
+    let (hw, keys) = play(&mut code, 0b1111, 100);
+    assert_eq!(keys.len(), 1);
+    let p = pitches(&hw);
+    let next = p.iter().skip(1).position(|&v| v == p[0]).unwrap() + 1;
+    assert!(next > 4);
+    assert_eq!(&p[..4], &p[next..next + 4]);
+}
+
+#[test]
+fn every_signed_layer_bend_uses_the_authored_two_semitone_curve() {
+    for value in 0..=u8::MAX {
+        let layer = [0xce, value, 0x27, 0x30, 127, 0, 0xff];
+        let mut code = song_with_channel(&[0xc1, 0, 0xdf, 127], &layer);
+        let (hw, _) = play(&mut code, 0b1111, 10);
+        let index = (i16::from(value as i8) + 128) as usize;
+        let expected = tables::BEND_TWO_SEMITONES_Q16[index] >> 4;
+        assert_eq!(u32::from(pitches(&hw)[0]), expected, "bend {value}");
+    }
 }

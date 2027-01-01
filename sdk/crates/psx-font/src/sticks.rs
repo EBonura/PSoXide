@@ -4,6 +4,7 @@ use super::buttons::Style;
 
 /// Stick to move. A click uses [super::buttons::Button] instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::exhaustive_enums)] // The two physical sticks are a closed pair.
 pub enum Stick {
     /// Left analogue stick.
     Left,

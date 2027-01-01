@@ -20,6 +20,8 @@
 //! Directory entry (128 bytes):
 //! `[0]` alloc state, `[4..8]` size LE, `[8..10]` next-block link LE,
 //! `[10..30]` NUL-terminated name, `[127]` XOR checksum of `[0..127)`.
+//! In a continuation entry this crate also writes the file's name at `[32..52]`, bytes the format
+//! leaves unused, so a block that a cut-off save left behind can be told from another game's.
 
 use crate::{
     Block, Card, Entry, Error, Result, SaveIcon, CONTAINER_LEN, CONTAINER_MAGIC, DATA_BLOCKS,
@@ -41,6 +43,8 @@ pub mod dir {
     pub const E_LINK: usize = 8;
     /// Offset of the NUL-terminated name.
     pub const E_NAME: usize = 10;
+    /// Offset of the owning file's name in a continuation entry this crate wrote.
+    pub const E_OWNER: usize = 32;
     /// Offset of the XOR checksum of bytes `0..127`.
     pub const E_CHK: usize = 127;
 
@@ -71,6 +75,7 @@ pub mod dir {
 
     /// XOR of a frame's first 127 bytes (the directory checksum).
     #[must_use]
+    #[optimize(size)]
     pub fn checksum(frame: &[u8; FRAME_SIZE]) -> u8 {
         frame[..E_CHK].iter().fold(0u8, |a, &b| a ^ b)
     }
@@ -87,6 +92,7 @@ pub mod dir {
     ///
     /// [`Error::NotFormatted`] when frame 0 does not start with `MC`, [`Error::Corrupt`] on a
     /// checksum mismatch that is not accepted, or what the device reports.
+    #[optimize(size)]
     pub fn read_into<B: Block>(
         dev: &mut B,
         options: DirOptions,
@@ -111,9 +117,10 @@ pub mod dir {
     /// already read. Only `wildcards` is consulted (`?` any one character, `*` the rest);
     /// checksums are [`read_into`]'s concern.
     #[must_use]
+    #[optimize(size)]
     pub fn find_in(dir: &Directory, name: &[u8], options: DirOptions) -> Option<usize> {
         (0..DATA_BLOCKS).find(|&i| {
-            dir[i][E_STATE] == ST_FIRST && entry_matches(name, &dir[i], options.wildcards)
+            dir[i][E_STATE] == ST_FIRST && entry_matches(name, &dir[i], E_NAME, options.wildcards)
         })
     }
 
@@ -126,6 +133,7 @@ pub mod dir {
     ///
     /// If `first` is not below fifteen.
     #[must_use]
+    #[optimize(size)]
     pub fn chain_in(dir: &Directory, first: usize) -> Chain {
         let (mut blocks, mut len, mut i) = ([0u8; DATA_BLOCKS], 0, first);
         while len < DATA_BLOCKS {
@@ -140,11 +148,17 @@ pub mod dir {
         Chain { blocks, len }
     }
 
-    /// Does `pattern` match the NUL-terminated name in `entry`: exactly, or with `wildcards`
+    /// Does `pattern` match the NUL-terminated name at `at` in `entry`: exactly, or with `wildcards`
     /// where `?` is any one character and `*` is the rest of the name (even an empty rest)?
     /// A name with no NUL in its twenty bytes is twenty long.
-    pub(super) fn entry_matches(pattern: &[u8], entry: &[u8; FRAME_SIZE], wildcards: bool) -> bool {
-        let name = &entry[E_NAME..E_NAME + MAX_NAME_LEN + 1];
+    #[optimize(size)]
+    pub(super) fn entry_matches(
+        pattern: &[u8],
+        entry: &[u8; FRAME_SIZE],
+        at: usize,
+        wildcards: bool,
+    ) -> bool {
+        let name = &entry[at..at + MAX_NAME_LEN + 1];
         let len = name.iter().position(|&b| b == 0).unwrap_or(MAX_NAME_LEN);
         let name = &name[..len];
         let mut i = 0;
@@ -215,9 +229,12 @@ impl DirOptions {
     }
 }
 
+#[cfg(test)]
+mod reference;
+
 use dir::{
-    checksum, is_free, E_CHK, E_LINK, E_NAME, E_SIZE, E_STATE, LINK_NONE, ST_FIRST, ST_FREE,
-    ST_LAST, ST_MIDDLE,
+    checksum, is_free, E_CHK, E_LINK, E_NAME, E_OWNER, E_SIZE, E_STATE, LINK_NONE, ST_FIRST,
+    ST_FREE, ST_LAST, ST_MIDDLE,
 };
 
 // Title (`SC`) header offsets within a file's first frame.
@@ -243,9 +260,6 @@ pub(crate) const fn blocks_for(total: usize) -> usize {
     }
 }
 
-fn write_u32(buf: &mut [u8], v: u32) {
-    buf[0..4].copy_from_slice(&v.to_le_bytes());
-}
 #[inline(always)]
 fn read_u32(buf: &[u8]) -> u32 {
     psx_math::le::read_u32_inline(buf, 0)
@@ -264,189 +278,501 @@ pub struct Chain {
     pub len: usize,
 }
 
-/// The directory entries of the files a write replaces, one bit per entry.
-struct Replaced {
-    first_entries: u16,
-    all_entries: u16,
-}
-
 // --------------------------------------------------------------------------
-// Sequential reader over a file's payload region (skips title+icon frames).
-// --------------------------------------------------------------------------
-
-struct DataCursor<'a> {
-    blocks: &'a [u8],
-    li: usize,  // index into `blocks`
-    fib: usize, // frame-in-block (starts at 2 for the first block)
-    off: usize, // byte within the current frame
-    frame: [u8; FRAME_SIZE],
-    loaded: bool,
-}
-
-impl<'a> DataCursor<'a> {
-    fn new(blocks: &'a [u8]) -> Self {
-        DataCursor {
-            blocks,
-            li: 0,
-            fib: 2, // skip title + icon frames of the first block
-            off: 0,
-            frame: [0; FRAME_SIZE],
-            loaded: false,
-        }
-    }
-
-    fn next_byte<B: Block>(&mut self, dev: &mut B) -> Result<u8> {
-        if self.li >= self.blocks.len() {
-            return Err(Error::Corrupt);
-        }
-        if !self.loaded {
-            let phys = self.blocks[self.li] as u16 * FRAMES_PER_BLOCK as u16 + self.fib as u16;
-            dev.read_frame(phys, &mut self.frame)?;
-            self.loaded = true;
-        }
-        let b = self.frame[self.off];
-        self.off += 1;
-        if self.off == FRAME_SIZE {
-            self.off = 0;
-            self.loaded = false;
-            self.fib += 1;
-            if self.fib == FRAMES_PER_BLOCK {
-                self.fib = 0;
-                self.li += 1;
-            }
-        }
-        Ok(b)
-    }
-
-    fn read_exact<B: Block>(&mut self, dev: &mut B, out: &mut [u8]) -> Result<()> {
-        for b in out.iter_mut() {
-            *b = self.next_byte(dev)?;
-        }
-        Ok(())
-    }
-}
-
-// --------------------------------------------------------------------------
-// Sequential writer over a file's payload region.
-// --------------------------------------------------------------------------
-
-struct DataWriter<'a> {
-    blocks: &'a [u8],
-    li: usize,
-    fib: usize,
-    off: usize,
-    frame: [u8; FRAME_SIZE],
-}
-
-impl<'a> DataWriter<'a> {
-    fn new(blocks: &'a [u8]) -> Self {
-        DataWriter {
-            blocks,
-            li: 0,
-            fib: 2,
-            off: 0,
-            frame: [0; FRAME_SIZE],
-        }
-    }
-
-    fn push<B: Block>(&mut self, dev: &mut B, byte: u8) -> Result<()> {
-        self.frame[self.off] = byte;
-        self.off += 1;
-        if self.off == FRAME_SIZE {
-            self.flush_frame(dev)?;
-        }
-        Ok(())
-    }
-
-    fn flush_frame<B: Block>(&mut self, dev: &mut B) -> Result<()> {
-        if self.li >= self.blocks.len() {
-            return Err(Error::NoSpace);
-        }
-        let phys = self.blocks[self.li] as u16 * FRAMES_PER_BLOCK as u16 + self.fib as u16;
-        dev.write_frame(phys, &self.frame)?;
-        self.off = 0;
-        self.frame = [0; FRAME_SIZE];
-        self.fib += 1;
-        if self.fib == FRAMES_PER_BLOCK {
-            self.fib = 0;
-            self.li += 1;
-        }
-        Ok(())
-    }
-
-    /// Flush a final partial frame (zero-padded).
-    fn finish<B: Block>(&mut self, dev: &mut B) -> Result<()> {
-        if self.off > 0 {
-            self.flush_frame(dev)?;
-        }
-        Ok(())
-    }
-}
-
-// --------------------------------------------------------------------------
-// Filesystem operations on Card.
+// The filesystem over one device.
 // --------------------------------------------------------------------------
 
 /// The directory size as a loop bound LLVM cannot see through. With the constant, every loop over
-/// the directory unrolled fifteen copies of `read_dir` and its 128-byte checksum.
+/// the directory unrolled fifteen copies of the entry read.
 #[inline(always)]
 fn block_count() -> usize {
     core::hint::black_box(DATA_BLOCKS)
 }
 
-impl<B: Block> Card<B> {
-    /// Read directory entry `index`, refusing one whose XOR checksum does not
-    /// match. Every operation walks these entries, so a flipped link or state
-    /// byte must stop it before it frees or reuses another save's blocks.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Corrupt`] on a checksum mismatch, or whatever the device reports.
+/// One operation in progress: the device, the one frame every step works on, the block chain of
+/// the file in hand and the position in it.
+///
+/// It calls its device directly, so a program links one copy for each card type it uses. A copy
+/// shared through function pointers is smaller for a program with two types, but the stack guard
+/// refuses a call through a register, and a trait object's table would sit in resident data and
+/// point into an overlay that is not loaded. The entry points are never inlined, so the copy
+/// stays size-optimised: an inlined `#[optimize(size)]` function takes on its caller's
+/// optimisation level.
+pub(crate) struct Fs<'a, D: Block> {
+    dev: &'a mut D,
+    frame: [u8; FRAME_SIZE],
+    chain: Chain,
+    /// The directory entry [`Fs::seek`] found.
+    entry: usize,
+    /// Byte position in the file's blocks, counted along the chain.
+    at: usize,
+}
+
+impl<'a, D: Block> Fs<'a, D> {
+    #[inline(always)]
+    pub(crate) fn new(dev: &'a mut D) -> Self {
+        Fs {
+            dev,
+            frame: [0; FRAME_SIZE],
+            chain: Chain {
+                blocks: [0; DATA_BLOCKS],
+                len: 0,
+            },
+            entry: 0,
+            at: 2 * FRAME_SIZE, // a file's title and icon frames come first
+        }
+    }
+
+    /// Write the frame in hand to card frame `at` and read it back. A difference is
+    /// [`Error::BadChecksum`], so nothing later is written.
     #[inline(never)]
-    pub fn read_dir(&mut self, index: usize) -> Result<[u8; FRAME_SIZE]> {
-        let mut f = [0u8; FRAME_SIZE];
-        self.dev.read_frame(1 + index as u16, &mut f)?;
-        if checksum(&f) != f[E_CHK] {
+    #[optimize(size)]
+    fn store(&mut self, at: u16) -> Result<()> {
+        self.dev.write_frame(at, &self.frame)?;
+        let mut back = [0u8; FRAME_SIZE];
+        self.dev.read_frame(at, &mut back)?;
+        if back != self.frame {
+            return Err(Error::BadChecksum);
+        }
+        Ok(())
+    }
+
+    // ---- directory frames ----
+
+    /// Read directory entry `index` as it is.
+    #[inline(always)]
+    fn load_dir_unchecked(&mut self, index: usize) -> Result<()> {
+        self.dev.read_frame(1 + index as u16, &mut self.frame)
+    }
+
+    /// Read directory entry `index`, refusing one whose checksum does not match.
+    #[inline(never)]
+    #[optimize(size)]
+    fn load_dir(&mut self, index: usize) -> Result<()> {
+        self.load_dir_unchecked(index)?;
+        if checksum(&self.frame) != self.frame[E_CHK] {
             return Err(Error::Corrupt);
         }
-        Ok(f)
+        Ok(())
+    }
+
+    /// Write the frame in hand as directory entry `index`, with its checksum.
+    #[inline(never)]
+    #[optimize(size)]
+    fn store_dir(&mut self, index: usize) -> Result<()> {
+        self.frame[E_CHK] = checksum(&self.frame);
+        self.store(1 + index as u16)
+    }
+
+    /// Mark directory entry `index` free.
+    #[inline(never)]
+    #[optimize(size)]
+    fn store_free(&mut self, index: usize) -> Result<()> {
+        self.frame.fill(0);
+        self.frame[E_STATE] = ST_FREE;
+        self.frame[E_LINK] = 0xff;
+        self.frame[E_LINK + 1] = 0xff;
+        self.store_dir(index)
+    }
+
+    #[inline(always)]
+    fn link(&self) -> u16 {
+        u16::from_le_bytes([self.frame[E_LINK], self.frame[E_LINK + 1]])
+    }
+
+    /// Read frame 0 and say whether it carries the `MC` header.
+    #[inline(never)]
+    #[optimize(size)]
+    fn load_header(&mut self) -> Result<bool> {
+        self.dev.read_frame(0, &mut self.frame)?;
+        Ok(self.frame[0] == b'M' && self.frame[1] == b'C')
+    }
+
+    /// Put the first-block entry called `name` in `self.entry`.
+    #[inline(never)]
+    #[optimize(size)]
+    fn seek(&mut self, name: &[u8]) -> Result<()> {
+        for i in 0..block_count() {
+            self.load_dir(i)?;
+            if self.frame[E_STATE] == ST_FIRST
+                && dir::entry_matches(name, &self.frame, E_NAME, false)
+            {
+                self.entry = i;
+                return Ok(());
+            }
+        }
+        Err(Error::NotFound)
+    }
+
+    /// [`seek`](Self::seek), then load the file's chain.
+    #[inline(never)]
+    #[optimize(size)]
+    fn seek_chain(&mut self, name: &[u8]) -> Result<()> {
+        self.seek(name)?;
+        self.load_chain(self.entry)
+    }
+
+    /// Follow the links from entry `first` into `self.chain`.
+    #[inline(never)]
+    #[optimize(size)]
+    fn load_chain(&mut self, first: usize) -> Result<()> {
+        self.chain.len = 0;
+        let mut index = first;
+        loop {
+            if self.chain.len >= DATA_BLOCKS {
+                return Err(Error::Corrupt); // loop / overrun
+            }
+            self.load_dir(index)?;
+            self.chain.blocks[self.chain.len] = (index + 1) as u8; // physical block = index + 1
+            self.chain.len += 1;
+            let link = self.link();
+            match self.frame[E_STATE] {
+                ST_LAST => return Ok(()),
+                ST_FIRST | ST_MIDDLE => {
+                    if link == LINK_NONE {
+                        return Ok(()); // single-block file (first with no link)
+                    }
+                    if link as usize >= DATA_BLOCKS {
+                        return Err(Error::Corrupt);
+                    }
+                    index = link as usize;
+                }
+                _ => return Err(Error::Corrupt),
+            }
+        }
+    }
+
+    // ---- payload ----
+
+    /// The card frame holding byte `at` of the file, or `past_end` when the chain is used up.
+    #[inline(never)]
+    #[optimize(size)]
+    fn payload_frame(&self, at: usize, past_end: Error) -> Result<u16> {
+        let block = at / BLOCK_CAP;
+        if block >= self.chain.len {
+            return Err(past_end);
+        }
+        let first = self.chain.blocks[block] as usize * FRAMES_PER_BLOCK;
+        Ok((first + at % BLOCK_CAP / FRAME_SIZE) as u16)
     }
 
     #[inline(never)]
-    fn write_dir(&mut self, index: usize, frame: &mut [u8; FRAME_SIZE]) -> Result<()> {
-        frame[E_CHK] = checksum(frame);
-        self.dev.write_frame(1 + index as u16, frame)
+    #[optimize(size)]
+    fn next_byte(&mut self) -> Result<u8> {
+        let offset = self.at % FRAME_SIZE;
+        if offset == 0 {
+            let frame = self.payload_frame(self.at, Error::Corrupt)?;
+            self.dev.read_frame(frame, &mut self.frame)?;
+        }
+        self.at += 1;
+        Ok(self.frame[offset])
     }
 
-    /// True if the card carries the `MC` directory header.
-    pub fn is_formatted(&mut self) -> Result<bool> {
-        let mut f = [0u8; FRAME_SIZE];
-        self.dev.read_frame(0, &mut f)?;
-        Ok(f[0] == b'M' && f[1] == b'C')
+    #[inline(never)]
+    #[optimize(size)]
+    fn get(&mut self, out: &mut [u8]) -> Result<()> {
+        for b in out {
+            *b = self.next_byte()?;
+        }
+        Ok(())
     }
 
-    /// Validate the directory structure shared by strict validation and the
-    /// narrowly-scoped legacy-size repair path.
-    fn validate_structure(&mut self) -> Result<()> {
-        let mut header = [0u8; FRAME_SIZE];
-        self.dev.read_frame(0, &mut header)?;
-        if header[0] != b'M' || header[1] != b'C' {
+    // ---- operations ----
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn is_formatted(dev: &mut D) -> Result<bool> {
+        // "Not formatted" can lead to an offer to erase the card, so one odd read is not enough.
+        let mut fs = Fs::new(dev);
+        Ok(fs.load_header()? || fs.load_header()?)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn read_dir(dev: &mut D, index: usize, checked: bool) -> Result<[u8; FRAME_SIZE]> {
+        let mut fs = Fs::new(dev);
+        if checked {
+            fs.load_dir(index)?;
+        } else {
+            fs.load_dir_unchecked(index)?;
+        }
+        Ok(fs.frame)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn find(dev: &mut D, name: &[u8]) -> Result<Option<usize>> {
+        let mut fs = Fs::new(dev);
+        match fs.seek(name) {
+            Ok(()) => Ok(Some(fs.entry)),
+            Err(Error::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn chain(dev: &mut D, first: usize) -> Result<Chain> {
+        let mut fs = Fs::new(dev);
+        fs.load_chain(first)?;
+        Ok(fs.chain)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn free_blocks(dev: &mut D) -> Result<usize> {
+        let mut fs = Fs::new(dev);
+        let mut n = 0;
+        for i in 0..block_count() {
+            fs.load_dir(i)?;
+            n += usize::from(is_free(fs.frame[E_STATE]));
+        }
+        Ok(n)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn list(dev: &mut D, out: &mut [Entry]) -> Result<usize> {
+        let mut fs = Fs::new(dev);
+        let mut n = 0;
+        for i in 0..block_count() {
+            fs.load_dir(i)?;
+            if fs.frame[E_STATE] != ST_FIRST {
+                continue;
+            }
+            if n >= out.len() {
+                break;
+            }
+            let mut name = [0u8; MAX_NAME_LEN + 1];
+            let name_len = copy_entry_name(&fs.frame, &mut name);
+            fs.load_chain(i)?;
+            out[n] = Entry {
+                name,
+                name_len,
+                blocks: fs.chain.len as u8,
+            };
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn format(dev: &mut D) -> Result<()> {
+        let mut fs = Fs::new(dev);
+        // Frame 0: "MC" header.
+        fs.frame[0] = b'M';
+        fs.frame[1] = b'C';
+        fs.frame[E_CHK] = checksum(&fs.frame);
+        fs.store(0)?;
+
+        // Frames 1..=15: free directory entries.
+        for i in 0..block_count() {
+            fs.store_free(i)?;
+        }
+
+        // Frames 16..=35: broken-sector list (all "no broken sector").
+        // Remaining system frames 36..=63: cleared.
+        fs.frame.fill(0);
+        for frame in 16..FRAMES_PER_BLOCK as u16 {
+            let fill = if frame < 36 { 0xff } else { 0 };
+            for at in [0, 1, 2, 3, 8, 9] {
+                fs.frame[at] = fill;
+            }
+            fs.store(frame)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn delete(dev: &mut D, name: &[u8]) -> Result<()> {
+        let mut steps = WriteSteps::IDLE;
+        steps.phase = phase::SCAN; // of a file of no blocks, which only releases
+        steps.step(dev, name, &[], &[], &DEFAULT_ICON, u32::MAX)?;
+        Ok(())
+    }
+
+    /// The entries in `self.chain`, one bit each.
+    #[inline(never)]
+    #[optimize(size)]
+    fn chain_mask(&self) -> u16 {
+        let mut mask = 0;
+        for &block in &self.chain.blocks[..self.chain.len] {
+            mask |= 1 << (block - 1);
+        }
+        mask
+    }
+
+    /// Take the entries that the file starting at entry `index` reaches, if one does, out of
+    /// `stranded`. A block's owner name alone is not proof: another file may reach it, and a chain
+    /// that cannot be followed may too, so with one of those on the card nothing is reclaimed.
+    #[inline(never)]
+    #[optimize(size)]
+    fn unreached(&mut self, index: usize, stranded: &mut u16) -> Result<()> {
+        self.chain.len = 0;
+        self.load_dir(index)?;
+        if self.frame[E_STATE] == ST_FIRST {
+            match self.load_chain(index) {
+                Ok(()) => *stranded &= !self.chain_mask(),
+                Err(Error::Corrupt) => *stranded = 0,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the directory entry of block `k` of the file `name` whose blocks are `self.chain`.
+    #[inline(never)]
+    #[optimize(size)]
+    fn store_entry(&mut self, k: usize, name: &[u8]) -> Result<()> {
+        let blocks = self.chain.len;
+        self.frame.fill(0);
+        let (state, at) = if k == 0 {
+            // Sony's directory field is allocated file size, not payload
+            // length: one 0x2000-byte unit for every linked card block.
+            let size = (blocks * BLOCK_CAP) as u32;
+            self.frame[E_SIZE..E_SIZE + 4].copy_from_slice(&size.to_le_bytes());
+            (ST_FIRST, E_NAME) // a single-block file is FIRST with a terminal link
+        } else {
+            (ST_MIDDLE, E_OWNER)
+        };
+        self.frame[E_STATE] = state;
+        if k + 1 < blocks {
+            // The NEXT block's directory index.
+            self.frame[E_LINK] = self.chain.blocks[k + 1] - 1;
+        } else {
+            self.frame[E_LINK] = LINK_NONE as u8;
+            self.frame[E_LINK + 1] = LINK_NONE as u8;
+            if k != 0 {
+                self.frame[E_STATE] = ST_LAST;
+            }
+        }
+        self.frame[at..at + name.len()].copy_from_slice(name);
+        self.store_dir(self.chain.blocks[k] as usize - 1)
+    }
+
+    /// Write the `SC` title header and icon into the chain's first block.
+    #[inline(never)]
+    #[optimize(size)]
+    fn write_title(&mut self, title: &[u8], icon: &SaveIcon) -> Result<()> {
+        self.frame.fill(0);
+        self.frame[0] = b'S';
+        self.frame[1] = b'C';
+        self.frame[T_ICON_FLAG] = 0x11; // one icon frame
+        self.frame[T_BLOCKS] = self.chain.len as u8;
+        encode_title(title, &mut self.frame[T_TITLE..T_TITLE + T_TITLE_LEN]);
+        for (i, c) in icon.palette.iter().enumerate() {
+            self.frame[T_CLUT + i * 2] = *c as u8;
+            self.frame[T_CLUT + i * 2 + 1] = (*c >> 8) as u8;
+        }
+        let base = self.chain.blocks[0] as u16 * FRAMES_PER_BLOCK as u16;
+        self.store(base)?;
+        self.frame = icon.pixels;
+        self.store(base + 1)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn write(
+        dev: &mut D,
+        name: &[u8],
+        title: &[u8],
+        stored: &[u8],
+        // The payload's length before compression, when `stored` is compressed.
+        compressed_from: Option<u32>,
+        icon: &SaveIcon,
+    ) -> Result<()> {
+        let mut steps = WriteSteps::new(name, title, stored.len(), compressed_from)?;
+        steps.step(dev, name, title, stored, icon, u32::MAX)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn read(dev: &mut D, name: &[u8], buf: &mut [u8]) -> Result<usize> {
+        let mut fs = Fs::new(dev);
+        fs.seek_chain(name)?;
+
+        let mut hdr = [0u8; CONTAINER_LEN];
+        fs.get(&mut hdr)?;
+        if read_u32(&hdr) != u32::from_le_bytes(CONTAINER_MAGIC) {
+            return Err(Error::BadContainer);
+        }
+        let raw_len = read_u32(&hdr[8..]) as usize;
+        let stored_len = read_u32(&hdr[12..]) as usize;
+        let Some(out) = buf.get_mut(..raw_len) else {
+            return Err(Error::BufferTooSmall);
+        };
+
+        if hdr[4] & FLAG_COMPRESSED == 0 {
+            // Writer invariant: uncompressed saves store the payload verbatim,
+            // so the two lengths must agree. A mismatch means a corrupt header;
+            // reject it instead of trusting stored_len.
+            if stored_len != raw_len {
+                return Err(Error::BadContainer);
+            }
+            fs.get(out)?;
+            return Ok(raw_len);
+        }
+
+        // Compressed: stream the compressed bytes straight into the LZSS decoder,
+        // which uses `out` itself as the history window (no scratch needed).
+        #[cfg(feature = "compress")]
+        {
+            let mut remaining = stored_len;
+            // A transport error ends the input the way a short stream does, so
+            // keep it: a card pulled mid-load is not a codec fault.
+            let mut transport_error = None;
+            let produced = crate::compress::decompress_from(
+                || {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    remaining -= 1;
+                    match fs.next_byte() {
+                        Ok(byte) => Some(byte),
+                        Err(e) => {
+                            transport_error = Some(e);
+                            None
+                        }
+                    }
+                },
+                out,
+            );
+            if let Some(e) = transport_error {
+                return Err(e);
+            }
+            if produced.ok_or(Error::Compression)? != raw_len {
+                return Err(Error::Compression);
+            }
+            Ok(raw_len)
+        }
+        #[cfg(not(feature = "compress"))]
+        Err(Error::Compression)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn validate_filesystem(dev: &mut D) -> Result<()> {
+        let mut fs = Fs::new(dev);
+        if !fs.load_header()? {
             return Err(Error::NotFormatted);
         }
-        if checksum(&header) != header[E_CHK] {
+        if checksum(&fs.frame) != fs.frame[E_CHK] {
             return Err(Error::Corrupt);
         }
 
         let mut states = [0u8; DATA_BLOCKS];
         let mut links = [LINK_NONE; DATA_BLOCKS];
         for i in 0..block_count() {
-            let entry = self.read_dir(i)?;
-            let state = entry[E_STATE];
+            fs.load_dir(i)?;
+            let state = fs.frame[E_STATE];
             if !is_free(state) && !matches!(state, ST_FIRST | ST_MIDDLE | ST_LAST) {
                 return Err(Error::Corrupt);
             }
             states[i] = state;
-            links[i] = u16::from_le_bytes([entry[E_LINK], entry[E_LINK + 1]]);
+            links[i] = fs.link();
         }
 
         let mut visited = 0u16;
@@ -495,7 +821,367 @@ impl<B: Block> Card<B> {
                 return Err(Error::Corrupt);
             }
         }
+
+        for first in 0..block_count() {
+            fs.load_dir(first)?;
+            if fs.frame[E_STATE] != ST_FIRST {
+                continue;
+            }
+            let size = read_u32(&fs.frame[E_SIZE..]);
+            fs.load_chain(first)?;
+            if size != (fs.chain.len * BLOCK_CAP) as u32 {
+                return Err(Error::Corrupt);
+            }
+        }
         Ok(())
+    }
+
+    /// Read directory entry `index` as `options` asks.
+    #[optimize(size)]
+    fn load_dir_with(&mut self, index: usize, options: DirOptions) -> Result<()> {
+        if options.accept_bad_checksum {
+            self.load_dir_unchecked(index)
+        } else {
+            self.load_dir(index)
+        }
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn find_with(dev: &mut D, name: &[u8], options: DirOptions) -> Result<Option<usize>> {
+        let mut fs = Fs::new(dev);
+        for i in 0..block_count() {
+            fs.load_dir_with(i, options)?;
+            if fs.frame[E_STATE] == ST_FIRST
+                && dir::entry_matches(name, &fs.frame, E_NAME, options.wildcards)
+            {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn chain_with(dev: &mut D, first: usize, options: DirOptions) -> Result<Chain> {
+        let mut fs = Fs::new(dev);
+        let strict_links = !options.stop_at_bad_link;
+        let mut index = first;
+        while fs.chain.len < DATA_BLOCKS {
+            fs.load_dir_with(index, options)?;
+            fs.chain.blocks[fs.chain.len] = (index + 1) as u8;
+            fs.chain.len += 1;
+            let link = fs.link();
+            let state = fs.frame[E_STATE];
+            if state == ST_LAST {
+                return Ok(fs.chain);
+            }
+            if strict_links && !matches!(state, ST_FIRST | ST_MIDDLE) {
+                return Err(Error::Corrupt);
+            }
+            if link as usize >= DATA_BLOCKS {
+                if strict_links && link != LINK_NONE {
+                    return Err(Error::Corrupt);
+                }
+                return Ok(fs.chain);
+            }
+            index = link as usize;
+        }
+        if strict_links {
+            return Err(Error::Corrupt); // loop / overrun
+        }
+        Ok(fs.chain)
+    }
+}
+
+/// [`Card::write`] taken apart, so that a [`CardJob`](crate::CardJob) can plan a save a few frames
+/// at a time ([`CardJob::plan_write`](crate::CardJob::plan_write)). `write` itself runs it in one
+/// go, so both send the same frames in the same order.
+///
+/// The directory is scanned (one entry a unit, the chain of a file with the same name counted with
+/// it) for the copy to release, the blocks a cut-off save of the name stranded and the free ones.
+/// Then come the title and icon frames, the data frames, the new entries from the last to the
+/// first, and the old copy's entries, first entries first. Every frame written is a unit. A delete is
+/// the scan and the release alone: a write of no blocks.
+///
+/// All zero is [`WriteSteps::IDLE`], so a `static` job that holds one stays in `.bss`.
+#[repr(C)]
+pub(crate) struct WriteSteps {
+    /// One of [`phase`]'s.
+    phase: u32,
+    cursor: u32,
+    need: u32,
+    stored_len: u32,
+    /// The payload's length before compression, or `stored_len`.
+    raw_len: u32,
+    flags: u32,
+    /// The entries of the files the write replaces.
+    first_entries: u16,
+    all_entries: u16,
+    stranded: u16,
+    free: u16,
+    /// The new file's blocks, once the scan has chosen them. One spare, so that no byte of the
+    /// struct is padding.
+    blocks: [u8; DATA_BLOCKS + 1],
+}
+
+/// What a [`WriteSteps`] does next. The phases run in this order, each for as many units as
+/// [`WriteSteps::step`] says; one with nothing to do has none.
+mod phase {
+    pub const IDLE: u32 = 0;
+    /// Directory entry `cursor` is next.
+    pub const SCAN: u32 = 1;
+    /// Entry `cursor` is next to be asked whether its file reaches a stranded block.
+    pub const OWNERS: u32 = 2;
+    /// The new file's blocks are chosen from what the scan found.
+    pub const CHOOSE: u32 = 3;
+    pub const TITLE: u32 = 4;
+    /// Data frame `cursor` is next.
+    pub const DATA: u32 = 5;
+    /// `cursor` entries of the new file are written, from the last.
+    pub const ENTRIES: u32 = 6;
+    /// Entries before `cursor` of the old copy's first entries are free.
+    pub const RELEASE_FIRST: u32 = 7;
+    /// The same for the rest of the old copy.
+    pub const RELEASE_REST: u32 = RELEASE_FIRST + 1;
+    pub const DONE: u32 = 9;
+}
+
+impl WriteSteps {
+    /// Nothing started.
+    pub(crate) const IDLE: WriteSteps = WriteSteps {
+        phase: phase::IDLE,
+        cursor: 0,
+        need: 0,
+        stored_len: 0,
+        raw_len: 0,
+        flags: 0,
+        first_entries: 0,
+        all_entries: 0,
+        stranded: 0,
+        free: 0,
+        blocks: [0; DATA_BLOCKS + 1],
+    };
+
+    /// A write of `stored_len` bytes under `name`, compressed from `compressed_from` bytes if that
+    /// is given. Checks what [`Card::write`] checks before it reads the card.
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn new(
+        name: &[u8],
+        title: &[u8],
+        stored_len: usize,
+        compressed_from: Option<u32>,
+    ) -> Result<Self> {
+        validate_name(name)?;
+        validate_title(title)?;
+        let need = blocks_for(CONTAINER_LEN + stored_len);
+        if need > DATA_BLOCKS {
+            return Err(Error::NoSpace);
+        }
+        let mut steps = WriteSteps::IDLE;
+        steps.phase = phase::SCAN;
+        steps.need = need as u32;
+        steps.stored_len = stored_len as u32;
+        steps.raw_len = stored_len as u32;
+        if let Some(raw_len) = compressed_from {
+            steps.raw_len = raw_len;
+            steps.flags = FLAG_COMPRESSED as u32;
+        }
+        Ok(steps)
+    }
+
+    /// Whether a write has been started and has not finished.
+    pub(crate) fn is_started(&self) -> bool {
+        !matches!(self.phase, phase::IDLE | phase::DONE)
+    }
+
+    /// Do at least one unit and at most `budget` (see the type), then say whether the write is
+    /// complete. `name`, `title`, `stored` and `icon` must be the ones the write began with; a
+    /// payload of another length fails with [`Error::Protocol`].
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn step<D: Block>(
+        &mut self,
+        dev: &mut D,
+        name: &[u8],
+        title: &[u8],
+        stored: &[u8],
+        icon: &SaveIcon,
+        budget: u32,
+    ) -> Result<bool> {
+        if self.phase == phase::IDLE || stored.len() != self.stored_len as usize {
+            return Err(Error::Protocol);
+        }
+        let mut fs = Fs::new(dev);
+        let mut spent = 0;
+        while spent < budget.max(1) && self.phase != phase::DONE {
+            self.unit(&mut fs, name, title, stored, icon, &mut spent)?;
+        }
+        Ok(self.phase == phase::DONE)
+    }
+
+    /// One unit of the phase in hand, or the step to the next phase. Adds what it did to `spent`.
+    #[inline(never)]
+    #[optimize(size)]
+    fn unit<D: Block>(
+        &mut self,
+        fs: &mut Fs<'_, D>,
+        name: &[u8],
+        title: &[u8],
+        stored: &[u8],
+        icon: &SaveIcon,
+        spent: &mut u32,
+    ) -> Result<()> {
+        let need = self.need as usize;
+        let i = self.cursor as usize;
+        let units = match self.phase {
+            phase::CHOOSE | phase::TITLE => 1,
+            phase::DATA => (CONTAINER_LEN + stored.len()).div_ceil(FRAME_SIZE),
+            phase::ENTRIES => need,
+            _ => block_count(),
+        };
+        if i >= units {
+            self.phase += 1;
+            self.cursor = 0;
+            return Ok(());
+        }
+        self.cursor += 1;
+        // The scan walks other files' chains in `fs.chain`; from `TITLE` on it is the new
+        // file's.
+        fs.chain.blocks.copy_from_slice(&self.blocks[..DATA_BLOCKS]);
+        fs.chain.len = need;
+        let bit = 1u16 << i.min(15);
+        *spent += 1;
+        match self.phase {
+            phase::SCAN => {
+                fs.load_dir(i)?;
+                let state = fs.frame[E_STATE];
+                let first = state == ST_FIRST;
+                let at = if first { E_NAME } else { E_OWNER };
+                if is_free(state) {
+                    self.free |= bit;
+                } else if matches!(state, ST_FIRST | ST_MIDDLE | ST_LAST)
+                    && dir::entry_matches(name, &fs.frame, at, false)
+                {
+                    if first {
+                        fs.load_chain(i)?;
+                        *spent += fs.chain.len as u32;
+                        self.first_entries |= bit;
+                        self.all_entries |= fs.chain_mask();
+                    } else {
+                        self.stranded |= bit;
+                    }
+                }
+                Ok(())
+            }
+            phase::OWNERS => {
+                self.stranded &= !self.all_entries;
+                if self.stranded == 0 {
+                    *spent -= 1;
+                    return Ok(());
+                }
+                let done = fs.unreached(i, &mut self.stranded);
+                *spent += fs.chain.len as u32;
+                done
+            }
+            // First the blocks a cut-off save of this name stranded, reused in place so
+            // recovering them costs no extra write, then those free now. The old file's blocks
+            // are not free, so a replacement needs room for both copies, and one that does not
+            // fit is refused before any write.
+            phase::CHOOSE => {
+                *spent -= 1;
+                let from = u32::from(self.stranded) | u32::from(self.free) << DATA_BLOCKS;
+                let mut n = 0;
+                for k in 0..2 * block_count() {
+                    if from >> k & 1 != 0 && n < need {
+                        self.stranded &= !((1u32 << k) as u16);
+                        self.blocks[n] = if k < DATA_BLOCKS {
+                            k + 1
+                        } else {
+                            k + 1 - DATA_BLOCKS
+                        } as u8;
+                        n += 1;
+                    }
+                }
+                if need == 0 {
+                    self.phase = phase::ENTRIES; // a delete: no title, data or entries
+                    self.cursor = 0;
+                }
+                if n < need {
+                    Err(Error::NoSpace)
+                } else {
+                    Ok(())
+                }
+            }
+            phase::TITLE => {
+                *spent += 1; // two frames
+                fs.write_title(title, icon)
+            }
+            // The container header and the payload, one frame of them.
+            phase::DATA => {
+                fs.frame.fill(0);
+                let mut room = &mut fs.frame[..];
+                if i == 0 {
+                    for word in [
+                        u32::from_le_bytes(CONTAINER_MAGIC),
+                        self.flags,
+                        self.raw_len,
+                        self.stored_len,
+                    ] {
+                        room[..4].copy_from_slice(&word.to_le_bytes());
+                        room = &mut room[4..];
+                    }
+                }
+                let rest = &stored[(i * FRAME_SIZE).saturating_sub(CONTAINER_LEN)..];
+                let n = rest.len().min(room.len());
+                room[..n].copy_from_slice(&rest[..n]);
+                fs.store(fs.payload_frame((i + 2) * FRAME_SIZE, Error::NoSpace)?)
+            }
+            // Directory entries with the link chain, name + size in the first. The first entry
+            // goes last: a file appears only once its whole chain is in place, so a card
+            // pulled before then still holds the old save.
+            phase::ENTRIES => fs.store_entry(need - 1 - i, name),
+            // The new save is whole. Release the old one, first entry first so it disappears in
+            // one frame write.
+            _ => {
+                let mask = if self.phase == phase::RELEASE_REST {
+                    (self.all_entries | self.stranded) & !self.first_entries
+                } else {
+                    self.first_entries
+                };
+                if mask & bit == 0 {
+                    *spent -= 1;
+                    return Ok(());
+                }
+                fs.store_free(i)
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------
+// Filesystem operations on Card: each names the device and calls the one copy above.
+// --------------------------------------------------------------------------
+
+impl<B: Block> Card<B> {
+    /// Read directory entry `index`, refusing one whose XOR checksum does not
+    /// match. Every operation walks these entries, so a flipped link or state
+    /// byte must stop it before it frees or reuses another save's blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] on a checksum mismatch, or whatever the device reports.
+    #[inline]
+    pub fn read_dir(&mut self, index: usize) -> Result<[u8; FRAME_SIZE]> {
+        Fs::read_dir(&mut self.dev, index, true)
+    }
+
+    /// True if the card carries the `MC` directory header. A card that seems to lack it is read a
+    /// second time before the answer is false.
+    #[inline]
+    pub fn is_formatted(&mut self) -> Result<bool> {
+        Fs::is_formatted(&mut self.dev)
     }
 
     /// Validate the directory before a safety-critical write.
@@ -505,69 +1191,22 @@ impl<B: Block> Card<B> {
     /// continuation blocks, and requires each first entry's file size to
     /// equal its allocated chain in 8 KiB units as required by the Sony BIOS.
     /// It performs no writes.
+    #[inline]
     pub fn validate_filesystem(&mut self) -> Result<()> {
-        self.validate_structure()?;
-        for first in 0..block_count() {
-            let entry = self.read_dir(first)?;
-            if entry[E_STATE] != ST_FIRST {
-                continue;
-            }
-            let chain = self.chain(first)?;
-            let expected = (chain.len * BLOCK_CAP) as u32;
-            if read_u32(&entry[E_SIZE..]) != expected {
-                return Err(Error::Corrupt);
-            }
-        }
-        Ok(())
+        Fs::validate_filesystem(&mut self.dev)
     }
 
     /// Lay down a fresh, empty directory (byte-identical to a BIOS format's
     /// system area). Data blocks are left as-is; the directory marks them free.
+    #[inline]
     pub fn format(&mut self) -> Result<()> {
-        // Frame 0: "MC" header.
-        let mut hdr = [0u8; FRAME_SIZE];
-        hdr[0] = b'M';
-        hdr[1] = b'C';
-        hdr[E_CHK] = checksum(&hdr);
-        self.dev.write_frame(0, &hdr)?;
-
-        // Frames 1..=15: free directory entries.
-        for i in 0..block_count() {
-            let mut e = [0u8; FRAME_SIZE];
-            e[E_STATE] = ST_FREE;
-            e[E_LINK] = 0xff;
-            e[E_LINK + 1] = 0xff;
-            self.write_dir(i, &mut e)?;
-        }
-
-        // Frames 16..=35: broken-sector list (all "no broken sector").
-        for frame in 16..36u16 {
-            let mut f = [0u8; FRAME_SIZE];
-            f[0] = 0xff;
-            f[1] = 0xff;
-            f[2] = 0xff;
-            f[3] = 0xff;
-            f[8] = 0xff;
-            f[9] = 0xff;
-            self.dev.write_frame(frame, &f)?;
-        }
-        // Remaining system frames 36..=63: cleared.
-        let zero = [0u8; FRAME_SIZE];
-        for frame in 36..FRAMES_PER_BLOCK as u16 {
-            self.dev.write_frame(frame, &zero)?;
-        }
-        Ok(())
+        Fs::format(&mut self.dev)
     }
 
     /// Number of free 8 KiB blocks.
+    #[inline]
     pub fn free_blocks(&mut self) -> Result<usize> {
-        let mut n = 0;
-        for i in 0..block_count() {
-            if is_free(self.read_dir(i)?[E_STATE]) {
-                n += 1;
-            }
-        }
-        Ok(n)
+        Fs::free_blocks(&mut self.dev)
     }
 
     /// Find the first-block directory index of `name`, if present.
@@ -575,14 +1214,9 @@ impl<B: Block> Card<B> {
     /// # Errors
     ///
     /// As [`read_dir`](Self::read_dir), for any entry it walks.
+    #[inline]
     pub fn find(&mut self, name: &[u8]) -> Result<Option<usize>> {
-        for i in 0..block_count() {
-            let e = self.read_dir(i)?;
-            if e[E_STATE] == ST_FIRST && entry_name_eq(&e, name) {
-                return Ok(Some(i));
-            }
-        }
-        Ok(None)
+        Fs::find(&mut self.dev, name)
     }
 
     /// Follow the link chain from a first-block entry.
@@ -591,34 +1225,9 @@ impl<B: Block> Card<B> {
     ///
     /// [`Error::Corrupt`] on a loop, an overrun, a link out of range or a state that is not a
     /// file block, or as [`read_dir`](Self::read_dir).
-    #[inline(never)]
+    #[inline]
     pub fn chain(&mut self, first: usize) -> Result<Chain> {
-        let mut blocks = [0u8; DATA_BLOCKS];
-        let mut len = 0;
-        let mut idx = first;
-        loop {
-            if len >= DATA_BLOCKS {
-                return Err(Error::Corrupt); // loop / overrun
-            }
-            let e = self.read_dir(idx)?;
-            blocks[len] = (idx + 1) as u8; // physical block = dir index + 1
-            len += 1;
-            let link = u16::from_le_bytes([e[E_LINK], e[E_LINK + 1]]);
-            match e[E_STATE] {
-                ST_LAST => break,
-                ST_FIRST | ST_MIDDLE => {
-                    if link == LINK_NONE {
-                        break; // single-block file (first with no link)
-                    }
-                    if link as usize >= DATA_BLOCKS {
-                        return Err(Error::Corrupt);
-                    }
-                    idx = link as usize;
-                }
-                _ => return Err(Error::Corrupt),
-            }
-        }
-        Ok(Chain { blocks, len })
+        Fs::chain(&mut self.dev, first)
     }
 
     /// [`read_dir`](Self::read_dir) with `options`: with `accept_bad_checksum` a frame whose
@@ -627,14 +1236,9 @@ impl<B: Block> Card<B> {
     /// # Errors
     ///
     /// [`Error::Corrupt`] on a checksum mismatch unless it is accepted, or what the device reports.
+    #[inline]
     pub fn read_dir_with(&mut self, index: usize, options: DirOptions) -> Result<[u8; FRAME_SIZE]> {
-        if options.accept_bad_checksum {
-            let mut f = [0u8; FRAME_SIZE];
-            self.dev.read_frame(1 + index as u16, &mut f)?;
-            Ok(f)
-        } else {
-            self.read_dir(index)
-        }
+        Fs::read_dir(&mut self.dev, index, !options.accept_bad_checksum)
     }
 
     /// [`find`](Self::find) with `options`: `wildcards` makes `name` a pattern, and
@@ -643,17 +1247,9 @@ impl<B: Block> Card<B> {
     /// # Errors
     ///
     /// As [`read_dir_with`](Self::read_dir_with), for any entry it walks.
+    #[inline]
     pub fn find_with(&mut self, name: &[u8], options: DirOptions) -> Result<Option<usize>> {
-        for i in 0..block_count() {
-            let e = self.read_dir_with(i, options)?;
-            if e[E_STATE] != ST_FIRST {
-                continue;
-            }
-            if dir::entry_matches(name, &e, options.wildcards) {
-                return Ok(Some(i));
-            }
-        }
-        Ok(None)
+        Fs::find_with(&mut self.dev, name, options)
     }
 
     /// [`chain`](Self::chain) with `options`: with `stop_at_bad_link` the chain ends where the
@@ -663,108 +1259,43 @@ impl<B: Block> Card<B> {
     /// # Errors
     ///
     /// As [`chain`](Self::chain) unless `stop_at_bad_link` turns the fault into an end.
+    #[inline]
     pub fn chain_with(&mut self, first: usize, options: DirOptions) -> Result<Chain> {
-        if !options.stop_at_bad_link {
-            if !options.accept_bad_checksum {
-                return self.chain(first);
-            }
-            return self.chain_walk(first, options, true);
-        }
-        self.chain_walk(first, options, false)
-    }
-
-    fn chain_walk(
-        &mut self,
-        first: usize,
-        options: DirOptions,
-        strict_links: bool,
-    ) -> Result<Chain> {
-        let mut blocks = [0u8; DATA_BLOCKS];
-        let mut len = 0;
-        let mut idx = first;
-        while len < DATA_BLOCKS {
-            let e = self.read_dir_with(idx, options)?;
-            blocks[len] = (idx + 1) as u8;
-            len += 1;
-            let link = u16::from_le_bytes([e[E_LINK], e[E_LINK + 1]]);
-            if strict_links {
-                match e[E_STATE] {
-                    ST_LAST => return Ok(Chain { blocks, len }),
-                    ST_FIRST | ST_MIDDLE => {
-                        if link == LINK_NONE {
-                            return Ok(Chain { blocks, len });
-                        }
-                        if link as usize >= DATA_BLOCKS {
-                            return Err(Error::Corrupt);
-                        }
-                    }
-                    _ => return Err(Error::Corrupt),
-                }
-            } else if e[E_STATE] == ST_LAST || link as usize >= DATA_BLOCKS {
-                break;
-            }
-            idx = link as usize;
-        }
-        if strict_links && len >= DATA_BLOCKS {
-            return Err(Error::Corrupt);
-        }
-        Ok(Chain { blocks, len })
+        Fs::chain_with(&mut self.dev, first, options)
     }
 
     /// List all files. Returns the number written to `out` (capped at its len).
+    #[inline]
     pub fn list(&mut self, out: &mut [Entry]) -> Result<usize> {
-        let mut n = 0;
-        for i in 0..block_count() {
-            let e = self.read_dir(i)?;
-            if e[E_STATE] != ST_FIRST {
-                continue;
-            }
-            if n >= out.len() {
-                break;
-            }
-            let mut name = [0u8; MAX_NAME_LEN + 1];
-            let name_len = copy_entry_name(&e, &mut name);
-            let blocks = self.chain(i)?.len as u8;
-            out[n] = Entry {
-                name,
-                name_len,
-                blocks,
-            };
-            n += 1;
-        }
-        Ok(n)
+        Fs::list(&mut self.dev, out)
     }
 
-    /// Delete `name`, freeing its blocks. `Ok(())` even if it did not exist.
+    /// Delete `name`, freeing its blocks and any that a cut-off save or delete of it left behind.
+    /// Every copy goes, when an interrupted replacement left two. `Ok(())` even if it did not
+    /// exist.
+    #[inline]
     pub fn delete(&mut self, name: &str) -> Result<()> {
-        let name = name.as_bytes();
-        let Some(first) = self.find(name)? else {
-            return Ok(());
-        };
-        let chain = self.chain(first)?;
-        for k in 0..chain.len {
-            let index = chain.blocks[k] as usize - 1;
-            let mut e = [0u8; FRAME_SIZE];
-            e[E_STATE] = ST_FREE;
-            e[E_LINK] = 0xff;
-            e[E_LINK + 1] = 0xff;
-            self.write_dir(index, &mut e)?;
-        }
-        Ok(())
+        Fs::delete(&mut self.dev, name.as_bytes())
     }
 
     /// Write a save (uncompressed), replacing any existing file of the same
     /// name. The old save stays on the card until the new one is complete, so a
-    /// failed or interrupted write leaves it readable; the price is that the
+    /// failed or interrupted write leaves it readable. Every frame is read back
+    /// before the next is sent, so a card that accepts a frame and does not keep
+    /// it ends the write with [`Error::BadChecksum`] while the old save is still
+    /// whole. The price is that the
     /// card needs room for both copies at once, and a write that does not fit
-    /// returns [`Error::NoSpace`] without touching the card. `name` is the BIOS file name (product code + label, <= 20 ASCII);
-    /// `title` is the human-readable label shown by the card manager (<= 32
-    /// ASCII).
+    /// returns [`Error::NoSpace`] without touching the card. Blocks that a cut-off
+    /// save of the same name left behind are taken back. `name` is the BIOS file name (product code + label, <= 20 ASCII);
+    /// `title` is the label the card manager shows, 32 characters at most: letters, digits, spaces
+    /// and hyphens (see `encode_title`).
+    #[inline]
     pub fn write(&mut self, name: &str, title: &str, data: &[u8]) -> Result<()> {
-        self.write_inner(name, title, data, false, data.len() as u32, None)
+        self.write_with_icon(name, title, data, &DEFAULT_ICON)
     }
 
     /// Write an uncompressed save with a caller-supplied native 16×16 icon.
+    #[inline]
     pub fn write_with_icon(
         &mut self,
         name: &str,
@@ -772,13 +1303,38 @@ impl<B: Block> Card<B> {
         data: &[u8],
         icon: &SaveIcon,
     ) -> Result<()> {
-        self.write_inner(name, title, data, false, data.len() as u32, Some(icon))
+        Fs::write(
+            &mut self.dev,
+            name.as_bytes(),
+            title.as_bytes(),
+            data,
+            None,
+            icon,
+        )
+    }
+
+    /// [`write_with_icon`](Self::write_with_icon) with an optional icon. Every write is verified;
+    /// this name is kept for callers of the time when only this one was.
+    ///
+    /// # Errors
+    ///
+    /// As [`write`](Self::write).
+    #[inline]
+    pub fn write_verified(
+        &mut self,
+        name: &str,
+        title: &str,
+        data: &[u8],
+        icon: Option<&SaveIcon>,
+    ) -> Result<()> {
+        self.write_with_icon(name, title, data, icon.unwrap_or(&DEFAULT_ICON))
     }
 
     /// Write a save, compressing the payload with LZSS when it helps. `scratch`
     /// receives the compressor output and must be at least `data.len()` bytes;
     /// if compression does not shrink the data, it is stored as-is.
     #[cfg(feature = "compress")]
+    #[optimize(size)]
     pub fn write_compressed(
         &mut self,
         name: &str,
@@ -786,260 +1342,26 @@ impl<B: Block> Card<B> {
         data: &[u8],
         scratch: &mut [u8],
     ) -> Result<()> {
-        match crate::compress::compress(data, scratch) {
-            Some(clen) if clen < data.len() => {
-                self.write_inner(name, title, &scratch[..clen], true, data.len() as u32, None)
-            }
-            _ => self.write_inner(name, title, data, false, data.len() as u32, None),
-        }
-    }
-
-    fn write_inner(
-        &mut self,
-        name: &str,
-        title: &str,
-        stored: &[u8],
-        compressed: bool,
-        raw_len: u32,
-        icon: Option<&SaveIcon>,
-    ) -> Result<()> {
-        let name = name.as_bytes();
-        validate_name(name)?;
-        validate_title(title)?;
-
-        let total = CONTAINER_LEN + stored.len();
-        let need = blocks_for(total);
-        if need > DATA_BLOCKS {
-            return Err(Error::NoSpace);
-        }
-
-        // An existing same-name file stays on the card, untouched, until the
-        // new one is complete. Remember its blocks so they can be released last.
-        let old = self.same_name_blocks(name)?;
-
-        // Allocate `need` directory indices from blocks that are free now. The
-        // old file's blocks are not free, so a replacement needs room for both
-        // copies, and one that does not fit is refused before any write.
-        let mut alloc = [0u8; DATA_BLOCKS];
-        let mut got = 0;
-        for i in 0..block_count() {
-            if got == need {
-                break;
-            }
-            if is_free(self.read_dir(i)?[E_STATE]) {
-                alloc[got] = i as u8;
-                got += 1;
-            }
-        }
-        if got < need {
-            return Err(Error::NoSpace);
-        }
-
-        // Physical block numbers (dir index + 1) for the data cursor.
-        let mut phys = [0u8; DATA_BLOCKS];
-        for k in 0..need {
-            phys[k] = alloc[k] + 1;
-        }
-
-        // Title + icon frames in the first block.
-        self.write_title(phys[0], title, need as u8, icon)?;
-
-        // Container header + payload across the chain.
-        let mut hdr = [0u8; CONTAINER_LEN];
-        hdr[0..4].copy_from_slice(&CONTAINER_MAGIC);
-        hdr[4] = if compressed { FLAG_COMPRESSED } else { 0 };
-        write_u32(&mut hdr[8..], raw_len);
-        write_u32(&mut hdr[12..], stored.len() as u32);
-
-        let mut w = DataWriter::new(&phys[..need]);
-        for &b in hdr.iter() {
-            w.push(&mut self.dev, b)?;
-        }
-        for &b in stored.iter() {
-            w.push(&mut self.dev, b)?;
-        }
-        w.finish(&mut self.dev)?;
-
-        // Directory entries with the link chain, name + size in the first. The
-        // first entry goes last: a file appears only once its whole chain is
-        // in place, so a card pulled before then still holds the old save.
-        for k in (0..need).rev() {
-            let mut e = [0u8; FRAME_SIZE];
-            e[E_STATE] = if k == 0 {
-                ST_FIRST // a single-block file is FIRST with a terminal link
-            } else if k == need - 1 {
-                ST_LAST
-            } else {
-                ST_MIDDLE
-            };
-            // Link points at the NEXT block's directory index.
-            let link = if k + 1 < need {
-                alloc[k + 1] as u16
-            } else {
-                LINK_NONE
-            };
-            e[E_LINK] = link as u8;
-            e[E_LINK + 1] = (link >> 8) as u8;
-            if k == 0 {
-                // Sony's directory field is allocated file size, not payload
-                // length: one 0x2000-byte unit for every linked card block.
-                write_u32(&mut e[E_SIZE..], (need * BLOCK_CAP) as u32);
-                let n = name.len().min(MAX_NAME_LEN);
-                e[E_NAME..E_NAME + n].copy_from_slice(&name[..n]);
-            }
-            self.write_dir(alloc[k] as usize, &mut e)?;
-        }
-
-        // The new save is whole. Release the old one, first entry first so it
-        // disappears in one frame write.
-        self.free_blocks_in(old.first_entries)?;
-        self.free_blocks_in(old.all_entries & !old.first_entries)
-    }
-
-    /// Directory indices of every file called `name`, as bit masks: the first
-    /// entries and every entry of the chains they own. Normally one file, but a
-    /// card pulled during a replacement can leave the old and new copies both.
-    fn same_name_blocks(&mut self, name: &[u8]) -> Result<Replaced> {
-        let mut found = Replaced {
-            first_entries: 0,
-            all_entries: 0,
+        let (stored, compressed_from) = match crate::compress::compress(data, scratch) {
+            Some(clen) if clen < data.len() => (&scratch[..clen], Some(data.len() as u32)),
+            _ => (data, None),
         };
-        for i in 0..block_count() {
-            let e = self.read_dir(i)?;
-            if e[E_STATE] != ST_FIRST || !entry_name_eq(&e, name) {
-                continue;
-            }
-            found.first_entries |= 1 << i;
-            let chain = self.chain(i)?;
-            for &block in &chain.blocks[..chain.len] {
-                found.all_entries |= 1 << (block - 1);
-            }
-        }
-        Ok(found)
-    }
-
-    /// Mark every directory entry in `mask` free, lowest index first.
-    fn free_blocks_in(&mut self, mask: u16) -> Result<()> {
-        for i in 0..block_count() {
-            if mask & (1 << i) != 0 {
-                let mut e = [0u8; FRAME_SIZE];
-                e[E_STATE] = ST_FREE;
-                e[E_LINK] = 0xff;
-                e[E_LINK + 1] = 0xff;
-                self.write_dir(i, &mut e)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Write the `SC` title header + default icon into a file's first block.
-    fn write_title(
-        &mut self,
-        phys_block: u8,
-        title: &str,
-        blocks: u8,
-        icon: Option<&SaveIcon>,
-    ) -> Result<()> {
-        let mut hdr = [0u8; FRAME_SIZE];
-        hdr[0] = b'S';
-        hdr[1] = b'C';
-        hdr[T_ICON_FLAG] = 0x11; // one icon frame
-        hdr[T_BLOCKS] = blocks;
-        // Title as Shift-JIS: ASCII is a single-byte subset, copied verbatim.
-        let tb = title.as_bytes();
-        let n = tb.len().min(T_TITLE_LEN);
-        hdr[T_TITLE..T_TITLE + n].copy_from_slice(&tb[..n]);
-        // Icon palette.
-        let clut = icon.map(|icon| icon.palette).unwrap_or_else(default_clut);
-        for (i, c) in clut.iter().enumerate() {
-            hdr[T_CLUT + i * 2] = *c as u8;
-            hdr[T_CLUT + i * 2 + 1] = (*c >> 8) as u8;
-        }
-        let base = phys_block as u16 * FRAMES_PER_BLOCK as u16;
-        self.dev.write_frame(base, &hdr)?;
-
-        // Icon pixels in the next frame.
-        let mut pixels = [0u8; FRAME_SIZE];
-        match icon {
-            Some(icon) => pixels.copy_from_slice(&icon.pixels),
-            None => default_icon(&mut pixels),
-        }
-        self.dev.write_frame(base + 1, &pixels)?;
-        Ok(())
+        Fs::write(
+            &mut self.dev,
+            name.as_bytes(),
+            title.as_bytes(),
+            stored,
+            compressed_from,
+            &DEFAULT_ICON,
+        )
     }
 
     /// Read a save into `buf`. Returns the payload length. Transparently
     /// decompresses if the save was written with [`Card::write_compressed`]
     /// (requires the `compress` feature).
+    #[inline]
     pub fn read(&mut self, name: &str, buf: &mut [u8]) -> Result<usize> {
-        let name = name.as_bytes();
-        let first = self.find(name)?.ok_or(Error::NotFound)?;
-        let chain = self.chain(first)?;
-        let blocks = &chain.blocks[..chain.len];
-
-        let mut cur = DataCursor::new(blocks);
-        let mut hdr = [0u8; CONTAINER_LEN];
-        cur.read_exact(&mut self.dev, &mut hdr)?;
-        if hdr[0..4] != CONTAINER_MAGIC {
-            return Err(Error::BadContainer);
-        }
-        let flags = hdr[4];
-        let raw_len = read_u32(&hdr[8..]) as usize;
-        let stored_len = read_u32(&hdr[12..]) as usize;
-        if buf.len() < raw_len {
-            return Err(Error::BufferTooSmall);
-        }
-
-        if flags & FLAG_COMPRESSED == 0 {
-            // Writer invariant: uncompressed saves store the payload verbatim,
-            // so the two lengths must agree. A mismatch means a corrupt header;
-            // reject it instead of trusting stored_len (which was never checked
-            // against buf and could slice out of bounds).
-            if stored_len != raw_len {
-                return Err(Error::BadContainer);
-            }
-            cur.read_exact(&mut self.dev, &mut buf[..stored_len])?;
-            return Ok(stored_len);
-        }
-
-        // Compressed: stream the compressed bytes straight into the LZSS decoder,
-        // which uses `buf` itself as the history window (no scratch needed).
-        #[cfg(feature = "compress")]
-        {
-            let mut remaining = stored_len;
-            // A transport error ends the input the way a short stream does, so
-            // keep it: a card pulled mid-load is not a codec fault.
-            let mut transport_error = None;
-            let produced = crate::compress::decompress_from(
-                || {
-                    if remaining == 0 {
-                        return None;
-                    }
-                    remaining -= 1;
-                    match cur.next_byte(&mut self.dev) {
-                        Ok(byte) => Some(byte),
-                        Err(e) => {
-                            transport_error = Some(e);
-                            None
-                        }
-                    }
-                },
-                &mut buf[..raw_len],
-            );
-            if let Some(e) = transport_error {
-                return Err(e);
-            }
-            let produced = produced.ok_or(Error::Compression)?;
-            if produced != raw_len {
-                return Err(Error::Compression);
-            }
-            Ok(raw_len)
-        }
-        #[cfg(not(feature = "compress"))]
-        {
-            let _ = stored_len;
-            Err(Error::Compression)
-        }
+        Fs::read(&mut self.dev, name.as_bytes(), buf)
     }
 }
 
@@ -1047,6 +1369,7 @@ impl<B: Block> Card<B> {
 // Name / title helpers.
 // --------------------------------------------------------------------------
 
+#[optimize(size)]
 fn validate_name(name: &[u8]) -> Result<()> {
     if name.is_empty() || name.len() > MAX_NAME_LEN {
         return Err(Error::BadName);
@@ -1057,19 +1380,33 @@ fn validate_name(name: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn validate_title(title: &str) -> Result<()> {
+#[optimize(size)]
+fn validate_title(title: &[u8]) -> Result<()> {
     if title.is_empty() || title.len() > 32 {
         return Err(Error::BadName);
     }
     Ok(())
 }
 
-fn entry_name_eq(entry: &[u8; FRAME_SIZE], name: &[u8]) -> bool {
-    let mut buf = [0u8; MAX_NAME_LEN + 1];
-    let len = copy_entry_name(entry, &mut buf) as usize;
-    &buf[..len] == name
+/// `title` as the BIOS card manager draws it: double-width Shift-JIS, two bytes a character. Its
+/// letters and digits start at 8260h, 8281h and 824Fh; a hyphen is 817Ch and anything else a
+/// double-width space. The title is encoded here, before the frame is written, and not in a game's
+/// own [`Block`]: every frame is compared with what was sent, so one changed on its way fails.
+#[optimize(size)]
+fn encode_title(title: &[u8], out: &mut [u8]) {
+    for (to, &c) in out.chunks_exact_mut(2).zip(title) {
+        let code = match c {
+            b'0'..=b'9' => 0x824f + u16::from(c - b'0'),
+            b'A'..=b'Z' => 0x8260 + u16::from(c - b'A'),
+            b'a'..=b'z' => 0x8281 + u16::from(c - b'a'),
+            b'-' => 0x817c,
+            _ => 0x8140,
+        };
+        to.copy_from_slice(&code.to_be_bytes());
+    }
 }
 
+#[optimize(size)]
 fn copy_entry_name(entry: &[u8; FRAME_SIZE], out: &mut [u8; MAX_NAME_LEN + 1]) -> u8 {
     let mut len = 0;
     while len < MAX_NAME_LEN {
@@ -1087,33 +1424,26 @@ fn copy_entry_name(entry: &[u8; FRAME_SIZE], out: &mut [u8; MAX_NAME_LEN + 1]) -
 // Default icon (a simple framed disk so saves are visible in the manager).
 // --------------------------------------------------------------------------
 
-/// 16-entry BGR555 palette: transparent, frame, fill, accent.
-fn default_clut() -> [u16; 16] {
-    let mut c = [0u16; 16];
-    c[0] = 0x0000; // background
-    c[1] = 0x7fff; // white frame
-    c[2] = 0x7c00; // blue fill (BGR555: blue in high bits)
-    c[3] = 0x03ff; // yellow accent
-    c
-}
-
-/// Draw a 16x16 4bpp icon: a bordered blue square with an accent corner.
-fn default_icon(out: &mut [u8; FRAME_SIZE]) {
-    for y in 0..16usize {
-        for x in 0..16usize {
-            let idx: u8 = if x == 0 || x == 15 || y == 0 || y == 15 {
-                1 // frame
-            } else if (2..=5).contains(&x) && (2..=3).contains(&y) {
-                3 // accent label strip
-            } else {
-                2 // fill
-            };
-            let byte = (y * 16 + x) / 2;
-            if x & 1 == 0 {
-                out[byte] = (out[byte] & 0xf0) | idx; // low nibble = left pixel
-            } else {
-                out[byte] = (out[byte] & 0x0f) | (idx << 4); // high nibble = right
-            }
-        }
+/// The icon of a save written without one: a bordered blue square with an accent strip.
+pub(crate) static DEFAULT_ICON: SaveIcon = {
+    // 16-entry BGR555 palette: background, white frame, blue fill, yellow accent.
+    let mut palette = [0u16; 16];
+    palette[1] = 0x7fff;
+    palette[2] = 0x7c00;
+    palette[3] = 0x03ff;
+    let mut pixels = [0u8; FRAME_SIZE];
+    let mut at = 0;
+    while at < 256 {
+        let (x, y) = (at % 16, at / 16);
+        let index: u8 = if x == 0 || x == 15 || y == 0 || y == 15 {
+            1 // frame
+        } else if x >= 2 && x <= 5 && y >= 2 && y <= 3 {
+            3 // accent label strip
+        } else {
+            2 // fill
+        };
+        pixels[at / 2] |= index << (4 * (x & 1)); // low nibble = left pixel
+        at += 1;
     }
-}
+    SaveIcon::new(palette, pixels)
+};
