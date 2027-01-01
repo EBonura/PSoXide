@@ -398,8 +398,7 @@ fn init_with(dma: &mut SpuDma) {
     // Silence everything immediately -- key-off on all 24 voices
     // before we touch any other state, so nothing glitches audibly
     // on cold boot.
-    write_reg16(voice_mask::KEY_OFF_LO, 0xffff);
-    write_reg16(voice_mask::KEY_OFF_HI, 0x00ff);
+    keys::write(keys::OFF, 0x00ff_ffff);
 
     // Zero every voice register block.
     for v in 0..24 {
@@ -1014,11 +1013,13 @@ impl Voice {
     /// applying its ADSR attack phase.
     ///
     /// Example: `Voice::start(Voice::V0.mask() | Voice::V3.mask())`.
+    ///
+    /// A call right after another waits, if it must, until the SPU has taken the one before (see
+    /// [`KEY_SPACING`]), so no voice of either call is lost.
     #[doc(alias = "KON")]
     #[doc(alias = "SpuSetKey")]
     pub fn start(mask: u32) {
-        write_reg16(voice_mask::KEY_ON_LO, mask as u16);
-        write_reg16(voice_mask::KEY_ON_HI, (mask >> 16) as u16);
+        keys::write(keys::ON, mask);
     }
 
     /// Which voices have decoded a block carrying the END flag since ENDX was
@@ -1043,11 +1044,57 @@ impl Voice {
 
     /// Stop the voices whose bits are set in `mask` -- fires the
     /// release phase of the ADSR.
+    ///
+    /// Spaced like [`Voice::start`], from the last release and from the last start: a release the
+    /// SPU takes together with the start of the same voice is lost (the voice keeps sounding).
     #[doc(alias = "KOFF")]
     #[doc(alias = "SpuSetKey")]
     pub fn release(mask: u32) {
-        write_reg16(voice_mask::KEY_OFF_LO, mask as u16);
-        write_reg16(voice_mask::KEY_OFF_HI, (mask >> 16) as u16);
+        keys::write(keys::OFF, mask);
+    }
+
+    /// Release the voices in `mask` and wait until every one of their envelopes reads 0, at most
+    /// about `limit` CPU cycles (root counter 2 in its system-clock mode; 10,000,000 is about 0.3 s).
+    ///
+    /// `true` when they fell silent by themselves. At the limit the envelopes are written to 0
+    /// (which holds during a release, measured on a console 2027-01-01), the release is sent once
+    /// more and the answer is `false`: the voices are silent either way, so sound RAM under them may
+    /// be overwritten. The release is sent again now and then while waiting, in case one was not
+    /// taken. A voice's release rate decides how long this takes; set a fast one first to be quick.
+    pub fn release_until_silent(mask: u32, limit: u32) -> bool {
+        let mask = mask & 0x00ff_ffff;
+        Self::release(mask);
+        let quiet = || {
+            (0..24u32)
+                .filter(|n| mask & (1 << n) != 0)
+                .all(|n| read_reg16(voice::base(n) + voice::ADSR_LEVEL) == 0)
+        };
+        let mut last = clock();
+        let mut waited = 0u32;
+        let mut since_release = 0u32;
+        let mut spins = 0u32;
+        while !quiet() {
+            let now = clock();
+            let step = u32::from(now.wrapping_sub(last));
+            last = now;
+            waited = waited.saturating_add(step);
+            since_release = since_release.saturating_add(step);
+            spins += 1;
+            // A counter that stands still must not hold the wait for ever: a spin is at least
+            // MIN_SPIN cycles.
+            if waited >= limit || spins >= limit / keys::MIN_SPIN {
+                for n in (0..24u32).filter(|n| mask & (1 << n) != 0) {
+                    write_reg16(voice::base(n) + voice::ADSR_LEVEL, 0);
+                }
+                Self::release(mask);
+                return false;
+            }
+            if since_release >= 4 * KEY_SPACING as u32 {
+                since_release = 0;
+                Self::release(mask);
+            }
+        }
+        true
     }
 
     /// Route the voices whose bits are set in `mask` to the noise generator
@@ -1764,6 +1811,108 @@ fn finish_dma(_words: u32) -> bool {
     mock::finish()
 }
 
+/// CPU cycles two writes to the same key register (KEY ON or KEY OFF) must be apart.
+///
+/// The SPU takes each key register once every 1,536 cycles or so, and a later write replaces an
+/// earlier one it has not taken yet: measured on a console (2027-01-01), the first of two writes
+/// was lost every time at 190 cycles apart, about half the time at 890 and never at 1,690, and two
+/// starts 300 cycles apart started the first voice 5 times in 16. Emulators OR the writes together,
+/// so only a console shows it. [`Voice::start`] and [`Voice::release`] wait out the rest of this
+/// from the last write, reading root counter 2 (the system clock after the entry state; slower
+/// modes only make the wait longer). A release after a start of the same voice must wait too,
+/// or the SPU keeps the voice sounding; a start right after a release needs no wait.
+pub const KEY_SPACING: u16 = 1792;
+
+/// Root counter 2, the clock the key spacing and [`Voice::release_until_silent`] tell time by.
+#[cfg(not(test))]
+#[inline(always)]
+fn clock() -> u16 {
+    psx_io::timers::counter(psx_io::timers::Timer::Timer2)
+}
+
+#[cfg(test)]
+fn clock() -> u16 {
+    mock::clock()
+}
+
+/// The last write to each key register, for the spacing.
+mod keys {
+    use super::{clock, voice_mask, write_reg16, KEY_SPACING};
+
+    /// KEY ON.
+    pub(crate) const ON: usize = 0;
+    /// KEY OFF.
+    pub(crate) const OFF: usize = 1;
+    /// The fewest cycles one spin of a wait takes (a counter read and a compare), so a counter that
+    /// stands still ends a wait after at most `KEY_SPACING / MIN_SPIN` spins.
+    pub(crate) const MIN_SPIN: u32 = 8;
+
+    #[cfg(not(test))]
+    static mut LAST: [Option<u16>; 2] = [None; 2];
+
+    #[cfg(test)]
+    std::thread_local! {
+        static LAST: core::cell::Cell<[Option<u16>; 2]> = const { core::cell::Cell::new([None; 2]) };
+    }
+
+    #[cfg(not(test))]
+    fn last() -> [Option<u16>; 2] {
+        // SAFETY: foreground code only (the keys are not written from interrupts); a word copy.
+        unsafe { LAST }
+    }
+    #[cfg(not(test))]
+    fn set_last(v: [Option<u16>; 2]) {
+        // SAFETY: as `last`.
+        unsafe { LAST = v }
+    }
+    #[cfg(test)]
+    fn last() -> [Option<u16>; 2] {
+        LAST.with(|l| l.get())
+    }
+    #[cfg(test)]
+    fn set_last(v: [Option<u16>; 2]) {
+        LAST.with(|l| l.set(v))
+    }
+    /// Forget the writes before (tests).
+    #[cfg(test)]
+    pub(crate) fn forget() {
+        set_last([None; 2]);
+    }
+
+    /// Wait until `KEY_SPACING` cycles have passed since `since`, at most `KEY_SPACING / MIN_SPIN` spins.
+    fn wait_from(since: u16) {
+        let mut spins = 0;
+        while clock().wrapping_sub(since) < KEY_SPACING && spins < u32::from(KEY_SPACING) / MIN_SPIN
+        {
+            spins += 1;
+        }
+    }
+
+    /// Write `mask` to key register `which`, spaced from the writes it could replace or undo.
+    #[inline(never)]
+    pub(crate) fn write(which: usize, mask: u32) {
+        let mut l = last();
+        // A release waits for the last start too; a start only for the last start.
+        let after = if which == ON {
+            [l[ON], None]
+        } else {
+            [l[ON], l[OFF]]
+        };
+        for since in after.into_iter().flatten() {
+            wait_from(since);
+        }
+        let (lo, hi) = if which == ON {
+            (voice_mask::KEY_ON_LO, voice_mask::KEY_ON_HI)
+        } else {
+            (voice_mask::KEY_OFF_LO, voice_mask::KEY_OFF_HI)
+        };
+        write_reg16(lo, mask as u16);
+        write_reg16(hi, (mask >> 16) as u16);
+        l[which] = Some(clock());
+        set_last(l);
+    }
+}
+
 /// The VBlank count, which [`Upload::finish`] tells the time by. It stands
 /// still in a program without the VBlank handler, which then always waits.
 #[cfg(not(test))]
@@ -1909,10 +2058,15 @@ mod mock {
         /// Where a voice is reading, which raises the flag whenever the IRQ
         /// is enabled with its address there.
         voice_at: Option<u16>,
+        /// Root counter 2, moved on by `clock_step` at every read.
+        clock: u16,
+        clock_step: u16,
+        /// Every key register write: (register, value, counter 2 just after the write's clock read).
+        keys: Vec<(u32, u16, u16)>,
     }
 
     std::thread_local! {
-        static SPU: RefCell<Spu> = const { RefCell::new(Spu { regs: [0; 0x200], log: Vec::new(), fail_at: None, busy_stuck: false, moving: false, wedged: false, vblanks: 0, status_reads: 0, irq_flag: false, irq_clear_lag: 0, irq_lag_left: 0, voice_at: None }) };
+        static SPU: RefCell<Spu> = const { RefCell::new(Spu { regs: [0; 0x200], log: Vec::new(), fail_at: None, busy_stuck: false, moving: false, wedged: false, vblanks: 0, status_reads: 0, irq_flag: false, irq_clear_lag: 0, irq_lag_left: 0, voice_at: None, clock: 0, clock_step: 64, keys: Vec::new() }) };
     }
 
     fn slot(addr: u32) -> usize {
@@ -1923,6 +2077,10 @@ mod mock {
         SPU.with_borrow_mut(|s| {
             s.regs[slot(addr)] = value;
             s.log.push(Event::Write(addr, value));
+            if (psx_hw::spu::mask::KEY_ON_LO..=psx_hw::spu::mask::KEY_OFF_HI).contains(&addr) {
+                let at = s.clock;
+                s.keys.push((addr, value, at));
+            }
             if addr == psx_hw::spu::SPUCNT {
                 if value & psx_hw::spu::control::IRQ_ENABLE == 0 {
                     s.irq_lag_left = s.irq_clear_lag;
@@ -2019,6 +2177,29 @@ mod mock {
         SPU.with_borrow(|s| s.vblanks)
     }
 
+    /// Root counter 2 as the code under test reads it: each read moves it on by the step.
+    pub fn clock() -> u16 {
+        SPU.with_borrow_mut(|s| {
+            s.clock = s.clock.wrapping_add(s.clock_step);
+            s.clock
+        })
+    }
+
+    /// The key register writes since the last call: (register, value, counter 2 then).
+    pub fn take_keys() -> Vec<(u32, u16, u16)> {
+        SPU.with_borrow_mut(|s| core::mem::take(&mut s.keys))
+    }
+
+    /// Move root counter 2 on by `cycles` without a read.
+    pub fn advance(cycles: u16) {
+        SPU.with_borrow_mut(|s| s.clock = s.clock.wrapping_add(cycles));
+    }
+
+    /// Cycles one read of root counter 2 moves it on (0: it stands still).
+    pub fn set_clock_step(step: u16) {
+        SPU.with_borrow_mut(|s| s.clock_step = step);
+    }
+
     /// Let `vblanks` go by; the started transfer lands meanwhile.
     pub fn lands_after(vblanks: u32) {
         SPU.with_borrow_mut(|s| {
@@ -2061,6 +2242,9 @@ mod mock {
             s.irq_clear_lag = 0;
             s.irq_lag_left = 0;
             s.voice_at = None;
+            s.clock = 0;
+            s.clock_step = 64;
+            s.keys.clear();
             s.regs[slot(psx_hw::spu::SPUCNT)] = spucnt;
         });
     }
@@ -2077,6 +2261,121 @@ mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
+
+    const KON: u32 = voice_mask::KEY_ON_LO;
+    const KOFF: u32 = voice_mask::KEY_OFF_LO;
+
+    fn fresh_keys() {
+        mock::reset(0);
+        keys::forget();
+    }
+
+    /// Counter 2 at each write to `reg`'s low half.
+    fn times(log: &[(u32, u16, u16)], reg: u32) -> Vec<u16> {
+        log.iter().filter(|k| k.0 == reg).map(|k| k.2).collect()
+    }
+
+    #[test]
+    fn a_start_right_after_a_start_waits_for_the_spu_to_take_the_first() {
+        fresh_keys();
+        Voice::start(1 << 21);
+        Voice::start(1 << 22 | 1 << 3);
+        let log = mock::take_keys();
+        let t = times(&log, KON);
+        assert_eq!(t.len(), 2);
+        assert!(t[1].wrapping_sub(t[0]) >= KEY_SPACING, "{log:x?}");
+        // Both halves of each call, the second call's bits as given.
+        assert!(log.contains(&(voice_mask::KEY_ON_HI, 0x40, t[1])));
+        assert!(log.contains(&(KON, 1 << 3, t[1])));
+    }
+
+    #[test]
+    fn a_release_right_after_a_start_waits_too_but_a_start_after_a_release_does_not() {
+        fresh_keys();
+        Voice::start(1 << 4);
+        Voice::release(1 << 4);
+        let log = mock::take_keys();
+        let (on, off) = (times(&log, KON), times(&log, KOFF));
+        assert!(off[0].wrapping_sub(on[0]) >= KEY_SPACING, "{log:x?}");
+        mock::advance(KEY_SPACING);
+        Voice::release(1 << 5);
+        Voice::start(1 << 5);
+        let log = mock::take_keys();
+        let (on, off) = (times(&log, KON), times(&log, KOFF));
+        assert!(on[0].wrapping_sub(off[0]) < KEY_SPACING, "{log:x?}");
+    }
+
+    #[test]
+    fn three_releases_in_a_row_are_all_spaced() {
+        fresh_keys();
+        for n in [21, 22, 23] {
+            Voice::release(1 << n);
+        }
+        let t = times(&mock::take_keys(), KOFF);
+        assert_eq!(t.len(), 3);
+        assert!(
+            t.windows(2).all(|w| w[1].wrapping_sub(w[0]) >= KEY_SPACING),
+            "{t:?}"
+        );
+    }
+
+    #[test]
+    fn writes_far_apart_do_not_wait() {
+        fresh_keys();
+        Voice::start(1);
+        mock::advance(KEY_SPACING);
+        let before = mock::clock();
+        Voice::start(2);
+        let t = times(&mock::take_keys(), KON);
+        assert!(t[1].wrapping_sub(before) < 4 * 64, "{t:?} from {before}");
+    }
+
+    #[test]
+    fn a_counter_that_stands_still_does_not_hang_the_keys() {
+        fresh_keys();
+        mock::set_clock_step(0);
+        Voice::start(1);
+        Voice::start(2);
+        Voice::release(3);
+        assert_eq!(mock::take_keys().len(), 6);
+    }
+
+    #[test]
+    fn release_until_silent_ends_at_once_when_the_voices_are_quiet() {
+        fresh_keys();
+        assert!(Voice::release_until_silent(1 << 21 | 1 << 22, 10_000_000));
+        assert_eq!(times(&mock::take_keys(), KOFF).len(), 1);
+    }
+
+    #[test]
+    fn release_until_silent_forces_the_envelopes_to_zero_at_the_limit() {
+        fresh_keys();
+        for n in [21u32, 22] {
+            mock::write(voice::base(n) + voice::ADSR_LEVEL, 0x3000);
+        }
+        assert!(!Voice::release_until_silent(1 << 21 | 1 << 22, 100_000));
+        for n in [21u32, 22] {
+            assert_eq!(mock::reg(voice::base(n) + voice::ADSR_LEVEL), 0);
+        }
+        let off = times(&mock::take_keys(), KOFF);
+        // The first release, the ones sent again while waiting, and one after the forced end.
+        assert!(off.len() > 3, "{off:?}");
+        assert!(
+            off.windows(2)
+                .all(|w| w[1].wrapping_sub(w[0]) >= KEY_SPACING),
+            "{off:?}"
+        );
+    }
+
+    #[test]
+    fn release_until_silent_ends_with_a_counter_that_stands_still() {
+        fresh_keys();
+        mock::set_clock_step(0);
+        mock::write(voice::base(23) + voice::ADSR_LEVEL, 1);
+        assert!(!Voice::release_until_silent(1 << 23, 100_000));
+        assert_eq!(mock::reg(voice::base(23) + voice::ADSR_LEVEL), 0);
+    }
 
     #[test]
     fn the_driver_is_its_token_and_gives_it_back() {
