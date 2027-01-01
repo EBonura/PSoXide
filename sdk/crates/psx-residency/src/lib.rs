@@ -120,7 +120,10 @@
 //! assert!(residency.is_resident(region));
 //! ```
 #![no_std]
-#![cfg_attr(target_arch = "mips", feature(asm_experimental_arch))]
+#![cfg_attr(
+    target_arch = "mips",
+    feature(asm_experimental_arch, optimize_attribute)
+)]
 
 #[cfg(test)]
 extern crate std;
@@ -142,6 +145,6 @@ pub use backoff::Backoff;
 pub use buffer::PageBuffer;
 pub use config::{CategoryConfig, Config, PoolConfig};
 pub use engine::{Residency, State, StepReport, Totals, Wanted, WindowStats};
-pub use host::{Eviction, Extent, Host, ReadOutcome, ReadRequest, RequestId, Submit};
+pub use host::{Eviction, Extent, Host, Nook, ReadOutcome, ReadRequest, RequestId, Submit};
 pub use key::{Category, Class, ResourceKey};
 pub use pool::{Fragmentation, Handle, Moved, PagePool, PageRun, Placement, PAGE_BYTES};

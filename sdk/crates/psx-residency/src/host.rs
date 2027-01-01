@@ -100,9 +100,28 @@ impl Eviction {
     };
 }
 
+/// Where a run may go in its pool. Runs that never move cut what is free into
+/// pieces, and the long one that comes next may then fit nowhere, for good.
+/// Keys that only lie at the ends, or beside one that does, leave one piece.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Nook {
+    /// The shortest gap that has room for it.
+    Anywhere,
+    /// Right beside a wanted key at an end that has a nook too, or at an end if
+    /// there is none.
+    Packed,
+    /// The same, but at an end if one can be had.
+    PackedLast,
+    /// At an end or nowhere.
+    End,
+}
+
 /// Everything the engine needs from the game, the region graph and the
 /// transport. One value implements it; the engine borrows it for a call.
 pub trait Host {
+    /// Whether pages can move at all. If not, nothing of that is compiled.
+    const MOVES: bool = true;
+
     /// Disc position and size of `key`, or `None` when the key is unknown.
     fn extent(&self, key: ResourceKey) -> Option<Extent>;
 
@@ -110,6 +129,11 @@ pub trait Host {
     /// [`crate::Wanted::distance`]. Asked only for resident resources the
     /// current wanted list did not mention, when eviction needs to rank them.
     fn walk_distance(&self, key: ResourceKey) -> u32;
+
+    /// Where `key` may lie, asked for at that distance. See [`Nook`].
+    fn nook(&self, _key: ResourceKey, _distance: u32) -> Nook {
+        Nook::Anywhere
+    }
 
     /// Whether the transport can take another request right now.
     fn can_accept(&self) -> bool {

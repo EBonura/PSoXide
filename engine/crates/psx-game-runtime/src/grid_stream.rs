@@ -24,7 +24,7 @@ use core::mem::MaybeUninit;
 
 use psx_grid::RoomRecord;
 use psx_residency::{
-    Category, CategoryConfig, Class, Config, Eviction, Extent, Host, Placement, PoolConfig,
+    Category, CategoryConfig, Class, Config, Eviction, Extent, Host, Nook, Placement, PoolConfig,
     ReadOutcome, ReadRequest, RequestId, Residency, ResourceKey, State, Submit, Wanted, PAGE_BYTES,
 };
 
@@ -211,6 +211,25 @@ pub struct GridStreamer<const ENTRIES: usize, T: RoomTransport> {
     base_lba: u32,
     started: bool,
     counters: StreamCounters,
+    /// See [`Self::keep_at_an_end`]. `u16::MAX`: none.
+    at_an_end: u16,
+    /// See [`Self::pack`].
+    pack: Pack,
+}
+
+/// Where rooms go in the pool. How far away a room is asked for says how, for
+/// that is all a caller tells about it anyway.
+#[derive(Copy, Clone, Debug)]
+pub struct Pack {
+    /// Rooms with a number below this lie at an end of the pool, or right
+    /// beside one that does and is wanted.
+    pub below: u16,
+    /// From 1 up to this distance they only lie beside another if neither end
+    /// can be had: those that stay while all round them changes.
+    pub last: u32,
+    /// From this distance on they come to an end or not at all: those that are
+    /// asked for early, when what they would lie beside may soon go.
+    pub early: u32,
 }
 
 impl<const ENTRIES: usize, T: RoomTransport> GridStreamer<ENTRIES, T> {
@@ -230,7 +249,29 @@ impl<const ENTRIES: usize, T: RoomTransport> GridStreamer<ENTRIES, T> {
                 failed_reads: 0,
                 short_windows: 0,
             },
+            at_an_end: u16::MAX,
+            pack: Pack {
+                below: 0,
+                last: 0,
+                early: u32::MAX,
+            },
         }
+    }
+
+    /// Room `room` only ever goes to the first or the last pages of the pool,
+    /// so that the rest stays one piece while it is there. For a room that is
+    /// held across a change of everything around it. Rooms never move, so
+    /// anywhere else it could leave no gap for a large one, for good.
+    pub fn keep_at_an_end(&mut self, room: u16) {
+        self.at_an_end = room;
+    }
+
+    /// From here on rooms lie side by side from the ends of the pool, so what
+    /// is free stays in one piece, and a large room finds a gap whichever of
+    /// the others are there. A caller that wants them in order of their length
+    /// loses nothing by it.
+    pub fn pack(&mut self, pack: Pack) {
+        self.pack = pack;
     }
 
     /// Start streaming into `pool` (page memory, a whole number of 2 KiB
@@ -345,6 +386,7 @@ impl<const ENTRIES: usize, T: RoomTransport> GridStreamer<ENTRIES, T> {
     /// `rooms` are the level's room records (the sectors to read), and
     /// `distance` answers the walk distance of a resident room the wanted list
     /// did not name.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     pub fn step(
         &mut self,
         transport: &mut T,
@@ -387,6 +429,8 @@ impl<const ENTRIES: usize, T: RoomTransport> GridStreamer<ENTRIES, T> {
             flight: &mut self.flight,
             distance,
             refused: 0,
+            at_an_end: self.at_an_end,
+            pack: self.pack,
         };
         // SAFETY: `start` ran.
         let report =
@@ -432,6 +476,7 @@ impl<const ENTRIES: usize, T: RoomTransport> GridStreamer<ENTRIES, T> {
     /// chunk and make it resident), and mark it resident when that succeeds.
     /// Returns the room installed. A room that fails to install backs off and
     /// is read again later.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     pub fn install_next(
         &mut self,
         install: &mut dyn FnMut(u16, &'static [u8]) -> bool,
@@ -486,9 +531,13 @@ struct RoomHost<'a, T: RoomTransport> {
     flight: &'a mut [Flight<T::Ticket>; FLIGHT],
     distance: &'a dyn Fn(u16) -> u32,
     refused: u32,
+    at_an_end: u16,
+    pack: Pack,
 }
 
 impl<T: RoomTransport> Host for RoomHost<'_, T> {
+    const MOVES: bool = false;
+
     fn extent(&self, key: ResourceKey) -> Option<Extent> {
         let record = self.rooms.get(key.index() as usize)?;
         let sectors = u32::from(record.pack_sectors);
@@ -502,6 +551,20 @@ impl<T: RoomTransport> Host for RoomHost<'_, T> {
 
     fn walk_distance(&self, key: ResourceKey) -> u32 {
         (self.distance)(key.index() as u16)
+    }
+
+    fn nook(&self, key: ResourceKey, distance: u32) -> Nook {
+        if key.index() == u32::from(self.at_an_end) {
+            Nook::End
+        } else if key.index() >= u32::from(self.pack.below) {
+            Nook::Anywhere
+        } else if distance >= self.pack.early {
+            Nook::End
+        } else if (1..=self.pack.last).contains(&distance) {
+            Nook::PackedLast
+        } else {
+            Nook::Packed
+        }
     }
 
     fn can_accept(&self) -> bool {
@@ -731,6 +794,214 @@ mod tests {
         assert!(!s.has_work(&mut t), "the other read is still pending");
         t.fail(1);
         assert!(s.has_work(&mut t), "a failed read also needs a step");
+    }
+
+    /// Reads `wanted` until nothing more comes, and says whether all of it is there.
+    fn all_come(s: &mut GridStreamer<24, Script>, rooms: &[RoomRecord], wanted: &[u16]) -> bool {
+        let mut t = Script::default();
+        let list: Vec<_> = wanted.iter().map(|&r| want(r, Class::Demand, 0)).collect();
+        for _ in 0..12 {
+            s.step(&mut t, rooms, &list, &|_| u32::MAX, &mut |_| {});
+            for n in t.pending() {
+                t.finish(n, 0);
+            }
+            s.step(&mut t, rooms, &list, &|_| u32::MAX, &mut |_| {});
+            while s.install_next(&mut |_, _| true).is_some() {}
+        }
+        wanted.iter().all(|&r| s.is_resident(r))
+    }
+
+    /// One piece of 88 pages beside room 1: the read is refused, what it made way for is gone.
+    fn clear(s: &mut GridStreamer<24, Script>, rooms: &mut [RoomRecord], key: u16) {
+        let mut t = Script {
+            full_at: 1,
+            ..Script::default()
+        };
+        // SAFETY: never written to.
+        unsafe { t.submit(0, 0, core::ptr::null_mut(), false) };
+        let size = core::mem::replace(&mut rooms[key as usize].pack_sectors, 88);
+        let list = [want(1, Class::Demand, 0), want(key, Class::Demand, 0)];
+        s.step(&mut t, rooms, &list, &|_| u32::MAX, &mut |_| {});
+        rooms[key as usize].pack_sectors = size;
+    }
+
+    #[test]
+    fn a_room_kept_at_an_end_leaves_one_piece_wherever_the_last_one_lies() {
+        // A room she still stands in, the passage, the two rooms behind it, two halls, small ones.
+        let sizes = [16, 26, 64, 24, 45, 20, 8, 8, 1];
+        let mut sector = 0;
+        let mut rooms = Vec::new();
+        for n in sizes {
+            rooms.push(RoomRecord {
+                pack_sector: sector,
+                pack_sectors: n,
+                ..RoomRecord::default()
+            });
+            sector += u32::from(n);
+        }
+        let mut stuck = 0;
+        for ends in [false, true] {
+            for before in 0..=116u16 {
+                let mut s = GridStreamer::<24, Script>::new();
+                s.start(pool(132), BASE, 0);
+                if ends {
+                    s.keep_at_an_end(1);
+                }
+                // Something of that length lies before the room she is in.
+                rooms[8].pack_sectors = before;
+                assert!(before == 0 || all_come(&mut s, &rooms, &[8]));
+                assert!(all_come(
+                    &mut s,
+                    &rooms,
+                    if before == 0 { &[0] } else { &[8, 0] }
+                ));
+                let first = all_come(&mut s, &rooms, &[0, 1]);
+                let halls = first && all_come(&mut s, &rooms, &[1, 0, 4, 5]);
+                clear(&mut s, &mut rooms, 2);
+                let through = halls
+                    && all_come(&mut s, &rooms, &[1, 3, 6])
+                    && all_come(&mut s, &rooms, &[1, 3, 2]);
+                clear(&mut s, &mut rooms, 4);
+                let back = through
+                    && all_come(&mut s, &rooms, &[1, 5, 7])
+                    && all_come(&mut s, &rooms, &[1, 5, 4, 0]);
+                assert!(
+                    !ends || first && through && back,
+                    "{before} pages before it: {first} {halls} {through} {back}"
+                );
+                stuck += usize::from(!ends && !back);
+            }
+        }
+        assert!(stuck > 0, "without the rule some places leave no gap");
+        std::println!("{stuck} of 117 places leave no gap without the rule");
+    }
+
+    /// The same, asked for by length. One that is there makes way for a longer one that isn't, unless it `stays`.
+    fn all_come_by_length(
+        s: &mut GridStreamer<24, Script>,
+        rooms: &[RoomRecord],
+        wanted: &[u16],
+        stays: Option<u16>,
+    ) -> bool {
+        let mut t = Script::default();
+        let rank = |r: u16| 100 - u32::from(rooms[r as usize].pack_sectors);
+        for _ in 0..16 {
+            let missing = wanted.iter().filter(|&&r| !s.is_resident(r));
+            let most = missing.map(|&r| rank(r)).min().unwrap_or(400);
+            let list: Vec<_> = wanted
+                .iter()
+                .map(|&r| {
+                    if stays == Some(r) && s.is_resident(r) {
+                        want(r, Class::Demand, 0)
+                    } else if s.is_resident(r) && rank(r) > most {
+                        want(r, Class::Lead, rank(r))
+                    } else {
+                        want(r, Class::Demand, rank(r))
+                    }
+                })
+                .collect();
+            s.step(&mut t, rooms, &list, &|_| u32::MAX, &mut |_| {});
+            for n in t.pending() {
+                t.finish(n, 0);
+            }
+            s.step(&mut t, rooms, &list, &|_| u32::MAX, &mut |_| {});
+            while s.install_next(&mut |_, _| true).is_some() {}
+        }
+        wanted.iter().all(|&r| s.is_resident(r))
+    }
+
+    #[test]
+    fn packed_rooms_leave_one_piece() {
+        // A hall with two small rooms, the yard behind it, the heap behind that, and lots all round.
+        let sizes = [42, 20, 15, 55, 61, 8, 8, 8, 8, 8, 8, 8];
+        let mut sector = 0;
+        let mut rooms = Vec::new();
+        for n in sizes {
+            rooms.push(RoomRecord {
+                pack_sector: sector,
+                pack_sectors: n,
+                ..RoomRecord::default()
+            });
+            sector += u32::from(n);
+        }
+        let mut stuck = [0, 0];
+        for packs in [false, true] {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                for lots in 0..=7u16 {
+                    let mut s = GridStreamer::<24, Script>::new();
+                    s.start(pool(132), BASE, 0);
+                    if packs {
+                        s.pack(Pack {
+                            below: 5,
+                            last: 99,
+                            early: 400,
+                        });
+                    }
+                    let before: Vec<u16> = (5..5 + lots).collect();
+                    assert!(all_come(&mut s, &rooms, &before));
+                    let mut come = |wanted: &[u16], stays| {
+                        if packs {
+                            all_come_by_length(&mut s, &rooms, wanted, stays)
+                        } else {
+                            all_come(&mut s, &rooms, wanted)
+                        }
+                    };
+                    for n in 1..=3 {
+                        assert!(come(&order[..n], Some(order[0])));
+                    }
+                    let on = come(&[0, 1, 2], None)
+                        && come(&[0, 3], Some(0))
+                        && come(&[3, 4], Some(3))
+                        && come(&[4, 3], Some(4))
+                        && come(&[3, 0], Some(3))
+                        && come(&[0, 1, 2], Some(0));
+                    stuck[usize::from(packs)] += usize::from(!on);
+                }
+            }
+        }
+        assert!(stuck[0] > 0, "without the rule some orders leave no gap");
+        assert_eq!(stuck[1], 0, "of 48 orders, {} without the rule", stuck[0]);
+    }
+
+    #[test]
+    fn early_rooms_only_come_to_an_end() {
+        let rooms = rooms(4, 20);
+        let mut s = GridStreamer::<24, Script>::new();
+        s.start(pool(100), BASE, 0);
+        s.pack(Pack {
+            below: 4,
+            last: 99,
+            early: 400,
+        });
+        assert!(all_come(&mut s, &rooms, &[0]));
+        // This one prefers an end, any other would lie beside the first.
+        let mut t = Script::default();
+        let list = [
+            want(0, Class::Demand, 0),
+            want(1, Class::Demand, 1),
+            want(2, Class::Lead, 400),
+        ];
+        s.step(&mut t, &rooms, &list[..2], &|_| u32::MAX, &mut |_| {});
+        assert!(s.is_loading(1));
+        s.step(&mut t, &rooms, &list, &|_| u32::MAX, &mut |_| {});
+        assert!(!s.is_loading(2), "both ends are taken");
+        let mut s = GridStreamer::<24, Script>::new();
+        s.start(pool(100), BASE, 0);
+        s.pack(Pack {
+            below: 4,
+            last: 99,
+            early: 400,
+        });
+        assert!(all_come(&mut s, &rooms, &[0, 1]));
+        s.step(&mut t, &rooms, &list[2..], &|_| u32::MAX, &mut |_| {});
+        assert!(s.is_loading(2), "side by side they leave one end free");
     }
 
     #[test]

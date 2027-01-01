@@ -2,7 +2,7 @@
 //! and what to evict to make room.
 
 use crate::config::Config;
-use crate::host::{Eviction, Extent, Host, ReadOutcome, ReadRequest, RequestId, Submit};
+use crate::host::{Eviction, Extent, Host, Nook, ReadOutcome, ReadRequest, RequestId, Submit};
 use crate::key::{Class, ResourceKey};
 use crate::pool::{Handle, PagePool, PageRun, Placement};
 
@@ -215,6 +215,8 @@ struct RunInfo {
     tier: Option<u8>,
     distance: u32,
     last_used: u32,
+    /// Lies at an end, stays for now and has a nook as well.
+    firm: bool,
 }
 
 const EMPTY_RUN_INFO: RunInfo = RunInfo {
@@ -224,6 +226,7 @@ const EMPTY_RUN_INFO: RunInfo = RunInfo {
     tier: None,
     distance: 0,
     last_used: 0,
+    firm: false,
 };
 
 /// Residency of streamed resources over page pools.
@@ -513,6 +516,7 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
 
     // ---- table management ------------------------------------------------
 
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     fn ensure_entry(&mut self, key: ResourceKey) -> Option<usize> {
         if let Some(index) = self.find_entry(key) {
             return Some(index);
@@ -729,6 +733,7 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
         sink.len
     }
 
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     fn evict_entry(&mut self, index: usize, sink: &mut EvictionSink<'_>) {
         let entry = self.entries[index];
         if let Some((handle, run)) = self.free_pages_of(index) {
@@ -758,6 +763,7 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
     /// room is made by moving pages or by evicting; evictions are written to
     /// `evictions` and the step never evicts more than fits there. Apply them
     /// (unlink, drop cached views) before reading resident data again.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     pub fn step<H: Host>(
         &mut self,
         wanted: &[Wanted],
@@ -1021,6 +1027,7 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
             .count()
     }
 
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     fn cancel_least_urgent<H: Host>(
         &mut self,
         demand: Wanted,
@@ -1077,6 +1084,7 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
     /// not be evicted for it. 0: unwanted and beyond the keep radius. 1:
     /// unwanted inside the hysteresis band. 2: wanted this window, but at a
     /// lower priority than the requester.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     fn victim_tier<H: Host>(
         &mut self,
         index: usize,
@@ -1119,6 +1127,7 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
 
     /// The best victim among entries of `category` not already `chosen`:
     /// lowest tier, then farthest, then least recently used, then lowest key.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     fn best_victim<H: Host>(
         &mut self,
         category: usize,
@@ -1156,6 +1165,7 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
 
     /// Find or make room for `extent.pages` contiguous pages for `key`.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     fn place<H: Host>(
         &mut self,
         key: ResourceKey,
@@ -1191,13 +1201,16 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
             held_entries -= 1;
         }
 
+        let nook = host.nook(key, requester.distance);
+        let packs = nook != Nook::Anywhere;
         // 2. Free room already fits.
-        if chosen_count == 0 && self.pools[pool_number].live_count() < SLOTS {
+        if !packs && chosen_count == 0 && self.pools[pool_number].live_count() < SLOTS {
             if let Some(allocation) = self.pools[pool_number].allocate(pages) {
                 return Some(allocation);
             }
             // 3. Enough free pages but scattered: slide movable runs down.
-            while self.pools[pool_number].free_pages() >= pages
+            while H::MOVES
+                && self.pools[pool_number].free_pages() >= pages
                 && self.pools[pool_number].find_fit(pages).is_none()
                 && !budget.is_exhausted()
             {
@@ -1227,9 +1240,11 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
                 tier: None,
                 distance: 0,
                 last_used: 0,
+                firm: false,
             };
             live += 1;
         }
+        let capacity = self.pools[pool_number].capacity_pages();
         for run in info.iter_mut().take(live) {
             if run.entry == NO_ENTRY {
                 continue;
@@ -1241,10 +1256,17 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
                 self.victim_tier(run.entry, requester, host, budget)
             };
             run.tier = tier;
-            run.distance = self.entries[run.entry].distance;
-            run.last_used = self.entries[run.entry].last_used;
+            let entry = &self.entries[run.entry];
+            run.distance = entry.distance;
+            run.last_used = entry.last_used;
+            run.firm = packs
+                && nook != Nook::End
+                && (run.first == 0 || run.first + run.count == capacity)
+                && entry.wanted_epoch == self.epoch
+                && !chosen[run.entry]
+                && host.nook(entry.key, entry.distance) != Nook::Anywhere;
         }
-        let capacity = self.pools[pool_number].capacity_pages();
+        let firm = |n: usize| info.get(n).is_some_and(|run| run.firm);
         let mut best: Option<(WindowCost, usize, usize)> = None;
         for start in 0..=live {
             let left = if start == 0 {
@@ -1264,9 +1286,18 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
                     capacity
                 };
                 let victims = end - start;
-                if right - left >= pages && (victims > 0 || !need_slot) {
+                // One that is packed takes the first pages or the last, or those beside its neighbour.
+                let end_free = start == 0 || right == capacity;
+                let beside = firm(start.wrapping_sub(1)) || firm(end);
+                let fits = right - left >= pages && (!packs || end_free || beside);
+                if fits && (victims > 0 || !need_slot) {
+                    let away = match nook {
+                        Nook::Packed => !beside,
+                        Nook::PackedLast => !end_free,
+                        _ => false,
+                    };
                     let cost = (
-                        max_tier,
+                        max_tier + if away { 4 } else { 0 },
                         victims as u32,
                         if victims == 0 {
                             0
@@ -1292,6 +1323,20 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
             }
         }
         let (_, start, end) = best?;
+        let right = if end < live {
+            info[end].first
+        } else {
+            capacity
+        };
+        // Beside its neighbour one leaves the end free, for those that go nowhere else.
+        let ends = nook != Nook::Packed;
+        let first = if start == 0 && (ends || !firm(end)) {
+            0
+        } else if start == 0 || (right == capacity && ends) || !firm(start - 1) {
+            right - pages
+        } else {
+            info[start - 1].first + info[start - 1].count
+        };
         for run in &info[start..end] {
             if !chosen[run.entry] {
                 chosen[run.entry] = true;
@@ -1307,7 +1352,9 @@ impl<const ENTRIES: usize, const SLOTS: usize, const CATEGORIES: usize>
                 self.evict_entry(index, sink);
             }
         }
-        let allocation = self.pools[pool_number].allocate(pages);
+        let pool = &mut self.pools[pool_number];
+        let first = if packs { first } else { pool.find_fit(pages)? };
+        let allocation = pool.allocate_at(first, pages);
         debug_assert!(allocation.is_some(), "a window was cleared for this run");
         allocation
     }

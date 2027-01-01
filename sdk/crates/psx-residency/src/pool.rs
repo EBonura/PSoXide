@@ -214,6 +214,7 @@ impl<const SLOTS: usize> PagePool<SLOTS> {
 
     /// Allocate an exact contiguous range without moving existing allocations.
     /// This supports consumers whose code windows constrain placement.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     pub fn allocate_at(&mut self, first: u32, page_count: u32) -> Option<(Handle, PageRun)> {
         let end = first.checked_add(page_count)?;
         if page_count == 0 || end > self.capacity_pages {
@@ -256,6 +257,7 @@ impl<const SLOTS: usize> PagePool<SLOTS> {
     }
 
     /// First page of the gap a run of `page_count` pages would get.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     pub fn find_fit(&self, page_count: u32) -> Option<u32> {
         if page_count == 0 || page_count > self.free_pages() {
             return None;
@@ -278,6 +280,7 @@ impl<const SLOTS: usize> PagePool<SLOTS> {
     }
 
     /// Free `handle`. `false` (and no change) when the handle is stale.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     pub fn free(&mut self, handle: Handle) -> bool {
         if !self.is_current(handle) {
             return false;
@@ -411,6 +414,7 @@ impl<const SLOTS: usize> PagePool<SLOTS> {
     /// the bytes moves them (the destination may overlap the source; copy as
     /// `memmove`). Locked runs stay put and act as barriers. One run per call,
     /// so a caller can spend a CPU budget on it. `None` when nothing can move.
+    #[cfg_attr(target_arch = "mips", optimize(size))]
     pub fn compact_step(&mut self, mut copy: impl FnMut(PageRun, u32)) -> Option<Moved> {
         let mut cursor = 0u32;
         for position in 0..self.live {
