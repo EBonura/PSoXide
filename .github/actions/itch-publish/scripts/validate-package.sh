@@ -13,6 +13,8 @@ fail() {
 : "${ITCH_USER_VERSION:?ITCH_USER_VERSION is required}"
 
 # Each game has its bin/cue channel `psx` and the CHD twin `psx-chd` of the same build.
+# 360X and QD Up are built off CI (their game data is not in the repository), so CI
+# only publishes the CHD of their released disc.
 channel="${ITCH_TARGET##*:}"
 case "${GITHUB_REPOSITORY}:${ITCH_TARGET%:*}:${channel}" in
   EBonura/voxide:bonnie-studios/voxide:psx | \
@@ -24,7 +26,9 @@ case "${GITHUB_REPOSITORY}:${ITCH_TARGET%:*}:${channel}" in
   EBonura/psxcel:bonnie-studios/psxcel:psx | \
   EBonura/psxcel:bonnie-studios/psxcel:psx-chd | \
   EBonura/quake-psx:bonnie-studios/quake-psx:psx | \
-  EBonura/quake-psx:bonnie-studios/quake-psx:psx-chd)
+  EBonura/quake-psx:bonnie-studios/quake-psx:psx-chd | \
+  EBonura/nms-restore:bonnie-studios/360x:psx-chd | \
+  EBonura/nms-restore:bonnie-studios/qd-up:psx-chd)
     ;;
   *)
     fail "${GITHUB_REPOSITORY} is not allowed to publish ${ITCH_TARGET}"

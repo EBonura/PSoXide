@@ -59,6 +59,8 @@ if [[ $# == 2 ]]; then
     EBonura/quake-psx)
       expected=quake-psx
       for f in quake-psx.exe quake-psx.provenance.json SLICNSE.TXT LICENSE THIRD_PARTY_NOTICES.md VERSION.txt; do test -s "$f"; done ;;
+    # Two games from one repository: the released disc names which.
+    EBonura/nms-restore) [[ $stem == 360x || $stem == qdup ]]; expected=$stem ;;
     *) exit 1 ;;
   esac
   [[ $stem == "$expected" ]]
