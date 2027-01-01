@@ -18,24 +18,36 @@ pub const F4_BLEND: u32 = 0x2a00_0000;
 pub const GT4_BLEND: u32 = 0x3e00_0000;
 
 #[inline(always)]
-#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.list.xy")]
+#[cfg_attr(
+    target_arch = "mips",
+    link_section = ".text.boot_inner.psx_intro.list.xy"
+)]
 pub const fn xy(x: i32, y: i32) -> u32 {
     (x as u32 & 0xffff) | (y as u32) << 16
 }
 #[inline(always)]
-#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.list.rgb")]
+#[cfg_attr(
+    target_arch = "mips",
+    link_section = ".text.boot_inner.psx_intro.list.rgb"
+)]
 pub const fn rgb(r: i32, g: i32, b: i32) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 /// `t` from `a` to `b` as 0 to 256, held outside.
 #[inline(always)]
-#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.list.span")]
+#[cfg_attr(
+    target_arch = "mips",
+    link_section = ".text.boot_inner.psx_intro.list.span"
+)]
 pub fn span(t: i32, a: i32, b: i32) -> i32 {
     ((t - a) * 256 / (b - a)).clamp(0, 256)
 }
 /// The same, eased at both ends.
 #[inline(always)]
-#[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.list.smooth")]
+#[cfg_attr(
+    target_arch = "mips",
+    link_section = ".text.boot_inner.psx_intro.list.smooth"
+)]
 pub fn smooth(t: i32, a: i32, b: i32) -> i32 {
     let u = span(t, a, b);
     (u * u >> 8) * (768 - 2 * u) >> 8
@@ -50,7 +62,10 @@ pub struct Side {
 
 impl Side {
     /// Where the GPU starts: the farthest layer.
-    #[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.list.head")]
+    #[cfg_attr(
+        target_arch = "mips",
+        link_section = ".text.boot_inner.psx_intro.list.head"
+    )]
     pub fn head(&self) -> *const u32 {
         &raw const self.heads[LAYERS]
     }
@@ -64,7 +79,10 @@ pub struct List<'a> {
 
 impl<'a> List<'a> {
     /// An empty list in `side`, which the GPU must have finished with.
-    #[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.list.new")]
+    #[cfg_attr(
+        target_arch = "mips",
+        link_section = ".text.boot_inner.psx_intro.list.new"
+    )]
     pub fn new(side: &'a mut Side) -> Self {
         side.heads[0] = END;
         for i in 1..=LAYERS {
@@ -80,7 +98,10 @@ impl<'a> List<'a> {
     /// Room for a packet of `n` words in `layer`, linked in, for the caller to fill. Within a
     /// layer the last one added is drawn first.
     #[inline(always)]
-    #[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.list.room")]
+    #[cfg_attr(
+        target_arch = "mips",
+        link_section = ".text.boot_inner.psx_intro.list.room"
+    )]
     pub fn room(&mut self, layer: usize, n: usize) -> Option<*mut u32> {
         if self.at + n + 1 > WORDS || layer > LAYERS {
             return None;
@@ -97,7 +118,10 @@ impl<'a> List<'a> {
         }
     }
 
-    #[cfg_attr(target_arch = "mips", link_section = ".text.boot_inner.psx_intro.list.add")]
+    #[cfg_attr(
+        target_arch = "mips",
+        link_section = ".text.boot_inner.psx_intro.list.add"
+    )]
     pub fn add<const N: usize>(&mut self, layer: usize, words: [u32; N]) {
         if let Some(p) = self.room(layer, N) {
             for (i, w) in words.into_iter().enumerate() {

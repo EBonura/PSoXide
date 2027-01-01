@@ -10,7 +10,11 @@ pub type Drop = (i32, i32, i32, i32);
 /// The drop below the studio lettering lights the mark.
 pub const FIRST: Drop = (50, 170, 210, 4300);
 /// Faint ones beside the mark while it holds.
-pub const FAINT: [Drop; 3] = [(98, 280, 60, 1100), (134, 40, 150, 1000), (166, 280, 170, 1000)];
+pub const FAINT: [Drop; 3] = [
+    (98, 280, 60, 1100),
+    (134, 40, 150, 1000),
+    (166, 280, 170, 1000),
+];
 /// The crossing strokes of the knot at the tip of the braid.
 pub const LAST: Drop = (210, 184, 133, 3600);
 /// The first drop falls straight in. A moving glint introduces the last splash.
