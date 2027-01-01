@@ -164,6 +164,15 @@ fn used_only_to_load(next: &[u32], r: usize) -> bool {
     true
 }
 
+/// Where a branch or a plain jump at `addr` goes. A call comes back, and clears what is known.
+fn goes_to(w: u32, addr: i64) -> Option<i64> {
+    match w >> 26 {
+        0x01 | 0x04..=0x07 => Some(addr + 4 + 4 * (w as u16 as i16 as i64)),
+        0x02 => Some((addr + 4) & !0x0fff_ffff | ((w & 0x03ff_ffff) << 2) as i64),
+        _ => None,
+    }
+}
+
 /// Scan the words of `.text` (`words` at `base`) and return every instruction outside an
 /// allowed function that touches the register or IsC. `function_at` names the function holding
 /// an address.
@@ -176,8 +185,32 @@ pub fn find_violations(
     let mut found = Vec::new();
     let mut regs = [Val::default(); 32];
     regs[0] = Val::known(0);
+    let (mut inside, mut first) = (String::new(), 0);
     for (i, &w) in words.iter().enumerate() {
         let addr = base + 4 * i as i64;
+        // After a return or a jump and its delay slot nothing runs on into the next function, so what
+        // the one before left in its registers says nothing about it. Unless one of its branches or
+        // jumps goes there: then it may bring them along. Code without a name is no function of its own.
+        let function = function_at(addr);
+        if function != inside {
+            // Behind the delay slot there may be empty words up to where the next function begins.
+            let ends = |j: usize| {
+                words[j] == 0x03e0_0008 || matches!(words[j] >> 16, 0x0800..=0x0bff | 0x1000)
+            };
+            let last = words[..i].iter().rposition(|&w| w != 0);
+            if last.is_some_and(|j| j + 1 < i && ends(j) || j > 0 && ends(j - 1))
+                && !function.starts_with("<unnamed")
+                && !words[first..i].iter().enumerate().any(|(n, &w)| {
+                    goes_to(w, base + 4 * (first + n) as i64)
+                        .is_some_and(|to| function_at(to) == function)
+                })
+            {
+                regs = [Val::default(); 32];
+                regs[0] = Val::known(0);
+                first = i;
+            }
+            inside = function;
+        }
         let op = w >> 26;
         let rs = ((w >> 21) & 31) as usize;
         let rt = ((w >> 16) & 31) as usize;
@@ -394,6 +427,113 @@ mod tests {
     fn run(words: &[u32], allowed: &[&str]) -> Vec<Violation> {
         let allowed: Vec<String> = allowed.iter().map(|s| s.to_string()).collect();
         find_violations(words, 0x8001_0000, &|_| "game_fn".to_string(), &allowed)
+    }
+
+    #[test]
+    fn a_jump_elsewhere_brings_nothing() {
+        // lui t0 ; j away ; nop ; b: sw: nothing of `a` gets there
+        let two = |a: i64| {
+            if a < 0x8001_000c {
+                "a"
+            } else if a < 0x8001_0010 {
+                "b"
+            } else {
+                "c"
+            }
+            .to_string()
+        };
+        assert!(find_violations(
+            &[lui(8, 0xfffe), 0x0800_4010, 0, sw(9, 8, 0x130)],
+            0x8001_0000,
+            &two,
+            &[]
+        )
+        .is_empty());
+    }
+    #[test]
+    fn empty_words_between_two_functions_change_nothing() {
+        let apart = |a: i64| match a - 0x8001_0000 {
+            0..=11 => "a".to_string(),
+            12..=19 => format!("<unnamed {a:08x}>"),
+            _ => "b".to_string(),
+        };
+        let words = [lui(4, 0xfffe), 0x03e0_0008, 0, 0, 0, sw(9, 4, 0x130)];
+        assert!(find_violations(&words, 0x8001_0000, &apart, &[]).is_empty());
+    }
+    #[test]
+    fn a_value_that_a_branch_brings_past_a_return_is_followed() {
+        // lui t0 ; beqz t1,b ; nop ; jr ra ; nop ; b: sw
+        let two = |a: i64| if a < 0x8001_0014 { "a" } else { "b" }.to_string();
+        assert_eq!(
+            find_violations(
+                &[
+                    lui(8, 0xfffe),
+                    0x1120_0003,
+                    0,
+                    0x03e0_0008,
+                    0,
+                    sw(9, 8, 0x130)
+                ],
+                0x8001_0000,
+                &two,
+                &[]
+            )
+            .len(),
+            1
+        );
+    }
+    #[test]
+    fn code_without_a_name_is_followed() {
+        let un = |a: i64| format!("<unnamed {a:08x}>");
+        assert_eq!(
+            find_violations(&[lui(8, 0xfffe), sw(9, 8, 0x130)], 0x8001_0000, &un, &[]).len(),
+            1
+        );
+    }
+    #[test]
+    fn a_value_that_falls_through_is_followed() {
+        let two = |a: i64| if a < 0x8001_0004 { "a" } else { "b" }.to_string();
+        assert_eq!(
+            find_violations(&[lui(8, 0xfffe), sw(9, 8, 0x130)], 0x8001_0000, &two, &[]).len(),
+            1
+        );
+    }
+    #[test]
+    fn a_value_that_a_jump_brings_along_is_followed() {
+        // lui t0 ; j b ; nop ; b: sw t1,0x130(t0)
+        let two = |a: i64| if a < 0x8001_000c { "a" } else { "b" }.to_string();
+        assert_eq!(
+            find_violations(
+                &[lui(8, 0xfffe), 0x0800_4003, 0, sw(9, 8, 0x130)],
+                0x8001_0000,
+                &two,
+                &[]
+            )
+            .len(),
+            1
+        );
+    }
+    #[test]
+    fn what_the_function_before_left_is_not_taken_over() {
+        // The counter of one function and the arguments of the next: 0xfffff800 and 32 times that.
+        let addiu = |rt: u32, imm: u32| 0x2400_0000 | rt << 16 | imm;
+        let words = [
+            lui(4, 0xfffe),
+            addiu(5, 0xf800),
+            0x03e0_0008,
+            0,
+            sw(9, 4, 0x130),
+        ];
+        let apart = |a: i64| {
+            if a < 0x8001_0010 {
+                "pad_begin"
+            } else {
+                "silence"
+            }
+            .to_string()
+        };
+        assert!(find_violations(&words, 0x8001_0000, &apart, &[]).is_empty());
+        assert_eq!(run(&words, &[]).len(), 1);
     }
 
     #[test]
