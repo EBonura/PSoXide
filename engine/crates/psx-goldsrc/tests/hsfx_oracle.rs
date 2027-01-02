@@ -128,6 +128,9 @@ fn frozen_hsfx_matches_shared_source() {
         "\nif addr == voice_mask::ENDX_LO { crate::ENDED.get() } else { 0 }\n",
     );
     spu = replace_body(&spu, "init", "\ncrate::record(crate::Op::Init);\n");
+    // The host has no root counter 2 for the key spacing to read: a clock that
+    // stands still, whose waits end at their spin limit.
+    spu = replace_body(&spu, "clock", "\n0\n");
     spu = replace_body(
         &spu,
         "upload_adpcm",
