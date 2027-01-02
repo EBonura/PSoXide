@@ -42,7 +42,7 @@ pub mod voice {
     pub const ADSR_LO: u32 = 0x8;
     /// Offset of the high half of the ADSR word.
     pub const ADSR_HI: u32 = 0xa;
-    /// Offset of the current envelope level (read only).
+    /// Offset of the current envelope level. Writable: 0 written during a release stays 0 (console, 2027-01-01).
     pub const ADSR_LEVEL: u32 = 0xc;
     /// Offset of the loop repeat address (`address / 8`).
     pub const REPEAT_ADDR: u32 = 0xe;

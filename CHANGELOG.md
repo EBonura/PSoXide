@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `psx-spu`: `Voice::start` and `Voice::release` can no longer lose a key. The SPU takes each key register about every 1,536 cycles, and a later write replaces one it has not taken: on a console the first of two writes was lost every time at 190 cycles apart, half the time at 890 and never at 1,690 (2027-01-01). Emulators OR the writes, so only a console showed it. A write now waits, when it must, until `KEY_SPACING` (1,792 cycles of root counter 2) have passed since the last write to the same register; a release also waits after a start, which the SPU otherwise ignores for a voice it starts at the same time. A start after a release does not wait. New `Voice::release_until_silent(mask, limit)`: releases, waits for the envelopes to read 0 with the release sent again now and then, and at the limit writes them to 0 and goes on. Hollow Knight's Stag Station stopped every time on a console in its own version of that wait, which sent three releases in a row.
 - `psx-residency`: a host can say where a run that can't move may go (`Nook`), and `GridStreamer::pack` and `keep_at_an_end` lay rooms side by side from the ends of the pool. A host that says nothing keeps the old placement. A host with `MOVES` set to false no longer links compaction. The planner is compiled for size.
 - `psx-engine`: the built-in splash is the default feature `splash`. `psx-grid` and `psx-game-runtime` pass the choice on, so a game with its own opening can leave it out.
 - `psx-intro`: the studio opening can lie in memory that is only used at boot.
